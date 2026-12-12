@@ -1,0 +1,4866 @@
+//! Composited window chrome (titlebars) as a render element.
+//!
+//! Windows themselves are rendered by Smithay's space elements. Titlebars are
+//! separate textures that must participate in the same damage-tracked pass, so
+//! they are collected into one synthetic element and appended after the space
+//! elements. A bar never overlaps its own window surface (the layout reserves
+//! the space above it), so treating the group as a top layer is safe for the
+//! tiled layouts Kit uses.
+
+use std::fmt;
+
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::{
+    Bind, ExportMem as _, Frame as _, ImportAll, ImportMem, Offscreen as _, Renderer, Texture as _,
+    element::{Element, Id, Kind, RenderElement, memory::MemoryRenderBufferRenderElement},
+    utils::{CommitCounter, DamageSet, OpaqueRegions},
+};
+use smithay::desktop::space::SpaceRenderElements;
+use smithay::utils::{Buffer, Physical, Point, Rectangle, Scale, Size};
+
+use crate::Kitwm;
+
+/// Refreshes cached titlebar/border state for every visible client.
+/// Extracted from Chrome::build so the per-window draw paths can
+/// refresh without building the grouped chrome element.
+/// Advances fullscreen auto-hide titlebar state for one client and
+/// returns the bar Y offset relative to content top (0 shown,
+/// -bar_h hidden above). Hovering the top strip reveals (180ms
+/// ease-out slide-down); 1.35s after the pointer leaves the strip
+/// and the revealed bar, it slides back up.
+fn fullscreen_bar_slide(
+    client: &mut crate::view::ClientEntry,
+    pointer: smithay::utils::Point<f64, smithay::utils::Logical>,
+    bar_h: i32,
+) -> i32 {
+    use std::time::{Duration, Instant};
+    let bar_h = bar_h.max(1);
+    if !client.fullscreen || !client.titlebar_visible {
+        client.fs_bar = None;
+        client.fs_bar_slide = 0;
+        return 0;
+    }
+    let Some(content) = client.frame.as_ref().map(|frame| frame.content) else {
+        return 0;
+    };
+    let now = Instant::now();
+    let progress_of = |fs: &crate::view::FullscreenBar| -> f32 {
+        if let Some(hide_at) = fs.hide_at {
+            if now >= hide_at {
+                let t = now.duration_since(hide_at).as_secs_f64() / 0.18;
+                if t >= 1.0 {
+                    return 0.0;
+                }
+                return 1.0
+                    - crate::workspace::bezier([0.25, 0.46, 0.45, 0.94], t.clamp(0.0, 1.0))
+                        as f32;
+            }
+        }
+        let t = now.duration_since(fs.reveal_start).as_secs_f64() / 0.18;
+        crate::workspace::bezier([0.25, 0.46, 0.45, 0.94], t.clamp(0.0, 1.0)) as f32
+    };
+    let current = client.fs_bar.as_ref().map_or(0.0, |fs| progress_of(fs));
+    let in_strip = pointer.x >= content.loc.x as f64
+        && pointer.x < (content.loc.x + content.size.w) as f64
+        && pointer.y >= content.loc.y as f64
+        && pointer.y < (content.loc.y + bar_h) as f64 + 6.0;
+    let bar_top = content.loc.y as f64 - (1.0 - f64::from(current)) * bar_h as f64;
+    let in_bar = current > 0.0
+        && pointer.x >= content.loc.x as f64
+        && pointer.x < (content.loc.x + content.size.w) as f64
+        && pointer.y >= bar_top
+        && pointer.y < bar_top + bar_h as f64;
+    if in_strip || in_bar {
+        match &mut client.fs_bar {
+            Some(fs) => fs.hide_at = None,
+            None => {
+                client.fs_bar = Some(crate::view::FullscreenBar {
+                    reveal_start: now,
+                    hide_at: None,
+                });
+            }
+        }
+    } else if let Some(fs) = &mut client.fs_bar
+        && fs.hide_at.is_none()
+        && current >= 1.0
+    {
+        fs.hide_at = Some(now + Duration::from_millis(1350));
+    }
+    let progress = match &client.fs_bar {
+        Some(fs) => progress_of(fs),
+        None => 0.0,
+    };
+    if progress <= 0.0
+        && client
+            .fs_bar
+            .as_ref()
+            .is_some_and(|fs| fs.hide_at.is_some())
+    {
+        client.fs_bar = None;
+    }
+    let slide = -(((1.0 - progress) * bar_h as f32).round() as i32);
+    client.fs_bar_slide = slide;
+    slide
+}
+
+/// Scene-local gating state for chrome refreshes and layer captures.
+///
+/// `refresh_window_chrome` runs on every present, and in debug builds
+/// its per-client raster rebuilds (titlebar/border/shadow generation
+/// in titlebar.rs/decor.rs) cost 80-380ms when a size just changed,
+/// while `update_titlebar_hover` walks the whole surface stack via
+/// `surface_under` even when neither pointer nor geometry moved.
+/// This state remembers the inputs last *applied* per client so
+/// steady-state presents skip the rebuild calls entirely (Bar::update
+/// and border_for/shadow_for early-return internally anyway, but only
+/// after window_title/effective() work, and their raster generation
+/// is the expensive part when inputs changed a frame ago), and so a
+/// size change defers re-rasterizing until ~150ms after the last
+/// observed change — the existing textures are stretched to the new
+/// rect by the element builders meanwhile, exactly like the in-place
+/// hysteresis in titlebar.rs/decor.rs, but covering discrete
+/// resizewin/IPC steps where the size is "stable" immediately.
+/// Applied signatures are revalidated with one full call after 2s so
+/// style-layer changes the signature cannot see still land.
+fn sig_hash(s: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[derive(Clone, PartialEq)]
+struct TitleSig {
+    bar_w: i32,
+    title: u64,
+    app_id: u64,
+    focused: bool,
+    hover: Option<usize>,
+    revision: u64,
+    fp: u64,
+}
+
+#[derive(Clone, PartialEq)]
+struct BorderSig {
+    outer: smithay::utils::Size<i32, smithay::utils::Logical>,
+    content: smithay::utils::Size<i32, smithay::utils::Logical>,
+    title: u64,
+    app_id: u64,
+    focused: bool,
+    maximized: bool,
+    fullscreen: bool,
+    titlebar_visible: bool,
+    has_bar: bool,
+    tb_radius: i32,
+    fp: u64,
+}
+
+#[derive(Clone, PartialEq)]
+struct ShadowSig {
+    content: smithay::utils::Size<i32, smithay::utils::Logical>,
+    focused: bool,
+    maximized: bool,
+    fullscreen: bool,
+    fp: u64,
+}
+
+struct ChromeGateClient {
+    bar_applied: Option<TitleSig>,
+    bar_applied_at: std::time::Instant,
+    border_applied: Option<BorderSig>,
+    border_applied_at: std::time::Instant,
+    shadow_applied: Option<ShadowSig>,
+    shadow_applied_at: std::time::Instant,
+    seen_bar_w: i32,
+    seen_content: smithay::utils::Size<i32, smithay::utils::Logical>,
+    seen_outer: smithay::utils::Size<i32, smithay::utils::Logical>,
+    size_changed_at: std::time::Instant,
+}
+
+impl ChromeGateClient {
+    fn new() -> Self {
+        Self {
+            bar_applied: None,
+            bar_applied_at: std::time::Instant::now(),
+            border_applied: None,
+            border_applied_at: std::time::Instant::now(),
+            shadow_applied: None,
+            shadow_applied_at: std::time::Instant::now(),
+            seen_bar_w: 0,
+            seen_content: smithay::utils::Size::from((0, 0)),
+            seen_outer: smithay::utils::Size::from((0, 0)),
+            size_changed_at: std::time::Instant::now(),
+        }
+    }
+
+    /// Records the currently observed sizes; returns the elapsed
+    /// time since the last observed size change (callers compare
+    /// against their deferral window: 150ms for titlebar/border,
+    /// 400ms for shadows, whose re-raster is the most expensive
+    /// and whose stretched form is the least visible).
+    fn note_sizes(
+        &mut self,
+        bar_w: i32,
+        content: smithay::utils::Size<i32, smithay::utils::Logical>,
+        outer: smithay::utils::Size<i32, smithay::utils::Logical>,
+    ) -> std::time::Duration {
+        if bar_w != self.seen_bar_w || content != self.seen_content || outer != self.seen_outer
+        {
+            self.seen_bar_w = bar_w;
+            self.seen_content = content;
+            self.seen_outer = outer;
+            self.size_changed_at = std::time::Instant::now();
+        }
+        self.size_changed_at.elapsed()
+    }
+}
+
+struct ChromeGate {
+    hover_key: Option<(u64, u64)>,
+    clients: std::collections::HashMap<u64, ChromeGateClient>,
+    layer_stamp_pair: [Option<u64>; 2],
+    layer_capture_at: std::collections::HashMap<
+        smithay::reexports::wayland_server::backend::ObjectId,
+        std::time::Instant,
+    >,
+    layer_mask_at: std::collections::HashMap<
+        smithay::reexports::wayland_server::backend::ObjectId,
+        std::time::Instant,
+    >,
+}
+
+impl ChromeGate {
+    fn new() -> Self {
+        Self {
+            hover_key: None,
+            clients: std::collections::HashMap::new(),
+            layer_stamp_pair: [None, None],
+            layer_capture_at: std::collections::HashMap::new(),
+            layer_mask_at: std::collections::HashMap::new(),
+        }
+    }
+}
+
+thread_local! {
+    static CHROME_GATE: std::cell::RefCell<ChromeGate> =
+        std::cell::RefCell::new(ChromeGate::new());
+}
+
+/// Fingerprint of the settings inputs that decor raster rebuilds key
+/// on (appearance colors/styles), plus the titlebar radius border
+/// keys include. Hashed once per present from the already-cloned
+/// settings.
+pub(crate) fn settings_fingerprint(settings: &crate::settings::Settings) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!("{:?}", settings.appearance).hash(&mut hasher);
+    settings.titlebar.radius.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Hover recomputation is only needed when the pointer moved or the
+/// hit-test inputs (window frames, layer geometries) changed since
+/// the last refresh; input-region-only changes under a stationary
+/// pointer self-correct on the next motion event (input.rs calls
+/// update_titlebar_hover directly).
+fn hover_gate_key(state: &Kitwm) -> (u64, u64) {
+    fn mix(h: &mut u64, v: u64) {
+        *h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        *h = h.rotate_left(5).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    mix(&mut h, state.pointer_location.x.to_bits());
+    mix(&mut h, state.pointer_location.y.to_bits());
+    for view in &state.views {
+        mix(&mut h, u64::from(view.active_tags));
+        for client in &view.clients {
+            mix(&mut h, client.id);
+            mix(&mut h, u64::from(client.minimized));
+            mix(&mut h, u64::from(client.closing_since.is_some()));
+            if let Some(frame) = &client.frame {
+                let outer = frame.outer();
+                mix(&mut h, outer.loc.x as u64);
+                mix(&mut h, outer.loc.y as u64);
+                mix(&mut h, outer.size.w as u64);
+                mix(&mut h, outer.size.h as u64);
+                if let Some(bar) = frame.bar {
+                    mix(&mut h, bar.loc.x as u64);
+                    mix(&mut h, bar.loc.y as u64);
+                    mix(&mut h, bar.size.w as u64);
+                    mix(&mut h, bar.size.h as u64);
+                }
+            }
+        }
+    }
+    for output in state.space.outputs() {
+        let map = smithay::desktop::layer_map_for_output(output);
+        for layer in map.layers() {
+            if let Some(geo) = map.layer_geometry(layer) {
+                mix(&mut h, geo.loc.x as u64);
+                mix(&mut h, geo.loc.y as u64);
+                mix(&mut h, geo.size.w as u64);
+                mix(&mut h, geo.size.h as u64);
+            }
+        }
+    }
+    (state.pointer_location.x.to_bits(), h)
+}
+
+/// Whether the window's surface has a committed buffer yet (its
+/// first frame could actually be presented). Open animations clock
+/// from this, not from map/configure time.
+fn window_has_buffer(window: &smithay::desktop::Window) -> bool {
+    use smithay::wayland::seat::WaylandFocus as _;
+    let Some(surface) = window.wl_surface() else {
+        return false;
+    };
+    smithay::wayland::compositor::with_states(&surface, |states| {
+        states
+            .data_map
+            .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
+            .is_some_and(|data| data.lock().unwrap().buffer().is_some())
+    })
+}
+
+/// Client shadow/surface margins (e.g. Electron ~28px): how much of
+/// the frame content rect is transparent margin around the visible
+/// surface. Corner clips must apply to the VISIBLE rect, not the
+/// margin rect (whose corner arc sits in transparent margin space,
+/// leaving visible corners square).
+fn visible_margins(window: &smithay::desktop::Window, content: smithay::utils::Size<i32, smithay::utils::Logical>) -> (i32, i32, i32, i32) {
+    let g = window.geometry();
+    let ml = (-g.loc.x).clamp(0, 256);
+    let mt = (-g.loc.y).clamp(0, 256);
+    let mr = (content.w - g.size.w - ml).clamp(0, 256);
+    let mb = (content.h - g.size.h - mt).clamp(0, 256);
+    (ml, mt, mr, mb)
+}
+
+/// Shrinks a logical rect toward its centre (open-zoom visual).
+fn scaled_center_logical(
+    rect: Rectangle<i32, smithay::utils::Logical>,
+    factor: f64,
+) -> Rectangle<i32, smithay::utils::Logical> {
+    if factor >= 0.999 || rect.size.w <= 0 || rect.size.h <= 0 {
+        return rect;
+    }
+    let w = ((f64::from(rect.size.w) * factor).round() as i32).max(1);
+    let h = ((f64::from(rect.size.h) * factor).round() as i32).max(1);
+    Rectangle::new(
+        (
+            rect.loc.x + (rect.size.w - w) / 2,
+            rect.loc.y + (rect.size.h - h) / 2,
+        )
+            .into(),
+        (w, h).into(),
+    )
+}
+
+/// Per-set workspace-transition alpha: incoming fades in, outgoing
+/// fades out, windows on both sets stay opaque.
+fn transition_alpha(
+    transition: Option<&crate::workspace::Transition>,
+    tags: u32,
+) -> f32 {
+    let Some(transition) = transition.filter(|t| t.fade && t.time() < 1.0) else {
+        return 1.0;
+    };
+    let p = transition.progress().clamp(0.0, 1.0);
+    let on_new = tags & transition.new_tags != 0;
+    let on_old = tags & transition.old_tags != 0;
+    match (on_old, on_new) {
+        (true, false) => 1.0 - p,
+        (false, true) => p,
+        _ => 1.0,
+    }
+}
+
+/// Scales content around the OUTER rect centre (Hyprland popin
+/// anchors on the full window box, decorations included).
+fn scaled_center_outer(
+    content: Rectangle<i32, smithay::utils::Logical>,
+    outer: Rectangle<i32, smithay::utils::Logical>,
+    factor: f64,
+) -> Rectangle<i32, smithay::utils::Logical> {
+    if factor >= 0.999 || content.size.w <= 0 || content.size.h <= 0 {
+        return content;
+    }
+    let w = ((f64::from(content.size.w) * factor).round() as i32).max(1);
+    let h = ((f64::from(content.size.h) * factor).round() as i32).max(1);
+    let cx = f64::from(outer.loc.x) + f64::from(outer.size.w) / 2.0;
+    let cy = f64::from(outer.loc.y) + f64::from(outer.size.h) / 2.0;
+    Rectangle::new(
+        (
+            (cx - f64::from(w) / 2.0).round() as i32,
+            (cy - f64::from(h) / 2.0).round() as i32,
+        )
+            .into(),
+        (w, h).into(),
+    )
+}
+
+/// Shrinks a physical rect toward its centre (open-zoom grow target).
+fn scaled_center(rect: Rectangle<i32, Physical>, factor: f64) -> Rectangle<i32, Physical> {
+    if factor >= 0.999 || rect.size.w <= 0 || rect.size.h <= 0 {
+        return rect;
+    }
+    let w = ((f64::from(rect.size.w) * factor).round() as i32).max(1);
+    let h = ((f64::from(rect.size.h) * factor).round() as i32).max(1);
+    Rectangle::new(
+        (
+            rect.loc.x + (rect.size.w - w) / 2,
+            rect.loc.y + (rect.size.h - h) / 2,
+        )
+            .into(),
+        (w, h).into(),
+    )
+}
+
+fn refresh_window_chrome(state: &mut Kitwm) {
+    // Recompute traffic-light hover from the live pointer position and
+    // current geometry, not only on pointer motion: a layout change
+    // (maximize, tile, move) under a stationary pointer otherwise
+    // leaves the previously hovered glyph boldened forever. Skipped
+    // when neither the pointer nor the hit-test geometry moved: the
+    // surface_under walk is pure waste on shell-tick presents.
+    let gate_key = hover_gate_key(state);
+    let skip_hover = CHROME_GATE.with(|gate| {
+        let mut gate = gate.borrow_mut();
+        let skip = gate.hover_key == Some(gate_key);
+        if !skip {
+            gate.hover_key = Some(gate_key);
+        }
+        skip
+    });
+    if !skip_hover {
+        state.update_titlebar_hover(state.pointer_location);
+    }
+    let style = state.titlebar_style.clone();
+    let fp = state.settings_fp;
+    let settings = &state.settings;
+    let style_revision = state.titlebar_revision;
+    let frozen = false; // decorations track current geometry (Hyprland-style)
+    let focused = state.focused.clone();
+    let old_workspace = state
+        .workspace_transition
+        .as_ref()
+        .filter(|transition| transition.time() < 1.0 && !transition.fade)
+        .map(|transition| transition.old_tags)
+        .unwrap_or(0);
+    // Refresh every bar in place first so its cache survives into the next
+    // frame; importing a cloned entry used to lose the title/focus state.
+    for (view_index, view) in state.views.iter_mut().enumerate() {
+        let active = view.active_tags | if view_index == 0 { old_workspace } else { 0 };
+        for client in &mut view.clients {
+            let visible_now = client.global
+                || client.overlay
+                || match view.active_special.as_deref() {
+                    Some(sp) => client.special.as_deref() == Some(sp),
+                    None => client.special.is_none() && client.tags & active != 0,
+                };
+            if !visible_now || client.minimized {
+                continue;
+            }
+            let Some(frame) = client.frame.as_ref() else {
+                continue;
+            };
+            if client.first_presented_at.is_none() && window_has_buffer(&client.window) {
+                client.first_presented_at = Some(std::time::Instant::now());
+            }
+            // Fullscreen windows have no frame.bar (auto-hide overlay
+            // titlebar instead): rasterize against a pseudo-bar over
+            // the content top so the reveal shows the current title.
+            let fs_pseudo_bar = frame.bar.is_none() && client.fullscreen;
+            let Some(bar) = frame.bar.or_else(|| {
+                fs_pseudo_bar.then_some(smithay::utils::Rectangle::new(
+                    (frame.content.loc.x, frame.content.loc.y).into(),
+                    (
+                        frame.content.size.w.max(1),
+                        style.height.max(1),
+                    )
+                        .into(),
+                ))
+            }) else {
+                continue;
+            };
+            if !fs_pseudo_bar {
+                // Client-initiated resizes and configure round-trips can leave
+                // a frame one commit behind. The bar always follows the
+                // content rectangle it is attached to.
+                if let Some(frame) = client.frame.as_mut() {
+                    if let Some(bar) = frame.bar.as_mut() {
+                        bar.loc.x = frame.content.loc.x;
+                        bar.size.w = frame.content.size.w.max(1);
+                    }
+                }
+            }
+            let bar = if fs_pseudo_bar {
+                bar
+            } else {
+                client
+                    .frame
+                    .as_ref()
+                    .and_then(|frame| frame.bar)
+                    .unwrap_or(bar)
+            };
+            let (mut title, app_id) = if !client.last_title.is_empty() {
+                (client.last_title.clone(), client.initial_class.clone())
+            } else {
+                crate::state::window_title(&client.window)
+            };
+            if title.is_empty() || title == "broken" {
+                title.clone_from(&app_id);
+            }
+            // Gate the raster rebuilds: skip Bar::update/border_for
+            // entirely when the inputs last applied are unchanged
+            // (the in-place caches would only early-return after
+            // redoing window_title/effective() work), and defer a
+            // size-driven re-raster until 150ms after the last
+            // observed size change (draw sites stretch the existing
+            // textures meanwhile). Hover morphs always call update.
+            let is_focused = focused.as_ref() == Some(&client.window);
+            let (content_size, outer_size, has_bar) = client
+                .frame
+                .as_ref()
+                .map_or((bar.size, bar.size, false), |frame| {
+                    (frame.content.size, frame.outer().size, frame.bar.is_some())
+                });
+            let title_sig = TitleSig {
+                bar_w: bar.size.w,
+                title: sig_hash(&title),
+                app_id: sig_hash(&app_id),
+                focused: is_focused,
+                hover: client.titlebar.hover,
+                revision: style_revision,
+                fp,
+            };
+            let border_sig = BorderSig {
+                outer: outer_size,
+                content: content_size,
+                title: sig_hash(&title),
+                app_id: sig_hash(&app_id),
+                focused: is_focused,
+                maximized: client.maximized,
+                fullscreen: client.fullscreen,
+                titlebar_visible: client.titlebar_visible,
+                has_bar,
+                tb_radius: style.radius,
+                fp,
+            };
+            let (call_bar, call_border) = CHROME_GATE.with(|gate| {
+                let mut gate = gate.borrow_mut();
+                let entry = gate
+                    .clients
+                    .entry(client.id)
+                    .or_insert_with(ChromeGateClient::new);
+                let recently_changed = entry.note_sizes(bar.size.w, content_size, outer_size)
+                    < std::time::Duration::from_millis(150);
+                let bar_fresh = entry
+                    .bar_applied_at
+                    .elapsed()
+                    < std::time::Duration::from_secs(2);
+                let border_fresh = entry
+                    .border_applied_at
+                    .elapsed()
+                    < std::time::Duration::from_secs(2);
+                let bar_steady = entry.bar_applied.as_ref() == Some(&title_sig)
+                    && bar_fresh
+                    && !client.titlebar.hover_animating();
+                let border_steady = entry.border_applied.as_ref() == Some(&border_sig)
+                    && border_fresh;
+                // Titlebar rebuilds are ~3ms: never defer (a deferred
+                // bar stretches during resize/maximize).
+                let call_bar = !bar_steady;
+                // Border rebuilds are ~2ms now: never defer them (a
+                // deferred border stretches its ring during resize).
+                let call_border = !border_steady;
+                (call_bar, call_border)
+            });
+            if call_bar {
+                // One shadow only: the window shadow now covers the
+                // outer silhouette incl. the bar; painting the bar's
+                // own shadow too would double-darken the top edge.
+                let mut bar_style = style.clone();
+                if crate::decor::effective(settings, client, is_focused).shadow_enabled {
+                    bar_style.shadow = false;
+                }
+                let updated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    client.titlebar.update(
+                        &bar_style,
+                        bar.size.w,
+                        &title,
+                        &app_id,
+                        is_focused,
+                        style_revision,
+                        frozen,
+                    );
+                }));
+                if updated.is_err() {
+                    tracing::error!(app_id, "titlebar rendering failed; using an empty bar");
+                    client.titlebar = crate::titlebar::Bar::new();
+                    CHROME_GATE.with(|gate| {
+                        if let Some(entry) = gate.borrow_mut().clients.get_mut(&client.id) {
+                            entry.bar_applied = None;
+                        }
+                    });
+                } else if client.titlebar.width == bar.size.w {
+                    // Bar::update may have deferred the raster
+                    // internally (frozen width hysteresis); only
+                    // mark applied when the texture is current.
+                    CHROME_GATE.with(|gate| {
+                        let mut gate = gate.borrow_mut();
+                        let entry = gate
+                            .clients
+                            .entry(client.id)
+                            .or_insert_with(ChromeGateClient::new);
+                        entry.bar_applied = Some(title_sig.clone());
+                        entry.bar_applied_at = std::time::Instant::now();
+                    });
+                }
+            }
+            if call_border {
+                let _ = crate::decor::border_for(client, settings, is_focused);
+                // Only mark applied when the border texture is
+                // built for the current content (or absent).
+                if client
+                    .border
+                    .as_ref()
+                    .is_none_or(|border| border.built_content == content_size)
+                {
+                    CHROME_GATE.with(|gate| {
+                        let mut gate = gate.borrow_mut();
+                        let entry = gate
+                            .clients
+                            .entry(client.id)
+                            .or_insert_with(ChromeGateClient::new);
+                        entry.border_applied = Some(border_sig.clone());
+                        entry.border_applied_at = std::time::Instant::now();
+                    });
+                }
+            }
+        }
+    }
+    // Bound the gate map across client churn (workspace switches
+    // alone do not drop entries; only oversized maps are pruned).
+    CHROME_GATE.with(|gate| {
+        let mut gate = gate.borrow_mut();
+        if gate.clients.len() > 4096 {
+            let live: std::collections::HashSet<u64> = state
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter().map(|client| client.id))
+                .collect();
+            gate.clients.retain(|id, _| live.contains(id));
+        }
+        if gate.layer_capture_at.len() > 1024 {
+            gate.layer_capture_at.clear();
+        }
+        if gate.layer_mask_at.len() > 1024 {
+            gate.layer_mask_at.clear();
+        }
+    });
+}
+
+/// Refreshes shadow caches for framed, unminimized clients, gated
+/// like `refresh_window_chrome`: steady-state presents skip the
+/// `shadow_for` call, and a size change within the deferral window
+/// keeps drawing the existing shadow stretched instead of
+/// re-rasterizing the mask (the dominant cost on resize frames in
+/// debug builds).
+fn refresh_shadows_gated(
+    views: &mut Vec<crate::view::View>,
+    settings: &crate::settings::Settings,
+    focused: &Option<smithay::desktop::Window>,
+    fp: u64,
+    edge_resize_active: bool,
+) {
+    for view in views.iter_mut() {
+        for client in &mut view.clients {
+            if client.frame.is_none() || client.minimized {
+                continue;
+            }
+            let is_focused = focused.as_ref() == Some(&client.window);
+            let (content_size, outer_size, bar_w) = client.frame.as_ref().map_or(
+                (
+                    smithay::utils::Size::<i32, smithay::utils::Logical>::from((0, 0)),
+                    smithay::utils::Size::<i32, smithay::utils::Logical>::from((0, 0)),
+                    0,
+                ),
+                |frame| {
+                    let bar_w = match frame.bar {
+                        Some(bar) => bar.size.w,
+                        None if client.fullscreen => frame.content.size.w.max(1),
+                        None => 0,
+                    };
+                    (frame.content.size, frame.outer().size, bar_w)
+                },
+            );
+            let sig = ShadowSig {
+                content: content_size,
+                focused: is_focused,
+                maximized: client.maximized,
+                fullscreen: client.fullscreen,
+                fp,
+            };
+            let call = CHROME_GATE.with(|gate| {
+                let mut gate = gate.borrow_mut();
+                let entry = gate
+                    .clients
+                    .entry(client.id)
+                    .or_insert_with(ChromeGateClient::new);
+                let recently_changed = entry.note_sizes(bar_w, content_size, outer_size)
+                    < std::time::Duration::from_millis(400);
+                let steady = entry.shadow_applied.as_ref() == Some(&sig)
+                    && entry
+                        .shadow_applied_at
+                        .elapsed()
+                        < std::time::Duration::from_secs(2);
+                !steady
+                    && !(recently_changed
+                        && edge_resize_active
+                        && client.shadow.is_some()
+                        && entry.shadow_applied.is_some())
+            });
+            if call {
+                let _ = crate::decor::shadow_for(client, settings, is_focused);
+                // Only mark applied when the shadow texture is
+                // built for the current content (or absent):
+                // shadow_for may return the stretched cache while
+                // its own hysteresis settles.
+                if client
+                    .shadow
+                    .as_ref()
+                    .is_none_or(|shadow| shadow.built_content == content_size)
+                {
+                    CHROME_GATE.with(|gate| {
+                        let mut gate = gate.borrow_mut();
+                        let entry = gate
+                            .clients
+                            .entry(client.id)
+                            .or_insert_with(ChromeGateClient::new);
+                        entry.shadow_applied = Some(sig.clone());
+                        entry.shadow_applied_at = std::time::Instant::now();
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// All titlebars for one output, drawn as a single render element.
+pub struct Chrome<R: Renderer> {
+    id: Id,
+    geometry: Rectangle<i32, Physical>,
+    bars: Vec<MemoryRenderBufferRenderElement<R>>,
+    scale: f64,
+}
+
+impl<R: Renderer> fmt::Debug for Chrome<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Chrome")
+            .field("geometry", &self.geometry)
+            .field("bars", &self.bars.len())
+            .finish()
+    }
+}
+
+impl<R> Chrome<R>
+where
+    R: Renderer + ImportMem,
+    R::TextureId: Clone + Send + 'static,
+{
+    /// Builds the titlebar element list for every visible client.
+    pub fn build(renderer: &mut R, state: &mut Kitwm, scale: f64) -> Self {
+        refresh_window_chrome(state);
+        let old_workspace = state
+            .workspace_transition
+            .as_ref()
+            .filter(|transition| transition.time() < 1.0 && !transition.fade)
+            .map(|transition| transition.old_tags)
+            .unwrap_or(0);
+        let mut bars = Vec::new();
+        let mut geometry: Option<Rectangle<i32, Physical>> = None;
+        for (view_index, view) in state.views.iter().enumerate() {
+            let active = view.active_tags | if view_index == 0 { old_workspace } else { 0 };
+            for client in &view.clients {
+                if !view.client_visible_on(client, active) || client.minimized || client.closing_since.is_some() || state.genie.as_ref().is_some_and(|g| &g.window == &client.window) {
+                    continue;
+                }
+                if client.maximize_anim.is_some() {
+                    continue;
+                }
+                let Some(frame) = client.frame.as_ref() else {
+                    continue;
+                };
+                let Some(bar) = frame.bar else {
+                    continue;
+                };
+                let chrome_alpha = crate::state::open_animation_alpha(client, &state.settings)
+                    * transition_alpha(state.workspace_transition.as_ref(), client.tags);
+                let location = client.titlebar.texture_location(bar.loc);
+                let size = client.titlebar.texture_size();
+                let dst_size = smithay::utils::Size::<i32, smithay::utils::Logical>::from((
+                    bar.size.w + client.titlebar.pad * 2,
+                    bar.size.h + client.titlebar.pad * 2,
+                ));
+                let phys_loc: Point<i32, Physical> = location.to_physical_precise_round(scale);
+                let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::<f64, Physical>::from((f64::from(phys_loc.x), f64::from(phys_loc.y))),
+                    &client.titlebar.buffer,
+                    Some(chrome_alpha),
+                    Some(smithay::utils::Rectangle::from_size(
+                        smithay::utils::Size::from((
+                            f64::from(size.w.max(1)),
+                            f64::from(size.h.max(1)),
+                        )),
+                    )),
+                    Some(dst_size),
+                    Kind::Unspecified,
+                ) else {
+                    continue;
+                };
+                let rect = element.geometry(Scale::from(scale));
+                geometry = Some(match geometry {
+                    Some(current) => {
+                        let min_x = current.loc.x.min(rect.loc.x);
+                        let min_y = current.loc.y.min(rect.loc.y);
+                        let max_x = (current.loc.x + current.size.w).max(rect.loc.x + rect.size.w);
+                        let max_y = (current.loc.y + current.size.h).max(rect.loc.y + rect.size.h);
+                        Rectangle::new(
+                            (min_x, min_y).into(),
+                            ((max_x - min_x).max(1), (max_y - min_y).max(1)).into(),
+                        )
+                    }
+                    None => rect,
+                });
+                bars.push(element);
+            }
+        }
+        // Borders are drawn after titlebars so an include-titlebar border
+        // wraps the complete window silhouette.
+        for (view_index, view) in state.views.iter().enumerate() {
+            let active = view.active_tags | if view_index == 0 { old_workspace } else { 0 };
+            for client in &view.clients {
+                if !view.client_visible_on(client, active) || client.minimized || client.closing_since.is_some() || state.genie.as_ref().is_some_and(|g| &g.window == &client.window) {
+                    continue;
+                }
+                let Some(frame) = client.frame.as_ref() else {
+                    continue;
+                };
+                let Some(border) = client.border.as_ref() else {
+                    continue;
+                };
+                let chrome_alpha = crate::state::open_animation_alpha(client, &state.settings)
+                    * transition_alpha(state.workspace_transition.as_ref(), client.tags);
+                let location = frame.content.loc + border.offset;
+                let phys_loc: Point<i32, Physical> = location.to_physical_precise_round(scale);
+                let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::<f64, Physical>::from((f64::from(phys_loc.x), f64::from(phys_loc.y))),
+                    &border.buffer,
+                    Some(chrome_alpha),
+                    None,
+                    Some(smithay::utils::Size::<i32, smithay::utils::Logical>::from((
+                        (border.size.w + frame.content.size.w - border.built_content.w).max(1),
+                        (border.size.h + frame.content.size.h - border.built_content.h).max(1),
+                    ))),
+                    Kind::Unspecified,
+                ) else {
+                    continue;
+                };
+                let rect = element.geometry(Scale::from(scale));
+                geometry = Some(match geometry {
+                    Some(current) => {
+                        let min_x = current.loc.x.min(rect.loc.x);
+                        let min_y = current.loc.y.min(rect.loc.y);
+                        let max_x = (current.loc.x + current.size.w).max(rect.loc.x + rect.size.w);
+                        let max_y = (current.loc.y + current.size.h).max(rect.loc.y + rect.size.h);
+                        Rectangle::new(
+                            (min_x, min_y).into(),
+                            ((max_x - min_x).max(1), (max_y - min_y).max(1)).into(),
+                        )
+                    }
+                    None => rect,
+                });
+                bars.push(element);
+            }
+        }
+        if let Some(error) = state.config_error.as_ref() {
+            if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                {
+                    let p: Point<i32, Physical> = error.rect().loc.to_physical_precise_round(scale);
+                    Point::<f64, Physical>::from((f64::from(p.x), f64::from(p.y)))
+                },
+                error.buffer(),
+                None,
+                None,
+                Some(smithay::utils::Size::<i32, smithay::utils::Logical>::from(
+                    (error.rect().size.w, error.rect().size.h),
+                )),
+                Kind::Unspecified,
+            ) {
+                let rect = element.geometry(Scale::from(scale));
+                geometry = Some(match geometry {
+                    Some(current) => {
+                        let min_x = current.loc.x.min(rect.loc.x);
+                        let min_y = current.loc.y.min(rect.loc.y);
+                        let max_x = (current.loc.x + current.size.w).max(rect.loc.x + rect.size.w);
+                        let max_y = (current.loc.y + current.size.h).max(rect.loc.y + rect.size.h);
+                        Rectangle::new(
+                            (min_x, min_y).into(),
+                            ((max_x - min_x).max(1), (max_y - min_y).max(1)).into(),
+                        )
+                    }
+                    None => rect,
+                });
+                bars.push(element);
+            }
+        }
+        Self {
+            id: Id::new(),
+            geometry: geometry.unwrap_or_else(|| Rectangle::from_size((1, 1).into())),
+            bars,
+            scale,
+        }
+    }
+
+    /// Builds the drop-shadow elements for every visible client.
+    ///
+    /// Shadows are placed in their own scene band behind windows but in front
+    /// of the wallpaper.
+    pub fn build_shadows(renderer: &mut R, state: &mut Kitwm, scale: f64) -> Self {
+        let settings = state.settings.clone();
+        let focused = state.focused.clone();
+        let old_workspace = state
+            .workspace_transition
+            .as_ref()
+            .filter(|transition| transition.time() < 1.0 && !transition.fade)
+            .map(|transition| transition.old_tags)
+            .unwrap_or(0);
+        refresh_shadows_gated(
+            &mut state.views,
+            &settings,
+            &focused,
+            state.settings_fp,
+            state.edge_resize_active,
+        );
+        let mut shadows = Vec::new();
+        let mut geometry: Option<Rectangle<i32, Physical>> = None;
+        for (view_index, view) in state.views.iter().enumerate() {
+            let active = view.active_tags | if view_index == 0 { old_workspace } else { 0 };
+            for client in &view.clients {
+                if !view.client_visible_on(client, active) || client.minimized || client.closing_since.is_some() || state.genie.as_ref().is_some_and(|g| &g.window == &client.window) {
+                    continue;
+                }
+                if client.maximize_anim.is_some() {
+                    continue;
+                }
+                let Some(frame) = client.frame.as_ref() else {
+                    continue;
+                };
+                let Some(shadow) = client.shadow.as_ref() else {
+                    continue;
+                };
+                let chrome_alpha = crate::state::open_animation_alpha(client, &state.settings)
+                    * transition_alpha(state.workspace_transition.as_ref(), client.tags);
+                let location = frame.content.loc + shadow.offset;
+                let phys_loc: Point<i32, Physical> = location.to_physical_precise_round(scale);
+                let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::<f64, Physical>::from((f64::from(phys_loc.x), f64::from(phys_loc.y))),
+                    &shadow.buffer,
+                    Some(chrome_alpha),
+                    None,
+                    Some(smithay::utils::Size::<i32, smithay::utils::Logical>::from((
+                        (shadow.size.w + frame.content.size.w - shadow.built_content.w).max(1),
+                        (shadow.size.h + frame.content.size.h - shadow.built_content.h).max(1),
+                    ))),
+                    Kind::Unspecified,
+                ) else {
+                    continue;
+                };
+                let rect = element.geometry(Scale::from(scale));
+                geometry = Some(match geometry {
+                    Some(current) => {
+                        let min_x = current.loc.x.min(rect.loc.x);
+                        let min_y = current.loc.y.min(rect.loc.y);
+                        let max_x = (current.loc.x + current.size.w).max(rect.loc.x + rect.size.w);
+                        let max_y = (current.loc.y + current.size.h).max(rect.loc.y + rect.size.h);
+                        Rectangle::new(
+                            (min_x, min_y).into(),
+                            ((max_x - min_x).max(1), (max_y - min_y).max(1)).into(),
+                        )
+                    }
+                    None => rect,
+                });
+                shadows.push(element);
+            }
+        }
+        Self {
+            id: Id::new(),
+            geometry: geometry.unwrap_or_else(|| Rectangle::from_size((1, 1).into())),
+            bars: shadows,
+            scale,
+        }
+    }
+
+    /// True when there is nothing to draw.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bars.is_empty()
+    }
+}
+
+impl<R: Renderer> Element for Chrome<R> {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        CommitCounter::default()
+    }
+
+    fn src(&self) -> Rectangle<f64, smithay::utils::Buffer> {
+        Rectangle::from_size(
+            (
+                f64::from(self.geometry.size.w),
+                f64::from(self.geometry.size.h),
+            )
+                .into(),
+        )
+    }
+
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.geometry
+    }
+
+    fn damage_since(
+        &self,
+        _scale: Scale<f64>,
+        _commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        DamageSet::from_slice(&[Rectangle::from_size(self.geometry.size)])
+    }
+
+    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        OpaqueRegions::default()
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::Unspecified
+    }
+}
+
+impl<R> RenderElement<R> for Chrome<R>
+where
+    R: Renderer + ImportMem,
+    R::TextureId: 'static,
+{
+    fn draw(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        _src: Rectangle<f64, smithay::utils::Buffer>,
+        _dst: Rectangle<i32, Physical>,
+        _damage: &[Rectangle<i32, Physical>],
+        _opaque_regions: &[Rectangle<i32, Physical>],
+        _cache: Option<&smithay::utils::user_data::UserDataMap>,
+    ) -> Result<(), R::Error> {
+        for bar in &self.bars {
+            let geometry = bar.geometry(Scale::from(self.scale));
+            bar.draw(
+                frame,
+                bar.src(),
+                geometry,
+                &[Rectangle::from_size(geometry.size)],
+                &[],
+                None,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// One output's scene: Smithay space elements plus Kit's titlebars.
+pub enum KitRenderElements<'a, R, E>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: 'static,
+    E: RenderElement<R>,
+{
+    /// Static desktop wallpaper.
+    Wallpaper(MemoryRenderBufferRenderElement<R>),
+    /// Space elements (windows, layer surfaces).
+    Space(SpaceRenderElements<R, E>),
+    /// Composited titlebar group.
+    Chrome(&'a Chrome<R>),
+    /// Drop shadows, drawn behind windows but above the wallpaper.
+    Shadows(&'a Chrome<R>),
+}
+
+impl<'a, R, E> Element for KitRenderElements<'a, R, E>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: 'static,
+    E: RenderElement<R>,
+{
+    fn id(&self) -> &Id {
+        match self {
+            Self::Wallpaper(element) => element.id(),
+            Self::Space(element) => element.id(),
+            Self::Chrome(chrome) | Self::Shadows(chrome) => chrome.id(),
+        }
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        match self {
+            Self::Wallpaper(element) => element.current_commit(),
+            Self::Space(element) => element.current_commit(),
+            Self::Chrome(chrome) | Self::Shadows(chrome) => chrome.current_commit(),
+        }
+    }
+
+    fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
+        match self {
+            Self::Wallpaper(element) => element.location(scale),
+            Self::Space(element) => element.location(scale),
+            Self::Chrome(chrome) | Self::Shadows(chrome) => chrome.location(scale),
+        }
+    }
+
+    fn src(&self) -> Rectangle<f64, smithay::utils::Buffer> {
+        match self {
+            Self::Wallpaper(element) => element.src(),
+            Self::Space(element) => element.src(),
+            Self::Chrome(chrome) | Self::Shadows(chrome) => chrome.src(),
+        }
+    }
+
+    fn transform(&self) -> smithay::utils::Transform {
+        match self {
+            Self::Wallpaper(element) => element.transform(),
+            Self::Space(element) => element.transform(),
+            Self::Chrome(chrome) | Self::Shadows(chrome) => chrome.transform(),
+        }
+    }
+
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        match self {
+            Self::Wallpaper(element) => element.geometry(scale),
+            Self::Space(element) => element.geometry(scale),
+            Self::Chrome(chrome) | Self::Shadows(chrome) => chrome.geometry(scale),
+        }
+    }
+
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        match self {
+            Self::Wallpaper(element) => element.damage_since(scale, commit),
+            Self::Space(element) => element.damage_since(scale, commit),
+            Self::Chrome(chrome) | Self::Shadows(chrome) => chrome.damage_since(scale, commit),
+        }
+    }
+
+    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        match self {
+            Self::Wallpaper(element) => element.opaque_regions(scale),
+            Self::Space(element) => element.opaque_regions(scale),
+            Self::Chrome(chrome) | Self::Shadows(chrome) => chrome.opaque_regions(scale),
+        }
+    }
+
+    fn alpha(&self) -> f32 {
+        match self {
+            Self::Wallpaper(element) => element.alpha(),
+            Self::Space(element) => element.alpha(),
+            Self::Chrome(chrome) | Self::Shadows(chrome) => chrome.alpha(),
+        }
+    }
+
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Wallpaper(element) => element.kind(),
+            Self::Space(element) => element.kind(),
+            Self::Chrome(chrome) | Self::Shadows(chrome) => chrome.kind(),
+        }
+    }
+
+    fn is_framebuffer_effect(&self) -> bool {
+        match self {
+            Self::Wallpaper(element) => element.is_framebuffer_effect(),
+            Self::Space(element) => element.is_framebuffer_effect(),
+            Self::Chrome(chrome) | Self::Shadows(chrome) => chrome.is_framebuffer_effect(),
+        }
+    }
+}
+
+impl<'a, R, E> RenderElement<R> for KitRenderElements<'a, R, E>
+where
+    R: Renderer + ImportAll + ImportMem,
+    R::TextureId: 'static,
+    E: RenderElement<R>,
+{
+    fn draw(
+        &self,
+        frame: &mut R::Frame<'_, '_>,
+        src: Rectangle<f64, smithay::utils::Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+        cache: Option<&smithay::utils::user_data::UserDataMap>,
+    ) -> Result<(), R::Error> {
+        match self {
+            Self::Wallpaper(element) => {
+                element.draw(frame, src, dst, damage, opaque_regions, cache)
+            }
+            Self::Space(element) => element.draw(frame, src, dst, damage, opaque_regions, cache),
+            Self::Chrome(chrome) | Self::Shadows(chrome) => {
+                chrome.draw(frame, src, dst, damage, opaque_regions, cache)
+            }
+        }
+    }
+}
+
+/// One window's prepared manual-draw batch.
+struct WindowDraw {
+    elements: Vec<
+        <smithay::desktop::Window as smithay::backend::renderer::element::AsRenderElements<
+            copland::vulkan::NativeRenderer,
+        >>::RenderElement,
+    >,
+    shadow: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
+    radii: [f32; 4],
+    content_alpha: f32,
+    content_phys: Rectangle<i32, Physical>,
+    margins: (i32, i32, i32, i32),
+    natural_visual: bool,
+    transform: Option<(Rectangle<i32, Physical>, Rectangle<i32, Physical>)>,
+    popup_elements: Vec<
+        smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+            copland::vulkan::NativeRenderer,
+        >,
+    >,
+    titlebar: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
+    border: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
+}
+
+fn draw_element<R>(
+    frame: &mut R::Frame<'_, '_>,
+    element: &impl RenderElement<R>,
+    damage: &[Rectangle<i32, Physical>],
+    scale: f64,
+    clip: Option<Rectangle<i32, Physical>>,
+) -> Result<(), R::Error>
+where
+    R: Renderer,
+{
+    draw_element_scaled(frame, element, damage, scale, clip, None)
+}
+
+/// Draws an element, optionally remapping its destination rect from the
+/// window's content rect to the visual (animated) rect.
+#[allow(clippy::too_many_arguments)]
+fn draw_element_scaled<R>(
+    frame: &mut R::Frame<'_, '_>,
+    element: &impl RenderElement<R>,
+    damage: &[Rectangle<i32, Physical>],
+    scale: f64,
+    clip: Option<Rectangle<i32, Physical>>,
+    transform: Option<(Rectangle<i32, Physical>, Rectangle<i32, Physical>)>,
+) -> Result<(), R::Error>
+where
+    R: Renderer,
+{
+    let mut dst = element.geometry(Scale::from(scale));
+    if let Some((content, visual)) = transform {
+        if content.size.w > 0 && content.size.h > 0 && visual.size.w > 0 && visual.size.h > 0 {
+            let rx = f64::from(visual.size.w) / f64::from(content.size.w);
+            let ry = f64::from(visual.size.h) / f64::from(content.size.h);
+            dst = Rectangle::new(
+                (
+                    visual.loc.x + ((dst.loc.x - content.loc.x) as f64 * rx).round() as i32,
+                    visual.loc.y + ((dst.loc.y - content.loc.y) as f64 * ry).round() as i32,
+                )
+                    .into(),
+                (
+                    ((dst.size.w as f64 * rx).round() as i32).max(1),
+                    ((dst.size.h as f64 * ry).round() as i32).max(1),
+                )
+                    .into(),
+            );
+        }
+    }
+    if let Some(clip) = clip {
+        // Crop to the visible rect by drawing only the intersecting
+        // sub-rect (src cropped proportionally). Drawing the full
+        // margin rect with a damage clip left the corner-radius SDF
+        // measuring from the margin corners — the arc sat in
+        // transparent margin space and visible corners stayed square.
+        // Damage here is dst-relative (vendored renderer convention).
+        let Some(inter) = dst.intersection(clip) else {
+            return Ok(());
+        };
+        if dst.size.w <= 0 || dst.size.h <= 0 || inter.size.w <= 0 || inter.size.h <= 0 {
+            return Ok(());
+        }
+        let src = element.src();
+        let cropped = if element.transform() == smithay::utils::Transform::Normal {
+            let fx0 = f64::from(inter.loc.x - dst.loc.x) / f64::from(dst.size.w);
+            let fy0 = f64::from(inter.loc.y - dst.loc.y) / f64::from(dst.size.h);
+            let fx1 = f64::from(inter.loc.x + inter.size.w - dst.loc.x) / f64::from(dst.size.w);
+            let fy1 = f64::from(inter.loc.y + inter.size.h - dst.loc.y) / f64::from(dst.size.h);
+            Rectangle::new(
+                (
+                    src.loc.x + fx0 * src.size.w,
+                    src.loc.y + fy0 * src.size.h,
+                )
+                    .into(),
+                (
+                    ((fx1 - fx0) * src.size.w).max(0.0),
+                    ((fy1 - fy0) * src.size.h).max(0.0),
+                )
+                    .into(),
+            )
+        } else {
+            src
+        };
+        let damage = [Rectangle::<i32, Physical>::from_size(inter.size)];
+        return element.draw(frame, cropped, inter, &damage, &[], None);
+    }
+    // Damage is dst-relative in the vendored renderer: the
+    // screen-sized rect callers pass (`&full`, origin at 0,0) clips
+    // elements whose dst starts at a negative location — a
+    // maximized titlebar (x = -shadow_pad) lost its right strip,
+    // close button included. Without a clip, damage the whole dst.
+    let _ = damage;
+    let full_dst = [Rectangle::from_size(dst.size)];
+    element.draw(frame, element.src(), dst, &full_dst, &[], None)
+}
+
+/// Content draw via the shader clip rect (Hyprland window box):
+/// texture sampled at natural alignment, corner radii measured in
+/// clip space. `natural` anchors the buffer at its natural size
+/// (offset only, cropped by the clip) instead of stretching it.
+#[allow(clippy::too_many_arguments)]
+fn draw_content_element(
+    frame: &mut copland::vulkan::NativeFrame<'_>,
+    element: &impl RenderElement<copland::vulkan::NativeRenderer>,
+    scale: f64,
+    clip: Rectangle<i32, Physical>,
+    radii: [f32; 4],
+    transform: Option<(Rectangle<i32, Physical>, Rectangle<i32, Physical>)>,
+    natural: bool,
+) -> Result<(), copland::vulkan::NativeError> {
+    use smithay::backend::renderer::element::Element as _;
+    let mut dst = element.geometry(Scale::from(scale));
+    if let Some((content, visual)) = transform {
+        if content.size.w > 0 && content.size.h > 0 && visual.size.w > 0 && visual.size.h > 0 {
+            if natural {
+                dst = Rectangle::new(
+                    (
+                        dst.loc.x + visual.loc.x - content.loc.x,
+                        dst.loc.y + visual.loc.y - content.loc.y,
+                    )
+                        .into(),
+                    dst.size,
+                );
+            } else {
+                let rx = f64::from(visual.size.w) / f64::from(content.size.w);
+                let ry = f64::from(visual.size.h) / f64::from(content.size.h);
+                dst = Rectangle::new(
+                    (
+                        visual.loc.x + ((dst.loc.x - content.loc.x) as f64 * rx).round() as i32,
+                        visual.loc.y + ((dst.loc.y - content.loc.y) as f64 * ry).round() as i32,
+                    )
+                        .into(),
+                    (
+                        ((dst.size.w as f64 * rx).round() as i32).max(1),
+                        ((dst.size.h as f64 * ry).round() as i32).max(1),
+                    )
+                        .into(),
+                );
+            }
+        }
+    }
+    if dst.size.w <= 0 || dst.size.h <= 0 || clip.size.w <= 0 || clip.size.h <= 0 {
+        return Ok(());
+    }
+    if dst.intersection(clip).is_none() {
+        return Ok(());
+    }
+    let off_x = (clip.loc.x - dst.loc.x) as f32;
+    let off_y = (clip.loc.y - dst.loc.y) as f32;
+    let clip_w = clip.size.w as f32;
+    let clip_h = clip.size.h as f32;
+    frame.set_texture_clip(Some(copland::vulkan::TextureClip {
+        matrix: [
+            [dst.size.w as f32 / clip_w, 0.0, 0.0, 2.0],
+            [0.0, dst.size.h as f32 / clip_h, 0.0, 0.0],
+            [-off_x / clip_w, -off_y / clip_h, 1.0, 0.0],
+        ],
+        radius: radii.map(|r| r * scale as f32),
+        size: [clip_w, clip_h],
+        scale: 1.0,
+        enabled: 1.0,
+    }));
+    frame.set_corner_radii([0.0; 4]);
+    let damage = [Rectangle::new(
+        (clip.loc.x - dst.loc.x, clip.loc.y - dst.loc.y).into(),
+        clip.size,
+    )];
+    let res = element.draw(frame, element.src(), dst, &damage, &[], None);
+    frame.set_texture_clip(None);
+    res
+}
+
+/// Builds a titlebar texture element at its texture location.
+///
+/// `size` is the destination (current bar rect, logical); `src_size`
+/// is the actual raster size. Passing the full raster as the source
+/// rect and stretching it onto the current bar keeps a stale-width
+/// raster (mid-resize, mid-maximize) from cropping the right side —
+/// the old `src = None` defaulted the source rect to the destination
+/// size, so any raster wider than the bar lost its right end.
+fn titlebar_element(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    buffer: &smithay::backend::renderer::element::memory::MemoryRenderBuffer,
+    location: Point<i32, smithay::utils::Logical>,
+    size: Size<i32, Buffer>,
+    src_size: Size<i32, Buffer>,
+    scale: f64,
+) -> Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>> {
+    let phys_loc: Point<i32, Physical> = location.to_physical_precise_round(scale);
+    MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        Point::<f64, Physical>::from((f64::from(phys_loc.x), f64::from(phys_loc.y))),
+        buffer,
+        None,
+        Some(smithay::utils::Rectangle::from_size(
+            smithay::utils::Size::from((
+                f64::from(src_size.w.max(1)),
+                f64::from(src_size.h.max(1)),
+            )),
+        )),
+        Some(smithay::utils::Size::<i32, smithay::utils::Logical>::from((size.w, size.h))),
+        Kind::Unspecified,
+    )
+    .ok()
+}
+
+/// Builds a border element stretched to the current content size.
+pub(crate) fn border_element(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    content: Rectangle<i32, smithay::utils::Logical>,
+    border: &crate::decor::Decoration,
+    scale: f64,
+) -> Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>> {
+    let location = content.loc + border.offset;
+    let phys_loc: Point<i32, Physical> = location.to_physical_precise_round(scale);
+    MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        Point::<f64, Physical>::from((f64::from(phys_loc.x), f64::from(phys_loc.y))),
+        &border.buffer,
+        None,
+        None,
+        Some(smithay::utils::Size::<i32, smithay::utils::Logical>::from((
+            (border.size.w + content.size.w - border.built_content.w).max(1),
+            (border.size.h + content.size.h - border.built_content.h).max(1),
+        ))),
+        Kind::Unspecified,
+    )
+    .ok()
+}
+
+/// Builds the configuration-error card element, if shown.
+fn error_card_element(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    state: &Kitwm,
+    scale: f64,
+) -> Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>> {
+    let error = state.config_error.as_ref()?;
+    let rect = error.rect();
+    let p: Point<i32, Physical> = rect.loc.to_physical_precise_round(scale);
+    MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        Point::<f64, Physical>::from((f64::from(p.x), f64::from(p.y))),
+        error.buffer(),
+        None,
+        None,
+        Some(smithay::utils::Size::<i32, smithay::utils::Logical>::from((
+            rect.size.w, rect.size.h,
+        ))),
+        Kind::Unspecified,
+    )
+    .ok()
+}
+
+/// Splits a window's render elements into content (toplevel tree) and
+/// popups, mirroring smithay's Wayland branch (popups first there).
+/// Popups must render opaque regardless of window opacity.
+fn window_elements(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    window: &smithay::desktop::Window,
+    location: Point<i32, Physical>,
+    scale: f64,
+) -> (
+    Vec<
+        smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+            copland::vulkan::NativeRenderer,
+        >,
+    >,
+    Vec<
+        smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+            copland::vulkan::NativeRenderer,
+        >,
+    >,
+) {
+    use smithay::backend::renderer::element::AsRenderElements as _;
+    use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
+    use smithay::desktop::PopupManager;
+    use smithay::wayland::seat::WaylandFocus as _;
+    let Some(surface) = window.wl_surface().map(|surface| surface.into_owned()) else {
+        return (
+            window.render_elements(renderer, location, Scale::from(scale), 1.0),
+            Vec::new(),
+        );
+    };
+    let popups: Vec<_> = PopupManager::popups_for_surface(&surface)
+        .flat_map(|(popup, popup_offset)| {
+            let offset = (window.geometry().loc + popup_offset - popup.geometry().loc)
+                .to_physical_precise_round(scale);
+            render_elements_from_surface_tree(
+                renderer,
+                popup.wl_surface(),
+                location + offset,
+                scale,
+                1.0,
+                Kind::Unspecified,
+            )
+        })
+        .collect();
+    let content = render_elements_from_surface_tree(
+        renderer,
+        &surface,
+        location,
+        scale,
+        1.0,
+        Kind::Unspecified,
+    );
+    (content, popups)
+}
+
+fn phys_rect(
+    rect: Rectangle<i32, smithay::utils::Logical>,
+    scale: f64,
+) -> Rectangle<i32, Physical> {
+    let loc: Point<i32, Physical> = rect.loc.to_physical_precise_round(scale);
+    let end: Point<i32, Physical> = (rect.loc + rect.size).to_physical_precise_round(scale);
+    Rectangle::new(
+        loc,
+        Size::from(((end.x - loc.x).max(1), (end.y - loc.y).max(1))),
+    )
+}
+
+/// Maps a rect from content space into visual (animated) space.
+pub(crate) fn transform_rect(
+    rect: Rectangle<i32, smithay::utils::Logical>,
+    content: Rectangle<i32, smithay::utils::Logical>,
+    visual: Rectangle<i32, smithay::utils::Logical>,
+) -> Rectangle<i32, smithay::utils::Logical> {
+    if content.size.w <= 0 || content.size.h <= 0 || visual.size.w <= 0 || visual.size.h <= 0 {
+        return rect;
+    }
+    let rx = f64::from(visual.size.w) / f64::from(content.size.w);
+    let ry = f64::from(visual.size.h) / f64::from(content.size.h);
+    Rectangle::new(
+        (
+            visual.loc.x + ((rect.loc.x - content.loc.x) as f64 * rx).round() as i32,
+            visual.loc.y + ((rect.loc.y - content.loc.y) as f64 * ry).round() as i32,
+        )
+            .into(),
+        (
+            ((rect.size.w as f64 * rx).round() as i32).max(1),
+            ((rect.size.h as f64 * ry).round() as i32).max(1),
+        )
+            .into(),
+    )
+}
+
+/// Draws windows back-to-front with rounded content and cached decorations.
+///
+/// Doing this manually (instead of through `space_render_elements`) lets each
+/// window set the renderer's corner radius before its surface trees are drawn.
+/// Popups and subsurfaces are drawn with the same radius; for ordinary
+/// single-surface clients this is exactly the window corner.
+pub fn draw_windows(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    scale: f64,
+) -> anyhow::Result<()> {
+    use smithay::backend::renderer::element::AsRenderElements as _;
+
+    let focused = state.focused.clone();
+    // Refresh every cache first; this needs `&mut state.views`, so it cannot
+    // overlap the element construction below.
+    refresh_shadows_gated(
+        &mut state.views,
+        &state.settings,
+        &state.focused,
+        state.settings_fp,
+        state.edge_resize_active,
+    );
+    // Titlebar/border caches refresh here so per-window chrome below
+    // draws in stack order (background chrome must not cover foreground
+    // windows).
+    refresh_window_chrome(state);
+    let settings = &state.settings;
+    {
+        let bar_h = state.titlebar_style.height;
+        let pointer = state.pointer_location;
+        for view in &mut state.views {
+            for client in &mut view.clients {
+                if client.fullscreen {
+                    fullscreen_bar_slide(client, pointer, bar_h);
+                }
+            }
+        }
+    }
+
+    struct Data {
+        window: smithay::desktop::Window,
+        location: smithay::utils::Point<i32, smithay::utils::Logical>,
+        radii: [f32; 4],
+        content_alpha: f32,
+        shadow: Option<crate::decor::Decoration>,
+        content: Rectangle<i32, smithay::utils::Logical>,
+        visual: Option<Rectangle<i32, smithay::utils::Logical>>,
+        /// Physical size of the committed surface geometry (the buffer's
+        /// logical size). Differs from the frame content size while a
+        /// resize configure is uncommitted; the draw then stretches the
+        /// buffer geometry rect onto the frame content rect so exactly
+        /// one coherent image covers the window (see draws loop).
+        buffer_geo: Size<i32, Physical>,
+        natural_visual: bool,
+        border: Option<crate::decor::Decoration>,
+        maximize_anim: bool,
+        titlebar: Option<(
+            smithay::backend::renderer::element::memory::MemoryRenderBuffer,
+            Point<i32, smithay::utils::Logical>,
+            Size<i32, Buffer>,
+            Size<i32, Buffer>,
+        )>,
+    }
+    let mut data = Vec::new();
+    for window in state.space.elements() {
+        let Some(location) = state.space.element_location(window) else {
+            continue;
+        };
+        let Some(view) = state
+            .views
+            .iter()
+            .find(|view| view.clients.iter().any(|client| &client.window == window))
+        else {
+            continue;
+        };
+        let Some(client) = view.clients.iter().find(|client| &client.window == window) else {
+            continue;
+        };
+        if state.genie.as_ref().is_some_and(|g| &g.window == window) {
+            continue;
+        }
+        if client.closing_since.is_some() {
+            continue;
+        }
+        let is_focused = focused.as_ref() == Some(window);
+        let (eff_radius, eff_opacity, _eff_game) =
+            crate::decor::effective_light(settings, client);
+        let mut radii = [eff_radius.max(0) as f32; 4];
+        // An attached titlebar squares the content's top corners so there is
+        // no rounded gap between the bar and the client surface. Bottom
+        // corners stay rounded.
+        if client.titlebar_visible
+            && client
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.bar.is_some())
+            && settings.titlebar.attached
+        {
+            radii[0] = settings.titlebar.bottom_radius.max(0) as f32;
+            radii[1] = settings.titlebar.bottom_radius.max(0) as f32;
+        }
+        let content_alpha = if is_focused {
+            settings.appearance.active_opacity
+        } else {
+            settings.appearance.inactive_opacity
+        } * eff_opacity
+            * transition_alpha(state.workspace_transition.as_ref(), client.tags);
+        let max_visual = crate::state::maximize_progress(client, settings)
+            .map(|(_, rect)| rect);
+        let visual = max_visual.or_else(|| {
+                let scale_factor = crate::state::open_animation_scale(client, settings);
+                (scale_factor < 0.999).then(|| {
+                    let content = client
+                        .frame
+                        .as_ref()
+                        .map_or(Rectangle::from_size((1, 1).into()), |frame| frame.content);
+                    let outer = client
+                        .frame
+                        .as_ref()
+                        .map_or(content, |frame| frame.outer());
+                    scaled_center_outer(content, outer, scale_factor)
+                })
+            });
+        let buffer_geo = {
+            let g = window.geometry();
+            let a: Point<i32, Physical> = g.loc.to_physical_precise_round(scale);
+            let b: Point<i32, Physical> = (g.loc + g.size).to_physical_precise_round(scale);
+            Size::from(((b.x - a.x).max(1), (b.y - a.y).max(1)))
+        };
+        let natural_visual = (max_visual.is_some()
+            && buffer_geo
+                == phys_rect(
+                    client
+                        .frame
+                        .as_ref()
+                        .map_or(Rectangle::from_size((1, 1).into()), |frame| frame.content),
+                    scale,
+                )
+                .size)
+            || client.move_anim.as_ref().is_some_and(|anim| {
+                buffer_geo == phys_rect(anim.to, scale).size
+            });
+        data.push(Data {
+            window: window.clone(),
+            location,
+            radii,
+            content_alpha: (content_alpha * crate::state::open_animation_alpha(client, settings))
+                .clamp(0.0, 1.0),
+            maximize_anim: client.maximize_anim.is_some(),
+            shadow: {
+                let _ = visual;
+                client.shadow.clone()
+            },
+            visual,
+            buffer_geo,
+            natural_visual,
+            border: client.border.clone(),
+            titlebar: client.frame.as_ref().and_then(|frame| {
+                let pad = client.titlebar.pad;
+                match frame.bar {
+                    Some(bar) => Some((
+                        client.titlebar.buffer.clone(),
+                        client.titlebar.texture_location(bar.loc),
+                        // Logical texture size from the CURRENT bar rect:
+                        // the cached texture may be stale-sized (rebuild
+                        // hysteresis), and drawing it at its pixel size
+                        // leaves the bar shorter than the window.
+                        smithay::utils::Size::from((
+                            bar.size.w + pad * 2,
+                            bar.size.h + pad * 2,
+                        )),
+                        client.titlebar.texture_size(),
+                    )),
+                    None if client.fullscreen && client.titlebar_visible => {
+                        let bar_h = settings.titlebar.height.max(1);
+                        if client.fs_bar_slide <= -bar_h {
+                            return None;
+                        }
+                        Some((
+                            client.titlebar.buffer.clone(),
+                            smithay::utils::Point::from((
+                                frame.content.loc.x - pad,
+                                frame.content.loc.y + client.fs_bar_slide - pad,
+                            )),
+                            smithay::utils::Size::from((
+                                frame.content.size.w.max(1) + pad * 2,
+                                bar_h + pad * 2,
+                            )),
+                            client.titlebar.texture_size(),
+                        ))
+                    }
+                    None => None,
+                }
+            }),
+            content: client
+                .frame
+                .as_ref()
+                .map_or(Rectangle::from_size((1, 1).into()), |frame| frame.content),
+        });
+    }
+
+    let mut draws = Vec::with_capacity(data.len());
+    for entry in data {
+        let (elements, popup_elements) = window_elements(
+            renderer,
+            &entry.window,
+            entry.location.to_physical_precise_round(scale),
+            scale,
+        );
+        let titlebar = entry.titlebar.as_ref().and_then(|(buffer, location, size, src_size)| {
+            let (loc, sz) = match entry.visual {
+                Some(visual) => {
+                    let rect = transform_rect(
+                        Rectangle::new(*location, Size::from(((*size).w, (*size).h))),
+                        entry.content,
+                        visual,
+                    );
+                    (rect.loc, rect.size)
+                }
+                None => (*location, Size::from((size.w, size.h))),
+            };
+            titlebar_element(
+                renderer,
+                buffer,
+                loc,
+                smithay::utils::Size::<i32, Buffer>::from((sz.w, sz.h)),
+                *src_size,
+                scale,
+            )
+        });
+        let border = entry.border.as_ref().and_then(|border| {
+            border_element(renderer, entry.visual.unwrap_or(entry.content), border, scale)
+        });
+        // Offsets are relative to the content rectangle; `from_buffer` takes an
+        // absolute position, so add the location here.
+        let shadow = entry.shadow.as_ref().and_then(|decoration| {
+            MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                {
+                    let p: Point<i32, Physical> = (entry.location
+                        + smithay::utils::Point::<i32, smithay::utils::Logical>::from((
+                            decoration.offset.x,
+                            decoration.offset.y,
+                        )))
+                    .to_physical_precise_round(scale);
+                    Point::<f64, Physical>::from((f64::from(p.x), f64::from(p.y)))
+                },
+                &decoration.buffer,
+                None,
+                None,
+                Some(smithay::utils::Size::<i32, smithay::utils::Logical>::from((
+                    (decoration.size.w + entry.content.size.w - decoration.built_content.w).max(1),
+                    (decoration.size.h + entry.content.size.h - decoration.built_content.h).max(1),
+                ))),
+                Kind::Unspecified,
+            )
+            .ok()
+        });
+        let content_phys = phys_rect(entry.content, scale);
+        // Resize transition: the committed buffer still has the previous
+        // geometry size while the frame already has the new one. Map the
+        // buffer's geometry rect onto the frame content rect (the same
+        // content->visual remap maximize uses) so the single content draw
+        // covers the whole window rect every frame. Drawing the stale
+        // buffer 1:1 at the new location and clipping it left the
+        // right/bottom strips uncovered (stale retained pixels / patch
+        // showing through as a second offset copy of the window).
+        // Settled windows (buffer geometry == frame content) keep the
+        // identity path; CSD margins scale with the buffer either way.
+        let transform = match entry.visual {
+            Some(visual) => Some((content_phys, phys_rect(visual, scale))),
+            // Interactive resize (Hyprland): buffer at natural size,
+            // cropped by the clip; exposed edges show live blur.
+            None if state.edge_resize_active => None,
+            None if entry.buffer_geo != content_phys.size
+                && entry.buffer_geo.w > 0
+                && entry.buffer_geo.h > 0
+                && content_phys.size.w > 0
+                && content_phys.size.h > 0 =>
+            {
+                Some((
+                    Rectangle::new(content_phys.loc, entry.buffer_geo),
+                    content_phys,
+                ))
+            }
+            None => None,
+        };
+        draws.push(WindowDraw {
+            elements,
+            shadow,
+            margins: visible_margins(&entry.window, entry.content.size),
+            natural_visual: entry.natural_visual,
+            radii: entry.radii,
+            content_alpha: entry.content_alpha,
+            content_phys: entry
+                .visual
+                .map_or(content_phys, |visual| phys_rect(visual, scale)),
+            transform,
+            popup_elements,
+            titlebar,
+            border,
+        });
+    }
+
+    if let Err(err) = renderer.wait_for_uploads() {
+        tracing::trace!(?err, "texture uploads pending; continuing frame");
+    }
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let full = [Rectangle::from_size(size)];
+    let mut framebuffer = renderer.bind(target)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut frame = loop {
+        match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    for draw in &draws {
+        frame.set_content_alpha(draw.content_alpha);
+        if let Some(shadow) = &draw.shadow {
+            draw_element_scaled(&mut frame, shadow, &full, scale, None, draw.transform)?;
+        }
+        let clip_rect = {
+            let (ml, mt, mr, mb) = draw.margins;
+            let (rx, ry) = if draw.natural_visual {
+                (1.0, 1.0)
+            } else if let Some((src_rect, dst_rect)) = draw.transform {
+                (
+                    f64::from(dst_rect.size.w) / f64::from(src_rect.size.w.max(1)),
+                    f64::from(dst_rect.size.h) / f64::from(src_rect.size.h.max(1)),
+                )
+            } else {
+                (1.0, 1.0)
+            };
+            let inset_x = |v: i32| (f64::from(v) * scale * rx).round() as i32;
+            let inset_y = |v: i32| (f64::from(v) * scale * ry).round() as i32;
+            Rectangle::new(
+                (
+                    draw.content_phys.loc.x + inset_x(ml),
+                    draw.content_phys.loc.y + inset_y(mt),
+                )
+                    .into(),
+                (
+                    (draw.content_phys.size.w - inset_x(ml + mr)).max(1),
+                    (draw.content_phys.size.h - inset_y(mt + mb)).max(1),
+                )
+                    .into(),
+            )
+        };
+        for element in &draw.elements {
+            draw_content_element(
+                &mut frame,
+                element,
+                scale,
+                clip_rect,
+                draw.radii,
+                draw.transform,
+                draw.natural_visual,
+            )?;
+        }
+        frame.set_corner_radii([0.0; 4]);
+        if let Some(titlebar) = &draw.titlebar {
+            draw_element(&mut frame, titlebar, &full, scale, None)?;
+        }
+        if let Some(border) = &draw.border {
+            draw_element(&mut frame, border, &full, scale, None)?;
+        }
+        // Popups render last within the window: above its own chrome.
+        for element in &draw.popup_elements {
+            draw_element(&mut frame, element, &full, scale, None)?;
+        }
+        frame.set_content_alpha(1.0);
+    }
+    let sync = frame.finish()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    Ok(())
+}
+
+/// Draws only the configuration error card above windows. Per-window
+/// titlebars/borders are drawn interleaved in stack order by
+/// draw_windows/draw_windows_local_blur.
+pub fn draw_chrome(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    scale: f64,
+) -> anyhow::Result<()> {
+    let Some(element) = error_card_element(renderer, state, scale) else {
+        return Ok(());
+    };
+    if let Err(err) = renderer.wait_for_uploads() {
+        tracing::trace!(?err, "texture uploads pending; continuing frame");
+    }
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let full = [Rectangle::from_size(size)];
+    let mut framebuffer = renderer.bind(target)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut frame = loop {
+        match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    draw_element(&mut frame, &element, &full, scale, None)?;
+    let _sync = frame.finish()?;
+    Ok(())
+}
+
+/// Draws a full-output backdrop texture without clearing.
+pub fn draw_backdrop(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    texture: &copland::vulkan::VulkanTexture,
+) -> anyhow::Result<()> {
+    if let Err(err) = renderer.wait_for_uploads() {
+        tracing::trace!(?err, "texture uploads pending; continuing frame");
+    }
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let full = [Rectangle::from_size(size)];
+    let mut framebuffer = renderer.bind(target)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut frame = loop {
+        match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    frame.render_texture_from_to(
+        texture,
+        Rectangle::<f64, Buffer>::from_size(
+            (f64::from(texture.width), f64::from(texture.height)).into(),
+        ),
+        Rectangle::<i32, Physical>::from_size(size),
+        &full,
+        &[],
+        smithay::utils::Transform::Normal,
+        1.0,
+    )?;
+    let sync = frame.finish()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    Ok(())
+}
+
+/// Captures the current target into a texture of the same size.
+pub fn capture_target(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    destination: &copland::vulkan::VulkanTexture,
+) -> anyhow::Result<()> {
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let mut framebuffer = renderer.bind(target)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut frame = loop {
+        match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    frame.capture_into(destination, (0, 0).into())?;
+    let sync = frame.finish()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    Ok(())
+}
+
+/// Replaces only the window content areas with a blurred scene snapshot.
+///
+/// The sharp wallpaper and the blur outside windows are left untouched; each
+/// window gets the blurred scene clipped to its content rectangle and is then
+/// redrawn with its configured opacity. Borders and titlebars are redrawn by
+/// the caller afterwards so the blur never covers chrome.
+pub fn draw_blurred_windows(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    blurred: &copland::vulkan::VulkanTexture,
+) -> anyhow::Result<()> {
+    use smithay::backend::renderer::element::AsRenderElements as _;
+
+    struct Entry {
+        elements: Vec<
+            <smithay::desktop::Window as smithay::backend::renderer::element::AsRenderElements<
+                copland::vulkan::NativeRenderer,
+            >>::RenderElement,
+        >,
+        content: Rectangle<i32, smithay::utils::Logical>,
+        outer: Rectangle<i32, smithay::utils::Logical>,
+        content_radii: [f32; 4],
+        outer_radii: [f32; 4],
+        alpha: f32,
+    }
+
+    let settings = state.settings.clone();
+    let focused = state.focused.clone();
+    let mut entries = Vec::new();
+    for window in state.space.elements() {
+        let Some(location) = state.space.element_location(window) else {
+            continue;
+        };
+        let Some(view) = state
+            .views
+            .iter()
+            .find(|view| view.clients.iter().any(|client| &client.window == window))
+        else {
+            continue;
+        };
+        let Some(client) = view.clients.iter().find(|client| &client.window == window) else {
+            continue;
+        };
+        if client.closing_since.is_some() {
+            continue;
+        }
+        let Some(frame) = client.frame.as_ref() else {
+            continue;
+        };
+        let is_focused = focused.as_ref() == Some(window);
+        let effective = crate::decor::effective(&settings, client, is_focused);
+        let mut content_radii = [effective.radius.max(0) as f32; 4];
+        let mut outer_radii = [effective.radius.max(0) as f32; 4];
+        if client.titlebar_visible && frame.bar.is_some() && settings.titlebar.attached {
+            content_radii[0] = settings.titlebar.bottom_radius.max(0) as f32;
+            content_radii[1] = settings.titlebar.bottom_radius.max(0) as f32;
+            outer_radii[0] = settings.titlebar.radius.max(0) as f32;
+            outer_radii[1] = settings.titlebar.radius.max(0) as f32;
+        }
+        let alpha = if is_focused {
+            settings.appearance.active_opacity
+        } else {
+            settings.appearance.inactive_opacity
+        } * effective.opacity;
+        let elements =
+            window.render_elements(renderer, location.to_physical(1), Scale::from(1.0), 1.0);
+        entries.push(Entry {
+            elements,
+            content: frame.content,
+            outer: frame.outer(),
+            content_radii,
+            outer_radii,
+            alpha: alpha.clamp(0.0, 1.0),
+        });
+    }
+
+    if let Err(err) = renderer.wait_for_uploads() {
+        tracing::trace!(?err, "texture uploads pending; continuing frame");
+    }
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let full = [Rectangle::from_size(size)];
+    // The blur may be at a reduced resolution; map the target rectangle back
+    // into the blurred texture's coordinate space.
+    let blur_scale_x = f64::from(blurred.width) / f64::from(target.width.max(1));
+    let blur_scale_y = f64::from(blurred.height) / f64::from(target.height.max(1));
+    let mut framebuffer = renderer.bind(target)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut frame = loop {
+        match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    for entry in &entries {
+        let source = Rectangle::<f64, Buffer>::new(
+            (
+                f64::from(entry.outer.loc.x) * blur_scale_x,
+                f64::from(entry.outer.loc.y) * blur_scale_y,
+            )
+                .into(),
+            (
+                f64::from(entry.outer.size.w) * blur_scale_x,
+                f64::from(entry.outer.size.h) * blur_scale_y,
+            )
+                .into(),
+        );
+        let destination = Rectangle::<i32, Physical>::new(
+            entry.outer.loc.to_physical(1),
+            entry.outer.size.to_physical(1),
+        );
+        frame.set_corner_radii(entry.outer_radii);
+        frame.render_texture_from_to(
+            blurred,
+            source,
+            destination,
+            &full,
+            &[],
+            smithay::utils::Transform::Normal,
+            1.0,
+        )?;
+        frame.set_content_alpha(entry.alpha);
+        frame.set_corner_radii(entry.content_radii);
+        for element in &entry.elements {
+            draw_element(&mut frame, element, &full, 1.0, None)?;
+        }
+        frame.set_content_alpha(1.0);
+        frame.set_corner_radii([0.0; 4]);
+    }
+    let sync = frame.finish()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    Ok(())
+}
+
+/// Captures a region of the current target into a same-sized texture.
+pub fn capture_target_region(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    destination: &copland::vulkan::VulkanTexture,
+    origin: smithay::utils::Point<i32, smithay::utils::Buffer>,
+) -> anyhow::Result<()> {
+    // Short busy deadline: sleeping here for seconds blocks input
+    // processing on the main thread. Failing fast lets the caller draw
+    // without this capture and retry on the next frame.
+    capture_target_region_deadline(
+        renderer,
+        target,
+        destination,
+        origin,
+        std::time::Duration::from_millis(50),
+    )
+}
+
+/// `capture_target_region` with an explicit busy deadline. Per-entry
+/// backdrop patches pass 2ms: when the renderer is backpressured the
+/// patch is skipped this frame (the window draws over the sharp
+/// scene beneath it for one present) instead of stalling input
+/// processing in 1ms sleep polls — with several entries per present
+/// the 50ms budget multiplied into the dominant resize-frame cost.
+fn capture_target_region_deadline(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    destination: &copland::vulkan::VulkanTexture,
+    origin: smithay::utils::Point<i32, smithay::utils::Buffer>,
+    busy_budget: std::time::Duration,
+) -> anyhow::Result<()> {
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let mut framebuffer = renderer.bind(target)?;
+    let deadline = std::time::Instant::now() + busy_budget;
+    let mut frame = loop {
+        match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    if let Err(err) = frame.capture_into(destination, origin) {
+        // Finish rather than abandon the frame: dropping an unfinished
+        // VulkanFrame blocks in its fence wait and stalls later renders.
+        let _ = frame.finish();
+        return Err(err.into());
+    }
+    let sync = frame.finish()?;
+    // The capture is read back immediately (blur input, snapshot,
+    // genie bake). Frames finish async-retained, and a following
+    // submission can otherwise sample the destination before the
+    // copy lands — the capture then shows stale/previous contents
+    // (a ghost of the previous scene in the patch). Wait briefly.
+    wait_sync(renderer, &sync);
+    Ok(())
+}
+
+/// Polls a sync point for up to 50ms (1ms sleeps, like the render
+/// acquisition loops); proceeds regardless on timeout/error so a
+/// backpressured queue degrades to the previous async behavior for
+/// one present instead of stalling the frame.
+fn wait_sync(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    sync: &smithay::backend::renderer::sync::SyncPoint,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    loop {
+        match renderer.wait(sync) {
+            Ok(()) => return,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Draws windows with a blurred backdrop captured *before* each window.
+///
+/// `wallpaper_blur` selects xray mode: the source is the blurred shell
+/// wallpaper and no per-window capture happens. Otherwise the current target
+/// region behind the window is captured and blurred, so the blur contains the
+/// wallpaper and every window below the current one, never the window itself.
+/// The blurred patch is clipped to the window outer rectangle, titlebar
+/// included, and drawn behind the client surface.
+pub fn draw_windows_local_blur(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    wallpaper_blur: Option<&copland::vulkan::VulkanTexture>,
+    blur: &mut copland::vulkan::NativeBlur,
+    scale: f64,
+) -> anyhow::Result<()> {
+    use smithay::backend::renderer::element::AsRenderElements as _;
+
+    struct Entry {
+        elements: Vec<
+            <smithay::desktop::Window as smithay::backend::renderer::element::AsRenderElements<
+                copland::vulkan::NativeRenderer,
+            >>::RenderElement,
+        >,
+        shadow: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
+        outer: Rectangle<i32, smithay::utils::Logical>,
+        margins: (i32, i32, i32, i32),
+        outer_phys: Rectangle<i32, Physical>,
+        content_phys: Rectangle<i32, Physical>,
+        visual_phys: Option<Rectangle<i32, Physical>>,
+        natural_visual: bool,
+        /// Content->visual remap for draw_element_scaled: the maximize
+        /// visual when animating (unused; entries are skipped then), or
+        /// the resize-transition stretch (buffer geometry rect -> frame
+        /// content rect) while the committed buffer lags the frame size.
+        content_transform: Option<(Rectangle<i32, Physical>, Rectangle<i32, Physical>)>,
+        popup_elements: Vec<
+            smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+                copland::vulkan::NativeRenderer,
+            >,
+        >,
+        titlebar: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
+        border: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
+        game: bool,
+        content_radii: [f32; 4],
+        outer_radii: [f32; 4],
+        alpha: f32,
+        id: u64,
+        opaque: bool,
+    }
+
+    let focused = state.focused.clone();
+    refresh_shadows_gated(
+        &mut state.views,
+        &state.settings,
+        &state.focused,
+        state.settings_fp,
+        state.edge_resize_active,
+    );
+    // Titlebar/border caches refresh here so per-window chrome below
+    // draws in stack order (background chrome must not cover foreground
+    // windows).
+    refresh_window_chrome(state);
+    let settings = &state.settings;
+    {
+        let bar_h = state.titlebar_style.height;
+        let pointer = state.pointer_location;
+        for view in &mut state.views {
+            for client in &mut view.clients {
+                if client.fullscreen {
+                    fullscreen_bar_slide(client, pointer, bar_h);
+                }
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    for window in state.space.elements() {
+        let Some(location) = state.space.element_location(window) else {
+            continue;
+        };
+        let Some(view) = state
+            .views
+            .iter()
+            .find(|view| view.clients.iter().any(|client| &client.window == window))
+        else {
+            continue;
+        };
+        let Some(client) = view.clients.iter().find(|client| &client.window == window) else {
+            continue;
+        };
+        if state.genie.as_ref().is_some_and(|g| &g.window == window) {
+            continue;
+        }
+        if client.closing_since.is_some() {
+            continue;
+        }
+        let Some(frame) = client.frame.as_ref() else {
+            continue;
+        };
+        let is_focused = focused.as_ref() == Some(window);
+        let (eff_radius, eff_opacity, eff_game) =
+            crate::decor::effective_light(settings, client);
+        let mut content_radii = [eff_radius.max(0) as f32; 4];
+        let mut outer_radii = [eff_radius.max(0) as f32; 4];
+        if client.titlebar_visible && frame.bar.is_some() && settings.titlebar.attached {
+            content_radii[0] = settings.titlebar.bottom_radius.max(0) as f32;
+            content_radii[1] = settings.titlebar.bottom_radius.max(0) as f32;
+            outer_radii[0] = settings.titlebar.radius.max(0) as f32;
+            outer_radii[1] = settings.titlebar.radius.max(0) as f32;
+        }
+        let alpha = (if is_focused {
+            settings.appearance.active_opacity
+        } else {
+            settings.appearance.inactive_opacity
+        } * eff_opacity
+            * crate::state::open_animation_alpha(client, settings)
+            * transition_alpha(state.workspace_transition.as_ref(), client.tags))
+        .clamp(0.0, 1.0);
+        let max_visual = crate::state::maximize_progress(client, settings)
+            .map(|(_, rect)| rect);
+        let visual = max_visual.or_else(|| {
+                let scale_factor = crate::state::open_animation_scale(client, settings);
+                (scale_factor < 0.999)
+                    .then(|| scaled_center_outer(frame.content, frame.outer(), scale_factor))
+            });
+        let elements_started = std::time::Instant::now();
+        let (elements, popup_elements) =
+            window_elements(renderer, window, location.to_physical_precise_round(scale), scale);
+        if elements_started.elapsed() > std::time::Duration::from_millis(50) {
+            tracing::warn!(elapsed = ?elements_started.elapsed(), "slow render_elements");
+        }
+        let shadow = client.shadow.as_ref()
+        .and_then(|shadow| {
+            MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                {
+                    let p: Point<i32, Physical> =
+                        smithay::utils::Point::<i32, smithay::utils::Logical>::from((
+                            frame.content.loc.x + shadow.offset.x,
+                            frame.content.loc.y + shadow.offset.y,
+                        ))
+                        .to_physical_precise_round(scale);
+                    Point::<f64, Physical>::from((f64::from(p.x), f64::from(p.y)))
+                },
+                &shadow.buffer,
+                None,
+                None,
+                Some(smithay::utils::Size::<i32, smithay::utils::Logical>::from((
+                    (shadow.size.w + frame.content.size.w - shadow.built_content.w).max(1),
+                    (shadow.size.h + frame.content.size.h - shadow.built_content.h).max(1),
+                ))),
+                Kind::Unspecified,
+            )
+            .ok()
+        });
+        let titlebar = client.frame.as_ref().and_then(|frame| {
+            let (loc, size) = match frame.bar {
+                Some(bar) => match visual {
+                    Some(visual) => {
+                        let texture_rect = Rectangle::new(
+                            client.titlebar.texture_location(bar.loc),
+                            Size::from((
+                                bar.size.w + client.titlebar.pad * 2,
+                                bar.size.h + client.titlebar.pad * 2,
+                            )),
+                        );
+                        let rect = transform_rect(texture_rect, frame.content, visual);
+                        (rect.loc, rect.size)
+                    }
+                    None => (
+                        client.titlebar.texture_location(bar.loc),
+                        Size::from((
+                            bar.size.w + client.titlebar.pad * 2,
+                            bar.size.h + client.titlebar.pad * 2,
+                        )),
+                    ),
+                },
+                None if client.fullscreen && client.titlebar_visible => {
+                    let bar_h = settings.titlebar.height.max(1);
+                    if client.fs_bar_slide <= -bar_h {
+                        return None;
+                    }
+                    (
+                        smithay::utils::Point::from((
+                            frame.content.loc.x - client.titlebar.pad,
+                            frame.content.loc.y + client.fs_bar_slide - client.titlebar.pad,
+                        )),
+                        Size::from((
+                            frame.content.size.w.max(1) + client.titlebar.pad * 2,
+                            bar_h + client.titlebar.pad * 2,
+                        )),
+                    )
+                }
+                None => return None,
+            };
+            titlebar_element(
+                renderer,
+                &client.titlebar.buffer,
+                loc,
+                smithay::utils::Size::<i32, Buffer>::from((size.w, size.h)),
+                client.titlebar.texture_size(),
+                scale,
+            )
+        });
+        let border = client.border.as_ref().and_then(|border| {
+            border_element(renderer, visual.unwrap_or(frame.content), border, scale)
+        });
+        let outer = visual.map_or_else(
+            || frame.outer(),
+            |visual| transform_rect(frame.outer(), frame.content, visual),
+        );
+        let outer_phys = phys_rect(outer, scale);
+        // Full-coverage opaque region (corner+center samples)? Apps
+        // with opaque content set one (GTK/Qt); anything else keeps
+        // the blurred backdrop patch.
+        let opaque = alpha > 0.999
+            && !eff_game
+            && crate::state::window_root_surface(window).is_some_and(|surface| {
+            smithay::wayland::compositor::with_states(&surface, |states| {
+                let mut guard = states
+                    .cached_state
+                    .get::<smithay::wayland::compositor::SurfaceAttributes>();
+                let attrs = guard.current();
+                attrs.opaque_region.as_ref().is_some_and(|region| {
+                    let (w, h) = (frame.content.size.w, frame.content.size.h);
+                    [(0, 0), (w, 0), (0, h), (w, h), (w / 2, h / 2)]
+                        .iter()
+                        .all(|&p| region.contains(p))
+                })
+            })
+        });
+        // Resize transition stretch (see draw_windows): while the
+        // committed buffer geometry still has the previous size, remap
+        // it onto the frame content rect so the single content draw
+        // covers the whole window instead of leaving strips to the
+        // patch/retained pixels.
+        let content_phys = phys_rect(frame.content, scale);
+        let visual_phys = visual.map(|rect| phys_rect(rect, scale));
+        let mut natural_visual = false;
+        let content_transform = {
+            let g = window.geometry();
+            let a: Point<i32, Physical> = g.loc.to_physical_precise_round(scale);
+            let b: Point<i32, Physical> = (g.loc + g.size).to_physical_precise_round(scale);
+            let buffer_geo = Size::from(((b.x - a.x).max(1), (b.y - a.y).max(1)));
+            let src_rect = if buffer_geo != content_phys.size
+                && buffer_geo.w > 0
+                && buffer_geo.h > 0
+                && content_phys.size.w > 0
+                && content_phys.size.h > 0
+            {
+                Rectangle::new(content_phys.loc, buffer_geo)
+            } else {
+                content_phys
+            };
+            natural_visual = (max_visual.is_some() && buffer_geo == content_phys.size)
+                || client
+                    .move_anim
+                    .as_ref()
+                    .is_some_and(|anim| buffer_geo == phys_rect(anim.to, scale).size);
+            let dst_rect = visual_phys.unwrap_or(content_phys);
+            // Interactive resize: natural buffer size, cropped by the
+            // visible clip (Hyprland squish), blur fills the exposed edge.
+            if state.edge_resize_active && visual_phys.is_none() {
+                None
+            } else {
+                (src_rect != dst_rect).then_some((src_rect, dst_rect))
+            }
+        };
+        entries.push(Entry {
+            elements,
+            shadow,
+            outer,
+            margins: visible_margins(window, frame.content.size),
+            content_phys,
+            visual_phys,
+            natural_visual,
+            content_transform,
+            popup_elements,
+            titlebar,
+            border,
+            game: eff_game,
+            outer_phys,
+            content_radii,
+            outer_radii,
+            alpha: alpha.clamp(0.0, 1.0),
+            id: client.id,
+            opaque,
+        });
+    }
+
+    let options = copland::vulkan::BlurOptions {
+        passes: settings.effects.blur_passes,
+        offset: settings.effects.blur_radius,
+        downsample: settings.effects.blur_downsample,
+        noise: settings.effects.blur_noise,
+        noise_mono: settings.effects.blur_noise_mono,
+    };
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let full = [Rectangle::from_size(size)];
+
+    let (mut bd_hits, mut bd_misses) = (0u32, 0u32);
+    for entry in &entries {
+        // Clamp the capture to the target: maximized/fullscreen outers
+        // extend past the target (border/shadow), and capture_into
+        // rejects out-of-bounds regions, which silently disabled blur
+        // for maximized windows.
+        let clamped = entry.outer_phys.intersection(Rectangle::from_size(size));
+        // Fully opaque content hides the backdrop patch everywhere
+        // except the rounded-corner triangles, so capturing+blurring
+        // it is pure cost. (Fading windows keep the patch: alpha<1
+        // shows it through the whole surface.)
+        let patch = if entry.game
+            || clamped.is_none()
+            || (entry.opaque && entry.alpha > 0.999)
+        {
+            None
+        } else if let Some(wallpaper) = wallpaper_blur {
+            Some((wallpaper.clone(), false, entry.outer_phys, false))
+        } else {
+            // Capture the full outer rect; the draw splits it into a
+            // full-width top band (titlebar arc at the outer corners)
+            // and a margin-inset main piece (visible-corner arcs).
+            let capture_rect = clamped.unwrap();
+            let mut rect = capture_rect;
+            {
+                let (ml, mt, mr, mb) = entry.margins;
+                let top_inset = if entry.titlebar.is_some() { 0 } else { mt };
+                let inset_phys = |v: i32| (f64::from(v) * scale).round() as i32;
+                rect = Rectangle::new(
+                    (
+                        rect.loc.x + inset_phys(ml),
+                        rect.loc.y + inset_phys(top_inset),
+                    )
+                        .into(),
+                    (
+                        (rect.size.w - inset_phys(ml + mr)).max(1),
+                        (rect.size.h - inset_phys(top_inset + mb)).max(1),
+                    )
+                        .into(),
+                );
+            }
+            // Reuse the previous present's blurred backdrop when the
+            // scene beneath this window has not committed since
+            // (backdrop_version unchanged): capturing and blurring
+            // again every present is the dominant frame cost.
+            let blur_key = (
+                settings.effects.blur_passes,
+                settings.effects.blur_radius,
+                settings.effects.blur_downsample,
+                settings.effects.blur_noise.to_bits(),
+                settings.effects.blur_noise_mono,
+            );
+            // A patch younger than BACKDROP_MIN_RECAPTURE is reused
+            // even if the version moved: the patch is blurred, so a
+            // stale backdrop is not perceptible, while recapturing
+            // on every version bump (fullscreen Background/Bottom
+            // shell surfaces commit at animation rate, and shell
+            // canvas ticks land at 1-2/sec in idle) costs a
+            // capture+blur per window per present. 500ms still
+            // recaptures promptly once the scene settles, so the
+            // settled frame is pixel-identical to a fresh capture.
+            //
+            // Reuse is exact-rect only. The previous stretched reuse
+            // (cached patch scaled onto the new rect during an active
+            // resize) made the frost itself resize with the window —
+            // the blurred scene must stay registered to screen space.
+            // While the rect changes (edge drag, resize steps) this
+            // misses and recaptures per frame at the new rect; once
+            // the size settles, exact/age hits resume unchanged.
+            let cached = state
+                .backdrop_cache
+                .get(&entry.id)
+                .and_then(|(version, cached_rect, cached_key, tex, _captured_at)| {
+                    (*cached_rect == capture_rect
+                        && *cached_key == blur_key
+                        && *version == state.backdrop_version)
+                    .then(|| tex.clone())
+                });
+            if let Some(tex) = cached {
+                bd_hits += 1;
+                Some((tex, true, capture_rect, true))
+            } else {
+                bd_misses += 1;
+            let capture_format = target.format().unwrap_or(Fourcc::Abgr8888);
+            let capture_size: smithay::utils::Size<i32, Buffer> =
+                (capture_rect.size.w, capture_rect.size.h).into();
+            let started = std::time::Instant::now();
+            let patch = match renderer.create_buffer(capture_format, capture_size) {
+                Ok(capture) => match capture_target_region_deadline(
+                    renderer,
+                    target,
+                    &capture,
+                    (capture_rect.loc.x, capture_rect.loc.y).into(),
+                    std::time::Duration::from_millis(2),
+                ) {
+                    Ok(()) => match blur.render(renderer, &capture, options) {
+                        Ok((output, sync)) => {
+                            // The patch is sampled by the entry frame
+                            // below (and pooled for reuse); wait for the
+                            // blur writes to land first (see wait_sync).
+                            wait_sync(renderer, &sync);
+                            Some((output, true, capture_rect, true))
+                        }
+                        Err(err) => {
+                            tracing::warn!(?err, "window backdrop blur failed");
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(?err, "window backdrop capture failed");
+                        None
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(?err, "window backdrop texture allocation failed");
+                    None
+                }
+            };
+            if started.elapsed() > std::time::Duration::from_millis(100) {
+                tracing::warn!(
+                    elapsed = ?started.elapsed(),
+                    size = ?capture_size,
+                    "slow backdrop capture"
+                );
+            }
+            if let Some((tex, _, _, _)) = &patch {
+                state.backdrop_cache.insert(
+                    entry.id,
+                    (
+                        state.backdrop_version,
+                        capture_rect,
+                        blur_key,
+                        tex.clone(),
+                        std::time::Instant::now(),
+                    ),
+                );
+            }
+            patch
+            }
+        };
+
+        let entry_started = std::time::Instant::now();
+        let mut framebuffer = renderer.bind(target)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let mut frame = loop {
+            match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+                Ok(frame) => break frame,
+                Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        frame.set_content_alpha(entry.alpha);
+        if let Some(shadow) = &entry.shadow {
+            draw_element_scaled(
+                &mut frame,
+                shadow,
+                &full,
+                scale,
+                None,
+                entry.content_transform,
+            )?;
+        }
+        if let Some((texture, captured, patch_dest, full_capture)) = &patch {
+            if *captured && *full_capture {
+                // Two-piece: margin-inset main piece (visible-corner
+                // arcs) + full-width top band (titlebar top arc at
+                // the outer corners). One inset rect put the top arc
+                // at the margin corner — square frost seam under the
+                // bar on every margin window.
+                let (ml, mt, mr, mb) = entry.margins;
+                let top_inset = if entry.titlebar.is_some() { 0 } else { mt };
+                let inset_phys = |v: i32| (f64::from(v) * scale).round() as i32;
+                let main_dest = Rectangle::new(
+                    (
+                        patch_dest.loc.x + inset_phys(ml),
+                        patch_dest.loc.y + inset_phys(top_inset),
+                    )
+                        .into(),
+                    (
+                        (patch_dest.size.w - inset_phys(ml + mr)).max(1),
+                        (patch_dest.size.h - inset_phys(top_inset + mb)).max(1),
+                    )
+                        .into(),
+                );
+                let main_src = Rectangle::<f64, Buffer>::new(
+                    (
+                        f64::from(main_dest.loc.x - patch_dest.loc.x),
+                        f64::from(main_dest.loc.y - patch_dest.loc.y),
+                    )
+                        .into(),
+                    (
+                        f64::from(main_dest.size.w),
+                        f64::from(main_dest.size.h),
+                    )
+                        .into(),
+                );
+                let radii_main = if entry.titlebar.is_some() {
+                    [0.0, 0.0, entry.outer_radii[2], entry.outer_radii[3]]
+                } else {
+                    entry.outer_radii
+                };
+                frame.set_corner_radii(radii_main.map(|r| r * scale as f32));
+                frame.render_texture_from_to(
+                    texture,
+                    main_src,
+                    main_dest,
+                    &full,
+                    &[],
+                    smithay::utils::Transform::Normal,
+                    1.0,
+                )?;
+                if entry.titlebar.is_some() {
+                    let content_h = entry
+                        .visual_phys
+                        .map_or(entry.content_phys.size.h, |visual| visual.size.h);
+                    let band_h =
+                        (entry.outer_phys.size.h - content_h).clamp(1, patch_dest.size.h);
+                    let band_dest = Rectangle::new(
+                        patch_dest.loc,
+                        (patch_dest.size.w, band_h).into(),
+                    );
+                    let band_src = Rectangle::<f64, Buffer>::from_size((
+                        f64::from(band_dest.size.w),
+                        f64::from(band_dest.size.h),
+                    )
+                    .into());
+                    frame.set_corner_radii([
+                        entry.outer_radii[0] * scale as f32,
+                        entry.outer_radii[1] * scale as f32,
+                        0.0,
+                        0.0,
+                    ]);
+                    frame.render_texture_from_to(
+                        texture,
+                        band_src,
+                        band_dest,
+                        &full,
+                        &[],
+                        smithay::utils::Transform::Normal,
+                        1.0,
+                    )?;
+                }
+            } else {
+                let scale_x = f64::from(texture.width) / f64::from(size.w.max(1));
+                let scale_y = f64::from(texture.height) / f64::from(size.h.max(1));
+                let source = if *captured {
+                    Rectangle::<f64, Buffer>::from_size(
+                        (
+                            f64::from(texture.width),
+                            f64::from(texture.height),
+                        )
+                            .into(),
+                    )
+                } else {
+                    Rectangle::<f64, Buffer>::new(
+                        (
+                            f64::from(entry.outer_phys.loc.x) * scale_x,
+                            f64::from(entry.outer_phys.loc.y) * scale_y,
+                        )
+                            .into(),
+                        (
+                            f64::from(entry.outer_phys.size.w) * scale_x,
+                            f64::from(entry.outer_phys.size.h) * scale_y,
+                        )
+                            .into(),
+                    )
+                };
+                let destination = *patch_dest;
+                frame.set_corner_radii(entry.outer_radii.map(|r| r * scale as f32));
+                frame.render_texture_from_to(
+                    texture,
+                    source,
+                    destination,
+                    &full,
+                    &[],
+                    smithay::utils::Transform::Normal,
+                    1.0,
+                )?;
+            }
+        }
+        let clip_rect = match entry.visual_phys {
+                    Some(visual) => {
+                        let (ml, mt, mr, mb) = entry.margins;
+                        let (rx, ry) = if entry.natural_visual {
+                            (1.0, 1.0)
+                        } else {
+                            (
+                                f64::from(visual.size.w)
+                                    / f64::from(entry.content_phys.size.w.max(1)),
+                                f64::from(visual.size.h)
+                                    / f64::from(entry.content_phys.size.h.max(1)),
+                            )
+                        };
+                        let inset_x = |v: i32| (f64::from(v) * scale * rx).round() as i32;
+                        let inset_y = |v: i32| (f64::from(v) * scale * ry).round() as i32;
+                        Rectangle::new(
+                            (
+                                visual.loc.x + inset_x(ml),
+                                visual.loc.y + inset_y(mt),
+                            )
+                                .into(),
+                            (
+                                (visual.size.w - inset_x(ml + mr)).max(1),
+                                (visual.size.h - inset_y(mt + mb)).max(1),
+                            )
+                                .into(),
+                        )
+                    }
+                    None => {
+                        let (ml, mt, mr, mb) = entry.margins;
+                        let inset_phys = |v: i32| (f64::from(v) * scale).round() as i32;
+                        Rectangle::new(
+                            (
+                                entry.content_phys.loc.x + inset_phys(ml),
+                                entry.content_phys.loc.y + inset_phys(mt),
+                            )
+                                .into(),
+                            (
+                                (entry.content_phys.size.w - inset_phys(ml + mr)).max(1),
+                                (entry.content_phys.size.h - inset_phys(mt + mb)).max(1),
+                            )
+                                .into(),
+                        )
+                    }
+        };
+        for element in &entry.elements {
+            draw_content_element(
+                &mut frame,
+                element,
+                scale,
+                clip_rect,
+                entry.content_radii,
+                entry.content_transform,
+                entry.natural_visual,
+            )?;
+        }
+        frame.set_corner_radii([0.0; 4]);
+        if let Some(titlebar) = &entry.titlebar {
+            draw_element(&mut frame, titlebar, &full, scale, None)?;
+        }
+        if let Some(border) = &entry.border {
+            draw_element(&mut frame, border, &full, scale, None)?;
+        }
+        // Popups render last within the window: above its own chrome.
+        for element in &entry.popup_elements {
+            draw_element(&mut frame, element, &full, scale, None)?;
+        }
+        frame.set_content_alpha(1.0);
+        let sync = frame.finish()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        if entry_started.elapsed() > std::time::Duration::from_millis(50) {
+            tracing::warn!(elapsed = ?entry_started.elapsed(), size = ?entry.outer_phys.size, "slow entry draw");
+        }
+    }
+    if crate::state::Kitwm::zdebug() && (bd_hits > 0 || bd_misses > 0) {
+        tracing::debug!(
+            bd_hits,
+            bd_misses,
+            version = state.backdrop_version,
+            "window backdrop cache"
+        );
+    }
+    // Drop backdrops of windows that are gone so their textures do
+    // not leak GPU memory for the life of the compositor.
+    state
+        .backdrop_cache
+        .retain(|id, _| entries.iter().any(|entry| entry.id == *id));
+    Ok(())
+}
+
+/// Capture margin (physical px, per side) around a layer surface so
+/// blur passes at the patch edge have context instead of smearing
+/// the clamped edge texels. The vendored Kawase chain taps
+/// `0.5 * offset` texels per pass at each level (`blur_pass_region`
+/// in the vendored renderer), and downsampled levels span
+/// `2^level` full-resolution texels per tap, so support grows
+/// geometrically with passes when downsampling: sum
+/// `radius * 2^level + 4` (down+up taps plus bilinear slack) over
+/// levels, bounded to 64px per side.
+fn layer_blur_margin(passes: u8, radius: f64, downsample: bool) -> i32 {
+    let radius = if radius.is_finite() { radius.max(0.0) } else { 0.0 };
+    let mut support = 0.0f64;
+    for level in 0..i32::from(passes.clamp(1, 8)) {
+        let span = if downsample {
+            f64::from(1 << level.min(6))
+        } else {
+            1.0
+        };
+        support += radius * span + 4.0;
+    }
+    support.ceil().clamp(0.0, 64.0) as i32
+}
+
+/// Root-surface opaque-region facts for a layer surface: whether the
+/// region covers the whole surface (patch invisible, capture can be
+/// skipped), the single added rect when the region is exactly one
+/// rect (for corner-radius derivation), and a short description for
+/// zdebug logs. Sample points are inset by one texel: the vendored
+/// `RegionAttributes::contains` treats rect ends as exclusive, so
+/// sampling at `(w, h)` would never match a full-size region.
+fn layer_root_opaque(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    geo_size: smithay::utils::Size<i32, smithay::utils::Logical>,
+) -> (bool, Option<Rectangle<i32, smithay::utils::Logical>>, String) {
+    let mut fully_opaque = false;
+    let mut single_rect: Option<Rectangle<i32, smithay::utils::Logical>> = None;
+    let mut desc = "none".to_string();
+    smithay::wayland::compositor::with_states(surface, |states| {
+        let mut guard = states
+            .cached_state
+            .get::<smithay::wayland::compositor::SurfaceAttributes>();
+        let attrs = guard.current();
+        if let Some(region) = attrs.opaque_region.as_ref() {
+            let (w, h) = (geo_size.w, geo_size.h);
+            fully_opaque = [
+                (0, 0),
+                (w.saturating_sub(1), 0),
+                (0, h.saturating_sub(1)),
+                (w.saturating_sub(1), h.saturating_sub(1)),
+                (w / 2, h / 2),
+            ]
+            .iter()
+            .all(|&p| region.contains(p));
+            if region.rects.len() == 1 {
+                let (kind, rect) = region.rects[0];
+                if let smithay::wayland::compositor::RectangleKind::Add = kind {
+                    single_rect = Some(rect);
+                }
+                desc = format!(
+                    "1rect@{}x{}+{}x{}",
+                    rect.loc.x, rect.loc.y, rect.size.w, rect.size.h
+                );
+            } else {
+                desc = format!("{}rects", region.rects.len());
+            }
+            if fully_opaque {
+                desc.push_str(":full");
+            }
+        }
+    });
+    (fully_opaque, single_rect, desc)
+}
+
+/// Alpha-masked backdrop-blur fragment for layer Glass. The patch
+/// must *replace* the backdrop under the surface, not blend over it:
+/// outputting `blurred * alpha` premultiplied still leaks
+/// `(1 - alpha)^2` of the sharp scene through translucent pixels
+/// (the dock stays sharp). Instead the fragment mixes sharp→blurred
+/// by the surface alpha (from an offscreen render of its elements)
+/// and writes opaque, so translucent widget fills composite over a
+/// genuinely frosted backdrop while fully transparent areas keep
+/// the sharp scene untouched. Fullscreen shell canvases frost only
+/// their widgets — no square leak, no whole-desktop frost.
+pub const LAYER_MASK_FRAGMENT: &str = r#"
+precision mediump float;
+uniform sampler2D clarion_tex;
+uniform sampler2D clarion_sharp;
+uniform sampler2D clarion_mask;
+uniform vec2 blur_min;
+uniform vec2 blur_max;
+uniform vec2 mask_min;
+uniform vec2 mask_max;
+uniform float alpha;
+void main() {
+    vec2 t = clarion_v_coords;
+    vec2 buv = mix(blur_min, blur_max, t);
+    vec2 muv = mix(mask_min, mask_max, t);
+    vec3 blurred = texture2D(clarion_tex, buv).rgb;
+    vec3 sharp = texture2D(clarion_sharp, buv).rgb;
+    float a = texture2D(clarion_mask, muv).a * alpha;
+    // Replacement coverage is (near-)binary: wherever the surface
+    // has meaningful alpha the backdrop becomes fully blurred and
+    // opaque (the surface then composites its own translucency over
+    // the frost); wherever alpha is zero the patch writes nothing,
+    // so earlier same-band surfaces are never overwritten with this
+    // entry's sharp capture. A wide ramp leaked sharp scene through
+    // translucent widget fills at partial weight.
+    float m = smoothstep(0.0, 0.25, a);
+    vec3 col = mix(sharp, blurred, m);
+    gl_FragColor = vec4(col * m, m);
+}
+"#;
+
+/// Resolves (and caches) the alpha-mask texture for one layer
+/// surface: its elements rendered into an offscreen texture covering
+/// only the surface's alpha bbox (from a quarter-resolution render,
+/// padded and clamped to the surface), sampled by the caller with
+/// the bbox offset. Re-rendered on every element commit or
+/// geometry/scale change — realtime: a stale mask during shell
+/// animations (dock magnification/morphs) frosts the wrong shape
+/// and reads as a solid-color halo around the live surface. The
+/// bbox-cropped render is what keeps this cheap on huge shell
+/// canvases (widgets are small; the surface is not).
+#[allow(clippy::too_many_arguments)]
+fn layer_mask_texture(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    state: &mut Kitwm,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    geo: Rectangle<i32, Physical>,
+    scale: f64,
+    elements: &[smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+        copland::vulkan::NativeRenderer,
+    >],
+    format: Fourcc,
+    band: smithay::wayland::shell::wlr_layer::Layer,
+    huge: bool,
+) -> Option<(
+    copland::vulkan::VulkanTexture,
+    Option<Rectangle<i32, Physical>>,
+    f32,
+)> {
+    use smithay::backend::renderer::element::{Element as _, RenderElement as _};
+    use smithay::backend::renderer::Frame as _;
+    use smithay::reexports::wayland_server::Resource as _;
+    let commit_key: u64 = elements.iter().fold(
+        0xcbf2_9ce4_8422_2325_u64,
+        |mut acc, element| {
+            let n = element
+                .current_commit()
+                .distance(Some(smithay::backend::renderer::utils::CommitCounter::default()))
+                .unwrap_or(usize::MAX) as u64;
+            acc ^= n.wrapping_add(0x9e37_79b9_7f4a_7c15).wrapping_mul(0x0000_0100_0000_01b3);
+            acc
+        },
+    );
+    let scale_bits = scale.to_bits();
+    let id = surface.id();
+    if let Some((key, cached_geo, cached_scale, _, tex, bbox, max_alpha)) =
+        state.layer_mask_cache.get(&id)
+    {
+        if *cached_geo == geo && *cached_scale == scale_bits && *key == commit_key {
+            return Some((tex.clone(), *bbox, *max_alpha));
+        }
+        // No time-based throttle otherwise: re-render on commit
+        // (below). Stale masks frost wrong shapes during dock morphs.
+    }
+    // Quarter-resolution alpha bbox + max alpha first: bounds both
+    // the mask render below and the caller's backdrop capture to the
+    // region that actually has content (shell canvases are fullscreen
+    // with small widgets). Failures fall back to a full-surface mask.
+    let (mask_rect, stored_bbox, max_alpha) = if huge {
+        // Fullscreen overlay: bbox would be the whole surface anyway;
+        // skip the quarter-res measure + readback sync per commit.
+        (
+            Rectangle::from_size(Size::<i32, Physical>::from((
+                geo.size.w.max(1),
+                geo.size.h.max(1),
+            ))),
+            None,
+            1.0,
+        )
+    } else {
+        match mask_alpha_bbox(renderer, surface, geo, scale, format) {
+        Some((Some(bbox), peak)) => {
+            // Pad generously past the quarter-res threshold contour
+            // (the shader's smoothstep ignores alpha <= ~0.04 anyway)
+            // and clamp to the surface.
+            let loc = Point::<i32, Physical>::from((
+                (bbox.loc.x - 8).max(0),
+                (bbox.loc.y - 8).max(0),
+            ));
+            let end = Point::<i32, Physical>::from((
+                (bbox.loc.x + bbox.size.w + 8).min(geo.size.w),
+                (bbox.loc.y + bbox.size.h + 8).min(geo.size.h),
+            ));
+            let rect = Rectangle::from_extremities(
+                loc,
+                Point::<i32, Physical>::from((end.x.max(loc.x + 1), end.y.max(loc.y + 1))),
+            );
+            (rect, Some(rect), peak)
+        }
+        Some((None, peak)) if peak <= 0.0 => {
+            // No alpha anywhere: 1x1 placeholder; callers skip the
+            // patch on max_alpha alone.
+            let rect = Rectangle::from_size(Size::<i32, Physical>::from((1, 1)));
+            (rect, None, peak)
+        }
+        _ => {
+            let rect = Rectangle::from_size(Size::<i32, Physical>::from((
+                geo.size.w.max(1),
+                geo.size.h.max(1),
+            )));
+            (rect, None, 1.0)
+        }
+        }
+    };
+    let size = mask_rect.size;
+    let mut texture = renderer
+        .create_buffer(format, Size::<i32, Buffer>::from((size.w, size.h)))
+        .ok()?;
+    let origin_elements = smithay::backend::renderer::element::surface::render_elements_from_surface_tree::<
+        copland::vulkan::NativeRenderer,
+        smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+            copland::vulkan::NativeRenderer,
+        >,
+    >(
+        renderer,
+        surface,
+        // Offset so the mask texture covers exactly mask_rect
+        // (surface-local) instead of the whole surface.
+        Point::<i32, Physical>::from((-mask_rect.loc.x, -mask_rect.loc.y)),
+        Scale::from(scale),
+        1.0,
+        smithay::backend::renderer::element::Kind::Unspecified,
+    );
+    let mut framebuffer = renderer.bind(&mut texture).ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut frame = loop {
+        match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(_) => return None,
+        }
+    };
+    let full = [Rectangle::<i32, Physical>::from_size(size)];
+    if frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).is_err() {
+        let _ = frame.finish();
+        return None;
+    }
+    for element in &origin_elements {
+        let geometry = element.geometry(Scale::from(scale));
+        // Damage is dst-relative: cover the element's own rect, not
+        // the (offset) crop rect — with negative offsets the crop
+        // rect at the origin covers offscreen texels and the pill
+        // never drew into its mask (dock blur missing).
+        let damage = [Rectangle::<i32, Physical>::from_size(geometry.size)];
+        if element
+            .draw(&mut frame, element.src(), geometry, &damage, &[], None)
+            .is_err()
+        {
+            let _ = frame.finish();
+            return None;
+        }
+    }
+    let _ = frame.finish().ok()?;
+    state.layer_mask_cache.insert(
+        id.clone(),
+        (
+            commit_key,
+            geo,
+            scale_bits,
+            band,
+            texture.clone(),
+            stored_bbox,
+            max_alpha,
+        ),
+    );
+    CHROME_GATE.with(|gate| {
+        gate.borrow_mut()
+            .layer_mask_at
+            .insert(id.clone(), std::time::Instant::now());
+    });
+    Some((texture, stored_bbox, max_alpha))
+}
+
+/// Measures mask alpha content (bbox in surface-local physical
+/// coords + max alpha) from a quarter-resolution offscreen render.
+fn mask_alpha_bbox(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    geo: Rectangle<i32, Physical>,
+    scale: f64,
+    format: Fourcc,
+) -> Option<(Option<Rectangle<i32, Physical>>, f32)> {
+    use smithay::backend::renderer::element::{Element as _, RenderElement as _};
+    use smithay::backend::renderer::Frame as _;
+    let small_scale = (scale * 0.25).max(0.01);
+    let small_size = Size::<i32, Physical>::from((
+        ((geo.size.w.max(1) + 3) / 4).max(1),
+        ((geo.size.h.max(1) + 3) / 4).max(1),
+    ));
+    let mut small = renderer
+        .create_buffer(format, Size::<i32, Buffer>::from((small_size.w, small_size.h)))
+        .ok()?;
+    let origin_elements = smithay::backend::renderer::element::surface::render_elements_from_surface_tree::<
+        copland::vulkan::NativeRenderer,
+        smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+            copland::vulkan::NativeRenderer,
+        >,
+    >(
+        renderer,
+        surface,
+        Point::<i32, Physical>::from((0, 0)),
+        Scale::from(small_scale),
+        1.0,
+        smithay::backend::renderer::element::Kind::Unspecified,
+    );
+    if origin_elements.is_empty() {
+        return Some((None, 0.0));
+    }
+    let mut framebuffer = renderer.bind(&mut small).ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut frame = loop {
+        match renderer.render(&mut framebuffer, small_size, smithay::utils::Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(_) => return None,
+        }
+    };
+    let full = [Rectangle::<i32, Physical>::from_size(small_size)];
+    if frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).is_err() {
+        let _ = frame.finish();
+        return None;
+    }
+    for element in &origin_elements {
+        let geometry = element.geometry(Scale::from(small_scale));
+        if element
+            .draw(&mut frame, element.src(), geometry, &full, &[], None)
+            .is_err()
+        {
+            let _ = frame.finish();
+            return None;
+        }
+    }
+    let _ = frame.finish().ok()?;
+    let region = Rectangle::<i32, Buffer>::from_size((small_size.w, small_size.h).into());
+    let mapping = renderer.copy_texture(&small, region, Fourcc::Argb8888).ok()?;
+    let data = renderer.map_texture(&mapping).ok()?;
+    let (w, h) = (small_size.w as usize, small_size.h as usize);
+    let (mut min_x, mut min_y) = (usize::MAX, usize::MAX);
+    let (mut max_x, mut max_y) = (0usize, 0usize);
+    let mut peak = 0u8;
+    for y in 0..h {
+        for x in 0..w {
+            let a = data.get((y * w + x) * 4 + 3).copied().unwrap_or(0);
+            peak = peak.max(a);
+            if a > 10 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if peak == 0 || min_x == usize::MAX {
+        return Some((None, 0.0));
+    }
+    // Back to full-res local coords (x4), padded by 4px, clamped.
+    let loc = Point::<i32, Physical>::from((
+        (min_x as i32 * 4 - 4).max(0),
+        (min_y as i32 * 4 - 4).max(0),
+    ));
+    let end = Point::<i32, Physical>::from((
+        ((max_x as i32 + 1) * 4 + 4).min(geo.size.w),
+        ((max_y as i32 + 1) * 4 + 4).min(geo.size.h),
+    ));
+    let bbox = Rectangle::from_extremities(loc, end);
+    Some((
+        (bbox.size.w > 0 && bbox.size.h > 0).then_some(bbox),
+        f32::from(peak) / 255.0,
+    ))
+}
+
+/// Resolves layer rules for one surface: (blur allowed, force opaque).
+fn layer_rule_flags(
+    settings: &crate::settings::Settings,
+    namespace: &str,
+    band_name: &str,
+) -> (bool, bool) {
+    for rule in &settings.layer_rules {
+        if let Some(want) = &rule.namespace {
+            let want = want.trim();
+            let matches = !want.is_empty()
+                && (namespace.eq_ignore_ascii_case(want)
+                    || namespace
+                        .to_ascii_lowercase()
+                        .contains(&want.to_ascii_lowercase()));
+            if !matches {
+                continue;
+            }
+        }
+        if let Some(want) = &rule.layer
+            && !want.trim().eq_ignore_ascii_case(band_name)
+        {
+            continue;
+        }
+        return (rule.blur.unwrap_or(true), rule.opaque.unwrap_or(false));
+    }
+    (true, false)
+}
+
+/// Draws one layer band (Background/Bottom below windows, Top/Overlay above).
+///
+/// With layer blur enabled, the backdrop beneath the band is captured
+/// once (union of needing surfaces, expanded by a blur-support margin),
+/// blurred once, and drawn per surface alpha-masked by the surface's
+/// own pixels (`LAYER_MASK_FRAGMENT`) before the surface itself — so
+/// translucent shell widgets frost over the live scene while fully
+/// transparent areas stay untouched, at any surface size. The blurred
+/// capture is cached per band by layer backdrop version (bumped by
+/// intersecting commits and by compositor-side geometry changes), so
+/// steady-state presents do no capture/blur work while drags and
+/// animations recapture on the very next present. Mask textures are
+/// cached per surface by element commit. Surfaces with no buffer yet
+/// are skipped, and fully opaque surfaces skip the patch entirely.
+///
+/// `_wallpaper_blur` is intentionally ignored: layer Glass always
+/// samples the composed scene beneath the surface (like window blur
+/// with `xray=false`), even when `blur_layer_xray` is set in settings.
+/// Callers still pass the precomputed blurred wallpaper; honouring
+/// that setting here would make shell panels blur the wallpaper
+/// instead of the window/desktop content actually beneath them.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_layers(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    output: &smithay::output::Output,
+    band: smithay::wayland::shell::wlr_layer::Layer,
+    _wallpaper_blur: Option<&copland::vulkan::VulkanTexture>,
+    blur: &mut copland::vulkan::NativeBlur,
+) -> anyhow::Result<()> {
+    use smithay::backend::renderer::element::AsRenderElements as _;
+    use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+    use smithay::desktop::layer_map_for_output;
+    use smithay::reexports::wayland_server::Resource as _;
+
+    let scale = output.current_scale().fractional_scale();
+    let options = copland::vulkan::BlurOptions {
+        passes: state.settings.effects.blur_passes,
+        offset: state.settings.effects.blur_radius,
+        downsample: state.settings.effects.blur_downsample,
+        noise: state.settings.effects.blur_noise,
+        noise_mono: state.settings.effects.blur_noise_mono,
+    };
+    let blur_layers = state.settings.effects.blur_layers;
+    let blur_key = (
+        state.settings.effects.blur_passes,
+        state.settings.effects.blur_radius,
+        state.settings.effects.blur_downsample,
+        state.settings.effects.blur_noise.to_bits(),
+        state.settings.effects.blur_noise_mono,
+    );
+
+    struct Entry {
+        elements: Vec<WaylandSurfaceRenderElement<copland::vulkan::NativeRenderer>>,
+        rect: Rectangle<i32, Physical>,
+        namespace: String,
+        id: smithay::reexports::wayland_server::backend::ObjectId,
+        opaque: bool,
+        surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        region_desc: String,
+    }
+    let mut entries = Vec::new();
+    {
+        let map = layer_map_for_output(output);
+        for layer in map.layers_on(band) {
+            let Some(geo) = map.layer_geometry(layer) else {
+                continue;
+            };
+            if geo.size.w <= 0 || geo.size.h <= 0 {
+                continue;
+            }
+            let elements = layer
+                .render_elements::<WaylandSurfaceRenderElement<copland::vulkan::NativeRenderer>>(
+                    renderer,
+                    geo.loc.to_physical_precise_round(scale),
+                    Scale::from(scale),
+                    1.0,
+                );
+            if elements.is_empty() {
+                if crate::state::Kitwm::zdebug() {
+                    tracing::debug!(
+                        band = ?band,
+                        namespace = %layer.namespace(),
+                        "layer surface skipped: no render elements"
+                    );
+                }
+                continue;
+            }
+            let loc: Point<i32, Physical> = geo.loc.to_physical_precise_round(scale);
+            let end: Point<i32, Physical> = (geo.loc + geo.size).to_physical_precise_round(scale);
+            let rect = Rectangle::new(
+                loc,
+                Size::<i32, Physical>::from(((end.x - loc.x).max(1), (end.y - loc.y).max(1))),
+            );
+            let (root_opaque, region_desc, elements_cover) = if blur_layers {
+            let (root_opaque, _single_rect, region_desc) =
+                layer_root_opaque(layer.wl_surface(), geo.size);
+            // Subsurface/popups can also cover the rect opaquely even
+            // when the root surface alone does not claim it.
+            let elements_cover = {
+                let (w, h) = (rect.size.w, rect.size.h);
+                let samples = [
+                    (rect.loc.x, rect.loc.y),
+                    (rect.loc.x + w.saturating_sub(1), rect.loc.y),
+                    (rect.loc.x, rect.loc.y + h.saturating_sub(1)),
+                    (
+                        rect.loc.x + w.saturating_sub(1),
+                        rect.loc.y + h.saturating_sub(1),
+                    ),
+                    (rect.loc.x + w / 2, rect.loc.y + h / 2),
+                ];
+                let mut regions: Vec<Rectangle<i32, Physical>> = Vec::new();
+                for element in &elements {
+                    regions.extend(element.opaque_regions(Scale::from(scale)).iter().copied());
+                }
+                !regions.is_empty()
+                    && samples
+                        .iter()
+                        .all(|&p| regions.iter().any(|r| r.contains(p)))
+            };
+                (root_opaque, region_desc, elements_cover)
+            } else {
+                (false, String::new(), false)
+            };
+            entries.push(Entry {
+                elements,
+                rect,
+                namespace: if blur_layers || crate::state::Kitwm::zdebug() {
+                    layer.namespace().to_string()
+                } else {
+                    String::new()
+                },
+                id: layer.wl_surface().id(),
+                opaque: root_opaque || elements_cover,
+                surface: layer.wl_surface().clone(),
+                region_desc,
+            });
+        }
+    }
+    // Prune masks of surfaces no longer mapped in this band (other
+    // bands keep theirs; draw_layers runs once per band per present).
+    {
+        let live: Vec<_> = entries.iter().map(|entry| entry.id.clone()).collect();
+        state
+            .layer_mask_cache
+            .retain(|id, (_, _, _, entry_band, _, _, _)| {
+                *entry_band != band || live.contains(id)
+            });
+        state
+            .layer_blur_cache
+            .retain(|id, (_, _, _, _, _, entry_band)| {
+                *entry_band != band || live.contains(id)
+            });
+        CHROME_GATE.with(|gate| {
+            let mut gate = gate.borrow_mut();
+            gate.layer_capture_at
+                .retain(|id, _| state.layer_blur_cache.contains_key(id));
+            gate.layer_mask_at
+                .retain(|id, _| state.layer_mask_cache.contains_key(id));
+        });
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if crate::state::Kitwm::zdebug() {
+        let sig = entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}@{:?}{}x{}[{}]",
+                    e.namespace, e.rect.loc, e.rect.size.w, e.rect.size.h, e.region_desc
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let key = format!("{band:?}");
+        if state.zdebug_draw_sigs.get(&key) != Some(&sig) {
+            tracing::debug!(zorder = %sig, band = %key, blur_layers, "draw_layers order");
+            state.zdebug_draw_sigs.insert(key, sig);
+        }
+    }
+    if let Err(err) = renderer.wait_for_uploads() {
+        tracing::trace!(?err, "texture uploads pending; continuing frame");
+    }
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let full = [Rectangle::from_size(size)];
+
+    let draw_surface = |frame: &mut copland::vulkan::NativeFrame<'_>, entry: &Entry| {
+        for element in &entry.elements {
+            draw_element(frame, element, &full, scale, None)?;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+
+    if !blur_layers {
+        let mut framebuffer = renderer.bind(target)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut frame = loop {
+            match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+                Ok(frame) => break frame,
+                Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        for entry in &entries {
+            draw_surface(&mut frame, entry)?;
+        }
+        let sync = frame.finish()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        return Ok(());
+    }
+
+    // Scene-change stamp: compositor-side moves (window drags,
+    // layout rearranges, animations) change the scene beneath glass
+    // without any client commit bumping the version. Bump whenever
+    // the visible geometry set changes so the next present recaptures
+    // — no time-based throttling, no stale frost.
+    {
+        use std::hash::{Hash as _, Hasher as _};
+        let pair_idx = match band {
+            smithay::wayland::shell::wlr_layer::Layer::Background
+            | smithay::wayland::shell::wlr_layer::Layer::Bottom => 0,
+            _ => 1,
+        };
+        let cached_stamp =
+            CHROME_GATE.with(|gate| gate.borrow().layer_stamp_pair[pair_idx]);
+        let stamp = if let Some(stamp) = cached_stamp {
+            stamp
+        } else {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for view in &state.views {
+            view.active_tags.hash(&mut hasher);
+            for client in &view.clients {
+                client.id.hash(&mut hasher);
+                client.tags.hash(&mut hasher);
+                client.minimized.hash(&mut hasher);
+                client.maximized.hash(&mut hasher);
+                client.fullscreen.hash(&mut hasher);
+                if let Some(frame) = &client.frame {
+                    let outer = frame.outer();
+                    (outer.loc.x, outer.loc.y, outer.size.w, outer.size.h).hash(&mut hasher);
+                }
+            }
+        }
+        for output in state.space.outputs() {
+            let map = smithay::desktop::layer_map_for_output(output);
+            for layer in map.layers() {
+                if let Some(geo) = map.layer_geometry(layer) {
+                    (geo.loc.x, geo.loc.y, geo.size.w, geo.size.h).hash(&mut hasher);
+                    layer.namespace().hash(&mut hasher);
+                }
+            }
+        }
+        state.genie.is_some().hash(&mut hasher);
+        state.pending_maximize.is_some().hash(&mut hasher);
+        state.workspace_transition.is_some().hash(&mut hasher);
+        state.overview.is_some().hash(&mut hasher);
+        state.switcher.is_some().hash(&mut hasher);
+        state.edge_resize_active.hash(&mut hasher);
+        state.titlebar_drag.is_some().hash(&mut hasher);
+        let stamp = hasher.finish();
+            CHROME_GATE.with(|gate| {
+                gate.borrow_mut().layer_stamp_pair[pair_idx] = Some(stamp);
+            });
+            stamp
+        };
+        if stamp != state.layer_scene_hash {
+            state.layer_scene_hash = stamp;
+            state.layer_backdrop_version = state.layer_backdrop_version.wrapping_add(1);
+        }
+    }
+
+    let full_rect = Rectangle::from_size(size);
+    // Per-entry patches, captured sequentially in draw order: each
+    // entry's backdrop is captured after earlier same-band entries
+    // have been drawn into the target, so glass stacks correctly
+    // (a band-wide capture taken up front lets later entries'
+    // opaque replacement patches erase earlier same-band surfaces
+    // — it swallowed the dock — and Background widgets would frost
+    // over the clear colour instead of the wallpaper layer surface
+    // drawn in the same band). Cache hits (steady state) skip all
+    // capture work; misses capture+blur once per backdrop version.
+    let margin = layer_blur_margin(options.passes, options.offset, options.downsample);
+    let program = if renderer.animation_program_ready(
+        copland::vulkan::ProgramType::Open,
+        LAYER_MASK_FRAGMENT,
+    ) {
+        renderer
+            .animation_program(copland::vulkan::ProgramType::Open, LAYER_MASK_FRAGMENT)
+            .ok()
+    } else {
+        let _ = renderer.animation_program(
+            copland::vulkan::ProgramType::Open,
+            LAYER_MASK_FRAGMENT,
+        );
+        None
+    };
+    let capture_format = target.format().unwrap_or(Fourcc::Abgr8888);
+
+    enum Plan {
+        Skip,
+        Cached(
+            copland::vulkan::VulkanTexture,
+            copland::vulkan::VulkanTexture,
+            Rectangle<i32, Physical>,
+            Rectangle<i32, Physical>,
+        ),
+        Miss(Rectangle<i32, Physical>, Rectangle<i32, Physical>),
+    }
+    let band_name = match band {
+        smithay::wayland::shell::wlr_layer::Layer::Background => "background",
+        smithay::wayland::shell::wlr_layer::Layer::Bottom => "bottom",
+        smithay::wayland::shell::wlr_layer::Layer::Top => "top",
+        smithay::wayland::shell::wlr_layer::Layer::Overlay => "overlay",
+    };
+    // Resolve masks up front (cached by commit): the alpha bbox
+    // bounds both the capture rect and the patch draw, and empty
+    // canvases (max alpha ~0) skip patching entirely. This is the
+    // single biggest layer-blur cost saver: shell canvases are
+    // fullscreen but their content is not.
+    struct MaskInfo {
+        texture: copland::vulkan::VulkanTexture,
+        bbox: Option<Rectangle<i32, Physical>>,
+        max_alpha: f32,
+    }
+    let mut masks: Vec<Option<MaskInfo>> = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let (rule_blur, rule_opaque) =
+            layer_rule_flags(&state.settings, &entry.namespace, band_name);
+        let candidate = blur_layers
+            && rule_blur
+            && !rule_opaque
+            && !entry.opaque
+            && program.is_some()
+            && entry.rect.intersection(full_rect).is_some();
+        let mask = if candidate {
+            let huge = i64::from(entry.rect.size.w) * i64::from(entry.rect.size.h) * 100
+                > i64::from(full_rect.size.w) * i64::from(full_rect.size.h) * 85;
+            layer_mask_texture(
+                renderer,
+                state,
+                &entry.surface,
+                entry.rect,
+                scale,
+                &entry.elements,
+                capture_format,
+                band,
+                huge,
+            )
+            .map(|(texture, bbox, max_alpha)| MaskInfo {
+                texture,
+                bbox,
+                max_alpha,
+            })
+        } else {
+            None
+        };
+        masks.push(mask);
+    }
+    let mut plans: Vec<Plan> = Vec::with_capacity(entries.len());
+    for (entry, mask_info) in entries.iter().zip(masks.iter()) {
+        let inner = match mask_info {
+            None => None,
+            Some(mask_info) if mask_info.max_alpha < 0.02 => None,
+            Some(mask_info) => {
+                let base = entry.rect.intersection(full_rect);
+                match (base, mask_info.bbox) {
+                    (Some(base), Some(bbox)) => {
+                        let global = Rectangle::new(
+                            (entry.rect.loc.x + bbox.loc.x, entry.rect.loc.y + bbox.loc.y)
+                                .into(),
+                            bbox.size,
+                        );
+                        global.intersection(base)
+                    }
+                    (Some(base), None) => Some(base),
+                    _ => None,
+                }
+            }
+        };
+        match inner {
+            None => plans.push(Plan::Skip),
+            Some(inner) => {
+                let capture = Rectangle::from_extremities(
+                    ((inner.loc.x - margin).max(0), (inner.loc.y - margin).max(0)),
+                    (
+                        (inner.loc.x + inner.size.w + margin).min(size.w),
+                        (inner.loc.y + inner.size.h + margin).min(size.h),
+                    ),
+                );
+                // The layer cache tuple (state.rs) carries no
+                // capture timestamp; scene-local capture times give
+                // bounded-staleness reuse as for window backdrops:
+                // <500ms old patches are reused across version bumps
+                // (shell canvas ticks intersecting the panel).
+                // Exception: during an active edge-resize the scene
+                // under glass changes every frame, so age reuse is
+                // disabled and the (per-frame bumped) version drives
+                // a recapture — frost stays registered to the scene
+                // instead of lagging the dragged window. Settled
+                // frames recapture and are pixel-identical.
+                let capture_age = CHROME_GATE.with(|gate| {
+                    gate.borrow()
+                        .layer_capture_at
+                        .get(&entry.id)
+                        .map(|at| at.elapsed())
+                });
+                let _ = capture_age;
+                let cached = state
+                    .layer_blur_cache
+                    .get(&entry.id)
+                    .and_then(|(version, cap, key, tex, sharp, _)| {
+                        (*cap == capture
+                            && *key == blur_key
+                            && *version == state.layer_backdrop_version)
+                        .then(|| (tex.clone(), sharp.clone()))
+                    });
+                match cached {
+                    Some((tex, sharp)) => plans.push(Plan::Cached(tex, sharp, capture, inner)),
+                    None => plans.push(Plan::Miss(capture, inner)),
+                }
+            }
+        }
+    }
+
+    if crate::state::Kitwm::zdebug() {
+        tracing::debug!(
+            band = ?band,
+            program_ready = program.is_some(),
+            misses = plans.iter().filter(|p| matches!(p, Plan::Miss(_, _))).count(),
+            version = state.layer_backdrop_version,
+            "layer glass state"
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_masked_patch(
+        frame: &mut copland::vulkan::NativeFrame<'_>,
+        entry_rect: Rectangle<i32, Physical>,
+        inner: Rectangle<i32, Physical>,
+        blur_tex: &copland::vulkan::VulkanTexture,
+        sharp_tex: &copland::vulkan::VulkanTexture,
+        capture: Rectangle<i32, Physical>,
+        mask: &copland::vulkan::VulkanTexture,
+        // Surface-local rect the mask texture covers (its alpha bbox,
+        // padded; the full surface rect for fallback masks).
+        mask_bbox: Rectangle<i32, Physical>,
+        program: &std::sync::Arc<copland::vulkan::Program>,
+    ) {
+        use smithay::backend::renderer::gles::{Uniform, UniformValue};
+        if blur_tex.width as i32 != capture.size.w
+            || blur_tex.height as i32 != capture.size.h
+            || sharp_tex.width as i32 != capture.size.w
+            || sharp_tex.height as i32 != capture.size.h
+            || mask.width as i32 != mask_bbox.size.w
+            || mask.height as i32 != mask_bbox.size.h
+        {
+            return;
+        }
+        let bw = blur_tex.width as f32;
+        let bh = blur_tex.height as f32;
+        let mw = mask.width as f32;
+        let mh = mask.height as f32;
+        thread_local! {
+            static MASK_TEXTURES: std::cell::RefCell<
+                std::collections::HashMap<String, copland::vulkan::VulkanTexture>,
+            > = std::cell::RefCell::new(std::collections::HashMap::new());
+        }
+        let uniforms = [
+            Uniform::new(
+                "blur_min",
+                UniformValue::_2f(
+                    (inner.loc.x - capture.loc.x) as f32 / bw,
+                    (inner.loc.y - capture.loc.y) as f32 / bh,
+                ),
+            ),
+            Uniform::new(
+                "blur_max",
+                UniformValue::_2f(
+                    (inner.loc.x + inner.size.w - capture.loc.x) as f32 / bw,
+                    (inner.loc.y + inner.size.h - capture.loc.y) as f32 / bh,
+                ),
+            ),
+            Uniform::new(
+                "mask_min",
+                UniformValue::_2f(
+                    (inner.loc.x - entry_rect.loc.x - mask_bbox.loc.x) as f32 / mw,
+                    (inner.loc.y - entry_rect.loc.y - mask_bbox.loc.y) as f32 / mh,
+                ),
+            ),
+            Uniform::new(
+                "mask_max",
+                UniformValue::_2f(
+                    (inner.loc.x + inner.size.w - entry_rect.loc.x - mask_bbox.loc.x) as f32
+                        / mw,
+                    (inner.loc.y + inner.size.h - entry_rect.loc.y - mask_bbox.loc.y) as f32
+                        / mh,
+                ),
+            ),
+            Uniform::new("alpha", UniformValue::_1f(1.0)),
+        ];
+        MASK_TEXTURES.with(|cell| {
+            let mut textures = cell.borrow_mut();
+            for (name, tex) in [
+                ("clarion_tex", blur_tex.clone()),
+                ("clarion_sharp", sharp_tex.clone()),
+                ("clarion_mask", mask.clone()),
+            ] {
+                if let Some(v) = textures.get_mut(name) {
+                    *v = tex;
+                } else {
+                    textures.insert(name.to_owned(), tex);
+                }
+            }
+            if let Err(err) = frame.draw_animation_shader(
+                program,
+                &textures,
+                &uniforms,
+                Rectangle::<f64, Buffer>::new((0.0, 0.0).into(), (1.0, 1.0).into()),
+                inner,
+                &[Rectangle::from_size(inner.size)],
+            ) {
+                tracing::warn!(?err, "layer glass masked draw failed");
+            }
+        });
+    }
+
+    // Fast path: every entry is cached/skipped, so the whole band is
+    // one frame submission (patch-then-surface per entry).
+    if program.is_some() && plans.iter().all(|plan| !matches!(plan, Plan::Miss(_, _))) {
+        let mut framebuffer = renderer.bind(target)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut frame = loop {
+            match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+                Ok(frame) => break frame,
+                Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        for ((entry, plan), mask_info) in
+            entries.iter().zip(plans.iter()).zip(masks.iter())
+        {
+            if let (
+                Plan::Cached(blur_tex, sharp_tex, capture, inner),
+                Some(mask_info),
+                Some(program),
+            ) = (plan, mask_info, &program)
+            {
+                draw_masked_patch(
+                    &mut frame,
+                    entry.rect,
+                    *inner,
+                    blur_tex,
+                    sharp_tex,
+                    *capture,
+                    &mask_info.texture,
+                    mask_info
+                        .bbox
+                        .unwrap_or_else(|| Rectangle::from_size(entry.rect.size)),
+                    program,
+                );
+            }
+            draw_surface(&mut frame, entry)?;
+        }
+        let _sync = frame.finish()?;
+        return Ok(());
+    }
+
+    // Sequential path: capture each miss after earlier entries drew.
+    for ((entry, plan), mask_info) in entries.iter().zip(plans.iter()).zip(masks.iter()) {
+        let patch_data = match plan {
+            Plan::Skip => None,
+            Plan::Cached(tex, sharp, capture, inner) => {
+                Some((tex.clone(), sharp.clone(), *capture, *inner))
+            }
+            Plan::Miss(capture, inner) => {
+                let capture_size: smithay::utils::Size<i32, Buffer> =
+                    (capture.size.w, capture.size.h).into();
+                let started = std::time::Instant::now();
+                // One capture serves both the sharp replacement mix
+                // and the blur input (the blur job only reads it).
+                let captured = match renderer.create_buffer(capture_format, capture_size) {
+                    Ok(sharp) => match capture_target_region_deadline(
+                        renderer,
+                        target,
+                        &sharp,
+                        (capture.loc.x, capture.loc.y).into(),
+                        std::time::Duration::from_millis(2),
+                    ) {
+                        Ok(()) => match blur.render(renderer, &sharp, options) {
+                            Ok((output, sync)) => {
+                                wait_sync(renderer, &sync);
+                                Some((output, sharp))
+                            }
+                            Err(err) => {
+                                tracing::warn!(?err, "layer backdrop blur failed");
+                                None
+                            }
+                        },
+                        Err(err) => {
+                            tracing::warn!(?err, "layer backdrop capture failed");
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(?err, "layer backdrop texture allocation failed");
+                        None
+                    }
+                };
+                if started.elapsed() > std::time::Duration::from_millis(100) {
+                    tracing::warn!(
+                        elapsed = ?started.elapsed(),
+                        size = ?capture_size,
+                        "slow layer backdrop capture"
+                    );
+                }
+                captured.map(|(tex, sharp)| {
+                    if program.is_some() {
+                        state.layer_blur_cache.insert(
+                            entry.id.clone(),
+                            (
+                                state.layer_backdrop_version,
+                                *capture,
+                                blur_key,
+                                tex.clone(),
+                                sharp.clone(),
+                                band,
+                            ),
+                        );
+                        CHROME_GATE.with(|gate| {
+                            gate.borrow_mut()
+                                .layer_capture_at
+                                .insert(entry.id.clone(), std::time::Instant::now());
+                        });
+                    }
+                    (tex, sharp, *capture, *inner)
+                })
+            }
+        };
+
+        let mut framebuffer = renderer.bind(target)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut frame = loop {
+            match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+                Ok(frame) => break frame,
+                Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        if let (Some((blur_tex, sharp_tex, capture, inner)), Some(info), Some(program)) =
+            (&patch_data, &mask_info, &program)
+        {
+            draw_masked_patch(
+                &mut frame,
+                entry.rect,
+                *inner,
+                blur_tex,
+                sharp_tex,
+                *capture,
+                &info.texture,
+                info.bbox
+                    .unwrap_or_else(|| Rectangle::from_size(entry.rect.size)),
+                program,
+            );
+        }
+        draw_surface(&mut frame, entry)?;
+        let _sync = frame.finish()?;
+    }
+    if crate::state::Kitwm::zdebug() {
+        tracing::debug!(band = ?band, "layer glass sequential done");
+    }
+    Ok(())
+}
+
+pub fn draw_closing(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    scale: f64,
+    blur: &mut copland::vulkan::NativeBlur,
+    clean: Option<&copland::vulkan::VulkanTexture>,
+) -> anyhow::Result<()> {
+    use smithay::backend::renderer::element::AsRenderElements as _;
+    use smithay::backend::renderer::{Bind, Frame as _, Texture as _};
+
+    // Closing is the one snapshot case (Hyprland windowsOut keeps the
+    // last texture): the surface may already be gone, so capture the
+    // whole frame once — backdrop blur, shadow, content, titlebar,
+    // border — then shrink/fade it live-recomputed each frame.
+    let close_ms = state.settings.effects.close_ms as f64;
+    if close_ms <= 0.0 {
+        return Ok(());
+    }
+    let curve = state.settings.effects.close_curve;
+    let fade_curve = state.settings.effects.fade_out_curve;
+    let fade_ms = state.settings.effects.fade_out_ms;
+    let close_zoom = f64::from(state.settings.effects.close_zoom.clamp(0.05, 1.0));
+
+    struct Ghost {
+        window: smithay::desktop::Window,
+        rect: Rectangle<i32, Physical>,
+        origin: Point<i32, Physical>,
+        started: std::time::Instant,
+    }
+    let mut ghosts: Vec<Ghost> = Vec::new();
+    let mut finished: Vec<smithay::desktop::Window> = Vec::new();
+    for view in &state.views {
+        for client in &view.clients {
+            let Some(started) = client.closing_since else {
+                continue;
+            };
+            let t = started.elapsed().as_secs_f64() * 1000.0 / close_ms;
+            if t >= 1.0 {
+                finished.push(client.window.clone());
+                continue;
+            }
+            let Some(frame) = client.frame.as_ref() else {
+                continue;
+            };
+            let inset = crate::state::window_inset(&client.window);
+            let origin: Point<i32, Physical> = (
+                ((f64::from(frame.content.loc.x - frame.outer().loc.x - inset.x)) * scale).round()
+                    as i32,
+                ((f64::from(
+                    (frame.content.loc.y - frame.outer().loc.y) - inset.y,
+                )) * scale)
+                    .round() as i32,
+            )
+                .into();
+            ghosts.push(Ghost {
+                window: client.window.clone(),
+                rect: phys_rect(frame.outer(), scale),
+                origin,
+                started,
+            });
+        }
+    }
+    for window in &finished {
+        state.finish_closing(window);
+    }
+    if ghosts.is_empty() {
+        return Ok(());
+    }
+    if let Err(err) = renderer.wait_for_uploads() {
+        tracing::trace!(?err, "texture uploads pending; continuing frame");
+    }
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let full = [Rectangle::from_size(size)];
+
+    let mut just_captured: Vec<smithay::desktop::Window> = Vec::new();
+    for ghost in &ghosts {
+        if !state
+            .closing_snapshots
+            .iter()
+            .any(|(window, _)| window == &ghost.window)
+        {
+            let outer_phys = ghost.rect;
+            let target_rect = Rectangle::from_size(size);
+            let elements: Vec<
+                smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+                    copland::vulkan::NativeRenderer,
+                >,
+            > = ghost
+                .window
+                .render_elements(renderer, ghost.origin, Scale::from(scale), 1.0);
+            let mut captured = false;
+            if elements.is_empty()
+                && let Some(clean_tex) = clean
+                && outer_phys.loc.x >= 0
+                && outer_phys.loc.y >= 0
+                && outer_phys.loc.x + outer_phys.size.w <= size.w
+                && outer_phys.loc.y + outer_phys.size.h <= size.h
+            {
+                let capture_format = target.format().unwrap_or(Fourcc::Abgr8888);
+                let capture_size: smithay::utils::Size<i32, Buffer> =
+                    (outer_phys.size.w, outer_phys.size.h).into();
+                if let Ok(mut texture) = renderer.create_buffer(capture_format, capture_size) {
+                    let mut clean_clone = clean_tex.clone();
+                    if capture_target_region(
+                        renderer,
+                        &mut clean_clone,
+                        &mut texture,
+                        (outer_phys.loc.x, outer_phys.loc.y).into(),
+                    )
+                    .is_ok()
+                    {
+                        state
+                            .closing_snapshots
+                            .push((ghost.window.clone(), texture));
+                        captured = true;
+                    }
+                }
+            }
+            if !captured && !elements.is_empty() {
+                let capture_format = target.format().unwrap_or(Fourcc::Abgr8888);
+                let capture_size: smithay::utils::Size<i32, Buffer> =
+                    (outer_phys.size.w, outer_phys.size.h).into();
+                let Ok(mut texture) = renderer.create_buffer(capture_format, capture_size) else {
+                    continue;
+                };
+                let client_ref = state
+                    .views
+                    .iter()
+                    .flat_map(|view| view.clients.iter())
+                    .find(|client| client.window == ghost.window);
+                let frame_outer = client_ref
+                    .and_then(|c| c.frame.as_ref().map(|f| f.outer()))
+                    .unwrap_or_else(|| {
+                        Rectangle::new(
+                            (0, 0).into(),
+                            Size::<i32, smithay::utils::Logical>::from((
+                                outer_phys.size.w.max(1),
+                                outer_phys.size.h.max(1),
+                            )),
+                        )
+                    });
+                let content_logical = client_ref
+                    .and_then(|c| c.frame.as_ref().map(|f| f.content))
+                    .unwrap_or(frame_outer);
+                let backdrop_draw: Option<(
+                    copland::vulkan::VulkanTexture,
+                    Rectangle<i32, Physical>,
+                )> = if state.settings.effects.blur_enabled {
+                    outer_phys.intersection(target_rect).and_then(|clamped| {
+                        let mut capture = renderer
+                            .create_buffer(
+                                capture_format,
+                                Size::<i32, Buffer>::from((clamped.size.w, clamped.size.h)),
+                            )
+                            .ok()?;
+                        let mut target_clone = target.clone();
+                        capture_target_region(
+                            renderer,
+                            &mut target_clone,
+                            &mut capture,
+                            (clamped.loc.x, clamped.loc.y).into(),
+                        )
+                        .ok()?;
+                        let options = copland::vulkan::BlurOptions {
+                            passes: state.settings.effects.blur_passes,
+                            offset: state.settings.effects.blur_radius,
+                            downsample: state.settings.effects.blur_downsample,
+                            noise: state.settings.effects.blur_noise,
+                            noise_mono: state.settings.effects.blur_noise_mono,
+                        };
+                        let (output, sync) = blur.render(renderer, &capture, options).ok()?;
+                        wait_sync(renderer, &sync);
+                        let dest = Rectangle::new(
+                            (
+                                clamped.loc.x - outer_phys.loc.x,
+                                clamped.loc.y - outer_phys.loc.y,
+                            )
+                                .into(),
+                            clamped.size,
+                        );
+                        Some((output, dest))
+                    })
+                } else {
+                    None
+                };
+                let shadow_element = client_ref
+                    .and_then(|client| client.shadow.as_ref())
+                    .and_then(|shadow| {
+                        let loc_logical: Point<i32, smithay::utils::Logical> = (
+                            content_logical.loc.x + shadow.offset.x - frame_outer.loc.x,
+                            content_logical.loc.y + shadow.offset.y - frame_outer.loc.y,
+                        )
+                            .into();
+                        let p: Point<i32, Physical> =
+                            loc_logical.to_physical_precise_round(scale);
+                        MemoryRenderBufferRenderElement::from_buffer(
+                            renderer,
+                            Point::<f64, Physical>::from((f64::from(p.x), f64::from(p.y))),
+                            &shadow.buffer,
+                            None,
+                            None,
+                            Some(Size::<i32, smithay::utils::Logical>::from((
+                                (shadow.size.w + content_logical.size.w
+                                    - shadow.built_content.w)
+                                    .max(1),
+                                (shadow.size.h + content_logical.size.h
+                                    - shadow.built_content.h)
+                                    .max(1),
+                            ))),
+                            Kind::Unspecified,
+                        )
+                        .ok()
+                    });
+                let bar_element = client_ref.and_then(|client| {
+                    let frame = client.frame.as_ref()?;
+                    let bar = frame.bar?;
+                    let loc = client.titlebar.texture_location(bar.loc);
+                    titlebar_element(
+                        renderer,
+                        &client.titlebar.buffer,
+                        Point::from((
+                            loc.x - frame_outer.loc.x,
+                            loc.y - frame_outer.loc.y,
+                        )),
+                        Size::<i32, Buffer>::from((
+                            bar.size.w + client.titlebar.pad * 2,
+                            bar.size.h + client.titlebar.pad * 2,
+                        )),
+                        client.titlebar.texture_size(),
+                        scale,
+                    )
+                });
+                let border_elem = client_ref.and_then(|client| {
+                    let border = client.border.as_ref()?;
+                    border_element(
+                        renderer,
+                        Rectangle::new(
+                            (
+                                content_logical.loc.x - frame_outer.loc.x,
+                                content_logical.loc.y - frame_outer.loc.y,
+                            )
+                                .into(),
+                            content_logical.size,
+                        ),
+                        border,
+                        scale,
+                    )
+                });
+                let render_size: smithay::utils::Size<i32, Physical> =
+                    (outer_phys.size.w, outer_phys.size.h).into();
+                let result = (|| -> anyhow::Result<()> {
+                    let mut framebuffer = renderer.bind(&mut texture)?;
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(500);
+                    let mut frame = loop {
+                        match renderer.render(
+                            &mut framebuffer,
+                            render_size,
+                            smithay::utils::Transform::Normal,
+                        ) {
+                            Ok(frame) => break frame,
+                            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
+                    };
+                    let capture_full = [Rectangle::from_size(render_size)];
+                    frame.clear([0.0, 0.0, 0.0, 0.0].into(), &capture_full)?;
+                    if let Some((backdrop_tex, dest)) = &backdrop_draw {
+                        let source = Rectangle::<f64, Buffer>::from_size((
+                            f64::from(backdrop_tex.width),
+                            f64::from(backdrop_tex.height),
+                        )
+                        .into());
+                        let _ = frame.render_texture_from_to(
+                            backdrop_tex,
+                            source,
+                            *dest,
+                            &capture_full,
+                            &[],
+                            smithay::utils::Transform::Normal,
+                            1.0,
+                        );
+                    }
+                    if let Some(element) = &shadow_element {
+                        draw_element(&mut frame, element, &capture_full, scale, None)?;
+                    }
+                    for element in &elements {
+                        draw_element(&mut frame, element, &capture_full, scale, None)?;
+                    }
+                    if let Some(element) = &bar_element {
+                        draw_element(&mut frame, element, &capture_full, scale, None)?;
+                    }
+                    if let Some(element) = &border_elem {
+                        draw_element(&mut frame, element, &capture_full, scale, None)?;
+                    }
+                    let _sync = frame.finish()?;
+                    Ok(())
+                })();
+                if result.is_ok() {
+                    state
+                        .closing_snapshots
+                        .push((ghost.window.clone(), texture));
+                    captured = true;
+                }
+            }
+            if captured {
+                just_captured.push(ghost.window.clone());
+                for view in &mut state.views {
+                    for client in &mut view.clients {
+                        if client.window == ghost.window {
+                            client.closing_since = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+            }
+        }
+        let t = (ghost.started.elapsed().as_secs_f64() * 1000.0 / close_ms).clamp(0.0, 1.0);
+        let e = crate::workspace::bezier(curve, t);
+        let alpha = if just_captured.contains(&ghost.window) {
+            1.0
+        } else if fade_ms > 0 {
+            let ft = (ghost.started.elapsed().as_secs_f64() * 1000.0 / fade_ms as f64)
+                .clamp(0.0, 1.0);
+            (1.0 - crate::workspace::bezier(fade_curve, ft)).clamp(0.0, 1.0) as f32
+        } else {
+            (1.0 - e).clamp(0.0, 1.0) as f32
+        };
+        let Some((_, snapshot)) = state
+            .closing_snapshots
+            .iter()
+            .find(|(window, _)| window == &ghost.window)
+            .cloned()
+        else {
+            // No snapshot and no live elements: nothing to draw.
+            continue;
+        };
+        if alpha <= 0.001 {
+            continue;
+        }
+        let shrink = (1.0 - (1.0 - close_zoom) * e).max(0.05);
+        let dw = (ghost.rect.size.w as f64 * shrink).round() as i32;
+        let dh = (ghost.rect.size.h as f64 * shrink).round() as i32;
+        let dest = Rectangle::<i32, Physical>::new(
+            (
+                ghost.rect.loc.x + (ghost.rect.size.w - dw) / 2,
+                ghost.rect.loc.y + (ghost.rect.size.h - dh) / 2,
+            )
+                .into(),
+            (dw.max(1), dh.max(1)).into(),
+        );
+        let source = Rectangle::<f64, Buffer>::from_size(
+            (f64::from(snapshot.width), f64::from(snapshot.height)).into(),
+        );
+        let mut framebuffer = renderer.bind(target)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut frame = loop {
+            match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+                Ok(frame) => break frame,
+                Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        frame.render_texture_from_to(
+            &snapshot,
+            source,
+            dest,
+            &full,
+            &[],
+            smithay::utils::Transform::Normal,
+            alpha,
+        )?;
+        let _sync = frame.finish()?;
+    }
+    Ok(())
+}
+
+/// Clears finished maximize animations (live morph happens in the
+/// window draw paths through the visual rect).
+pub fn draw_maximize(
+    _renderer: &mut copland::vulkan::NativeRenderer,
+    _target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    _scale: f64,
+) -> anyhow::Result<()> {
+    if state.settings.effects.maximize_ms == 0 {
+        return Ok(());
+    }
+    for view in &mut state.views {
+        for client in &mut view.clients {
+            if client.maximize_anim.is_some()
+                && crate::state::maximize_progress(client, &state.settings).is_none()
+            {
+                client.maximize_anim = None;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Captures a window's surface tree into an offscreen texture (overview /
+/// switcher thumbnails). Returns None on failure.
+pub(crate) fn capture_window_texture(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &copland::vulkan::VulkanTexture,
+    window: &smithay::desktop::Window,
+    width: i32,
+    height: i32,
+    scale: f64,
+) -> Option<copland::vulkan::VulkanTexture> {
+    use smithay::backend::renderer::element::AsRenderElements as _;
+    let format = target.format().unwrap_or(Fourcc::Abgr8888);
+    let size: smithay::utils::Size<i32, Buffer> = (width, height).into();
+    let mut texture = renderer.create_buffer(format, size).ok()?;
+    let elements: Vec<
+        smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+            copland::vulkan::NativeRenderer,
+        >,
+    > = window.render_elements(renderer, (0, 0).into(), Scale::from(scale), 1.0);
+    let render_size: smithay::utils::Size<i32, Physical> = (width, height).into();
+    let mut framebuffer = renderer.bind(&mut texture).ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut frame = loop {
+        match renderer.render(
+            &mut framebuffer,
+            render_size,
+            smithay::utils::Transform::Normal,
+        ) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(_) => return None,
+        }
+    };
+    let full = [Rectangle::from_size(render_size)];
+    frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
+    for element in &elements {
+        draw_element(&mut frame, element, &full, scale, None).ok()?;
+    }
+    let sync = frame.finish().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    Some(texture)
+}
+
+/// Draws the overview grid: dimmed desktop with window thumbnails.
+/// Captures thumbnails lazily on first draw; click handling lives in input.
+pub fn draw_overview(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    scale: f64,
+) -> anyhow::Result<()> {
+    use smithay::backend::renderer::Texture as _;
+    if state.overview.is_none() {
+        return Ok(());
+    }
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let full = [Rectangle::from_size(size)];
+
+    // Populate windows + snapshots + cell rects on first draw.
+    let needs_capture = state
+        .overview
+        .as_ref()
+        .is_some_and(|o| o.windows.is_empty() && o.snapshots.is_empty());
+    if needs_capture {
+        let windows: Vec<smithay::desktop::Window> = state
+            .views
+            .first()
+            .map(|view| {
+                view.visible()
+                    .iter()
+                    .map(|client| client.window.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut snapshots = Vec::new();
+        for window in &windows {
+            let (w, h) = state
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter())
+                .find(|client| &client.window == window)
+                .map(|client| {
+                    let frame = client.frame.as_ref();
+                    let content = frame
+                        .map(|f| f.content.size)
+                        .unwrap_or_else(|| window.geometry().size);
+                    (
+                        (content.w as f64 * scale).round() as i32,
+                        (content.h as f64 * scale).round() as i32,
+                    )
+                })
+                .unwrap_or((1, 1));
+            match capture_window_texture(renderer, target, window, w.max(1), h.max(1), scale) {
+                Some(texture) => snapshots.push(texture),
+                None => snapshots.push(
+                    renderer
+                        .create_buffer(Fourcc::Abgr8888, (1, 1).into())
+                        .unwrap_or_else(|_| texture_placeholder(renderer)),
+                ),
+            }
+        }
+        let count = windows.len().max(1);
+        let cols = ((count as f64).sqrt().ceil() as i32).max(1);
+        let margin = (32.0 * scale) as i32;
+        let gap = (16.0 * scale) as i32;
+        let cell_w = ((size.w - margin * 2 - gap * (cols - 1)).max(1)) / cols.max(1);
+        let cell_h = (cell_w as f64 * 0.62) as i32;
+        let rows = ((count as i32) + cols - 1) / cols.max(1);
+        let total_h = rows * cell_h + (rows - 1) * gap;
+        let origin_x = margin;
+        let origin_y = ((size.h - total_h) / 2).max(margin);
+        let mut cell_rects = Vec::new();
+        for i in 0..count {
+            let col = i % cols.max(1) as usize;
+            let row = i / cols.max(1) as usize;
+            cell_rects.push(Rectangle::new(
+                (
+                    origin_x + col as i32 * (cell_w + gap),
+                    origin_y + row as i32 * (cell_h + gap),
+                )
+                    .into(),
+                (cell_w, cell_h).into(),
+            ));
+        }
+        if let Some(overview) = state.overview.as_mut() {
+            overview.windows = windows;
+            overview.snapshots = snapshots;
+            overview.cell_rects = cell_rects;
+        }
+    }
+
+    let (windows, snapshots, cell_rects) = {
+        let overview = state.overview.as_ref().unwrap();
+        (
+            overview.windows.clone(),
+            overview.snapshots.clone(),
+            overview.cell_rects.clone(),
+        )
+    };
+    let focused = state.focused.clone();
+
+    let mut framebuffer = renderer.bind(target)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut frame = loop {
+        match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    frame.draw_solid(
+        Rectangle::from_size(size),
+        &full,
+        smithay::backend::renderer::Color32F::new(0.0, 0.0, 0.0, 0.55),
+    )?;
+    for (i, texture) in snapshots.iter().enumerate() {
+        let Some(cell) = cell_rects.get(i) else {
+            continue;
+        };
+        let source = Rectangle::<f64, Buffer>::from_size(
+            (f64::from(texture.width), f64::from(texture.height)).into(),
+        );
+        frame.render_texture_from_to(
+            texture,
+            source,
+            *cell,
+            &full,
+            &[],
+            smithay::utils::Transform::Normal,
+            1.0,
+        )?;
+        if focused.as_ref() == windows.get(i) {
+            let t = ((3.0 * scale).round() as i32).max(2);
+            let color = smithay::backend::renderer::Color32F::new(0.4, 0.7, 1.0, 1.0);
+            for rect in [
+                Rectangle::new(cell.loc, (cell.size.w, t).into()),
+                Rectangle::new(
+                    (cell.loc.x, cell.loc.y + cell.size.h - t).into(),
+                    (cell.size.w, t).into(),
+                ),
+                Rectangle::new(cell.loc, (t, cell.size.h).into()),
+                Rectangle::new(
+                    (cell.loc.x + cell.size.w - t, cell.loc.y).into(),
+                    (t, cell.size.h).into(),
+                ),
+            ] {
+                frame.draw_solid(rect, &full, color)?;
+            }
+        }
+    }
+    let sync = frame.finish()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    Ok(())
+}
+
+fn texture_placeholder(
+    renderer: &mut copland::vulkan::NativeRenderer,
+) -> copland::vulkan::VulkanTexture {
+    renderer
+        .create_buffer(Fourcc::Abgr8888, (1, 1).into())
+        .expect("1x1 placeholder texture")
+}
+
+/// Draws the alt-tab style switcher panel while it is fresh (<1.5s).
+pub fn draw_switcher(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    scale: f64,
+) -> anyhow::Result<()> {
+    use smithay::backend::renderer::Texture as _;
+    let Some(switcher) = state.switcher.as_ref() else {
+        return Ok(());
+    };
+    if switcher.started.elapsed() > std::time::Duration::from_millis(4000) {
+        state.switcher = None;
+        return Ok(());
+    }
+    let selected = switcher.index;
+    let windows: Vec<(smithay::desktop::Window, String, String)> = state
+        .views
+        .iter()
+        .flat_map(|view| view.clients.iter())
+        .filter(|client| !client.minimized)
+        .map(|client| {
+            let (title, app) = crate::state::window_title(&client.window);
+            (
+                client.window.clone(),
+                if title.is_empty() { app.clone() } else { title },
+                app,
+            )
+        })
+        .collect();
+    if windows.is_empty() {
+        state.switcher = None;
+        return Ok(());
+    }
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let full = [Rectangle::from_size(size)];
+    let row_h = (34.0 * scale).round() as i32;
+    let panel_w = ((520.0 * scale).round() as i32).min((size.w as f64 * 0.8) as i32);
+    let panel_h = row_h * windows.len() as i32 + (12.0 * scale).round() as i32;
+    let panel: Rectangle<i32, Physical> = Rectangle::new(
+        ((size.w - panel_w) / 2, (size.h - panel_h) / 2).into(),
+        (panel_w, panel_h).into(),
+    );
+
+    // Text buffer for titles.
+    let stride = panel_w.max(1) as usize * 4;
+    let mut pixels = vec![0u8; stride * panel_h.max(1) as usize];
+    for y in 0..panel_h.max(0) {
+        for x in 0..panel_w.max(0) {
+            let idx = ((y as usize) * stride) + (x as usize) * 4;
+            let (r, g, b, a) = if (y as usize) % (row_h.max(1) as usize) < (row_h.max(1) as usize) {
+                (24.0f32, 26.0f32, 32.0f32, 0.92f32)
+            } else {
+                (24.0, 26.0, 32.0, 0.92)
+            };
+            pixels[idx] = (b * a) as u8;
+            pixels[idx + 1] = (g * a) as u8;
+            pixels[idx + 2] = (r * a) as u8;
+            pixels[idx + 3] = (a * 255.0) as u8;
+        }
+    }
+    if let Some(font) = crate::titlebar::load_font("Google Sans Flex", 600) {
+        let font_size = 15.0 * scale as f32;
+        for (i, (_, title, _)) in windows.iter().enumerate() {
+            let y = (6.0 * scale) as i32 + i as i32 * row_h;
+            let layout = crate::titlebar::layout_text(&font, title, font_size);
+            crate::titlebar::draw_text(
+                &mut pixels,
+                stride,
+                &layout,
+                14.0 * scale as f32,
+                y as f32 + font_size,
+                (0.0, f32::MAX),
+                [0.92, 0.92, 0.95, 1.0],
+            );
+        }
+    }
+    let buffer_size: smithay::utils::Size<i32, Buffer> = (panel_w, panel_h).into();
+    let buffer = smithay::backend::renderer::element::memory::MemoryRenderBuffer::from_slice(
+        &pixels,
+        Fourcc::Abgr8888,
+        buffer_size,
+        1,
+        smithay::utils::Transform::Normal,
+        None,
+    );
+    let element =
+        smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            Point::<f64, Physical>::from((f64::from(panel.loc.x), f64::from(panel.loc.y))),
+            &buffer,
+            None,
+            None,
+            Some(smithay::utils::Size::<i32, smithay::utils::Logical>::from(
+                (
+                    (panel_w as f64 / scale).round() as i32,
+                    (panel_h as f64 / scale).round() as i32,
+                ),
+            )),
+            Kind::Unspecified,
+        )?;
+
+    let mut framebuffer = renderer.bind(target)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut frame = loop {
+        match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    draw_element(&mut frame, &element, &full, scale, None)?;
+    // Selection highlight strip.
+    let sel_y = panel.loc.y + (6.0 * scale).round() as i32 + selected as i32 * row_h;
+    let sel = Rectangle::new((panel.loc.x, sel_y).into(), (panel_w, row_h).into());
+    frame.draw_solid(
+        sel,
+        &full,
+        smithay::backend::renderer::Color32F::new(0.4, 0.7, 1.0, 0.35),
+    )?;
+    let sync = frame.finish()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let _ = texture_placeholder;
+    Ok(())
+}
+
+/// Draws input-method popup surfaces above their parent windows.
+pub fn draw_im_popups(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    scale: f64,
+) -> anyhow::Result<()> {
+    use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+    if state.im_popups.is_empty() {
+        return Ok(());
+    }
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let full = [Rectangle::from_size(size)];
+    let mut all_elements: Vec<WaylandSurfaceRenderElement<copland::vulkan::NativeRenderer>> =
+        Vec::new();
+    for popup in &state.im_popups {
+        if !popup.alive() {
+            continue;
+        }
+        let Some(parent) = popup.get_parent() else {
+            continue;
+        };
+        let logical = parent.location.loc + popup.location();
+        let phys: Point<i32, Physical> = logical.to_physical_precise_round(scale);
+        let elements =
+            smithay::backend::renderer::element::surface::render_elements_from_surface_tree(
+                renderer,
+                popup.wl_surface(),
+                phys,
+                scale,
+                1.0,
+                Kind::Unspecified,
+            );
+        all_elements.extend(elements);
+    }
+    if all_elements.is_empty() {
+        return Ok(());
+    }
+    if let Err(err) = renderer.wait_for_uploads() {
+        tracing::trace!(?err, "texture uploads pending; continuing frame");
+    }
+    let mut framebuffer = renderer.bind(target)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut frame = loop {
+        match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    for element in &all_elements {
+        draw_element(&mut frame, element, &full, scale, None)?;
+    }
+    let sync = frame.finish()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    Ok(())
+}

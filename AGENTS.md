@@ -1,0 +1,70 @@
+# Kit — agent checkpoint
+
+State as of Dec 2026. Read this before touching engine code.
+
+## What this is
+
+One repo: `kitwm` (compositor) + `copland` (render/effects lib) + `kit-layout`,
+`kit-ipc`, `talkit`, vendored `smithay-renderer-vulkan` under `third_party/`.
+Forgejo `buwryy/kitwm` is canonical; GitHub is a mirror only.
+
+## Daily-driver facts (do not break)
+
+- Installed: `/usr/local/bin/kitwm` + `/usr/local/bin/talkit` from release
+  builds of this tree. SDDM session `Kit` runs `kitwm --drm`.
+- Panel: eDP-1 1920x1080@120 on Intel card1 (scanout), Vulkan renders on the
+  NVIDIA render node. GBM zero-copy PRIME present with probe + permanent
+  readback fallback. DRM card is picked by connected connector, never assume
+  card0. Render device is independent of scanout card.
+- User config: `~/.config/kit/config.py` (Python, live-reloads on mtime).
+  Lucid Settings writes `lucid_overrides.py` (settings) and
+  `lucid_binds.py` (keybinds), both imported last by config.py's snippet —
+  never hand-edit those two files, edit config.py or Settings.
+- Shell autolaunch must stay on the NVIDIA OpenGL path
+  (`~/.config/lucid/launch-shell-intel-gl.sh` Kit branch): Qt Vulkan
+  deadlocks in the NVIDIA driver, Intel EGL falls to llvmpipe. Do not
+  "fix" this back to Vulkan auto-detect without testing a full session.
+
+## Invariants (hard-won, do not regress)
+
+- Blur is realtime: backdrop caches are version-exact only. No age reuse,
+  no stretched patch reuse during animations/transitions. The one allowed
+  snapshot is close (windowsOut texture), captured whole-frame once.
+- Render order per window (Hyprland): shadow -> backdrop blur -> client
+  surface (rounding clip in clip space) -> border/titlebar. Content draws
+  at natural texel alignment via the shader clip rect; never crop-resample
+  the source rect (that softens text at fractional scales).
+- Animations ease frame rects (goal/current model, Hyprland windowsMove
+  semantics): layout changes retarget mid-flight, manual drags/resizes are
+  direct (animate_manual_resizes=false in the reference config).
+- Binding lookup is last-wins. Backdrop patch captures are sequential
+  per entry (band-unified capture erases same-band surfaces).
+- VT switching goes libseat -> logind SwitchTo -> VT_ACTIVATE, all logged.
+
+## Reference material
+
+- `references/hyprland/` — sparse clone of hyprwm/Hyprland, gitignored.
+  Behaviour questions answered there first (animation tree, geometric
+  animated vars, render order, squish/resize semantics).
+- User's tuned values live in `~/.config/hypr/custom/general.lua`;
+  Hyprland speed converts as ms = speed * 100.
+
+## Build / test
+
+```sh
+cargo test -p kitwm            # 75 tests
+cargo build --release -p kitwm -p talkit
+```
+
+Nested: `kitwm --socket kit-test9 --window-size 1280x800` inside a session,
+apps via `WAYLAND_DISPLAY=kit-test9`, IPC socket is `kit-<pid>.sock`
+(not the Wayland socket). No pointer/keyboard injection exists — input
+paths are code-audited, visuals verified with grim from inside the session.
+
+## Known flaws (see also README)
+
+- OBS live preview black (stills/grim via screencopy work).
+- Genie warp and close shrink are approximations of Hyprland's.
+- CSD client shadows can double with the compositor shadow at junctions.
+- Single output only; no virtual-keyboard; no HDR/colour-management.
+- Early Vulkan/SDL/winit apps are sensitive to seed configure sizes.

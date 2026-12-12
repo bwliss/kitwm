@@ -1,0 +1,12 @@
+[package]
+name = "talkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Talk to a running Kit compositor"
+
+[lints]
+workspace = true

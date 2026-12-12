@@ -1,0 +1,296 @@
+mod compositor;
+mod decoration;
+pub mod ext_workspace;
+pub mod hyprland;
+mod layer_shell;
+pub mod screencopy;
+mod session_lock;
+mod xdg_shell;
+mod xwayland;
+
+use crate::Kitwm;
+
+//
+// Wl Seat
+//
+
+use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
+use smithay::input::pointer::Focus;
+use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::Serial;
+use smithay::wayland::output::OutputHandler;
+use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
+use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::selection::data_device::{
+    DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
+};
+
+impl SeatHandler for Kitwm {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Kitwm> {
+        &mut self.seat_state
+    }
+
+    fn cursor_image(
+        &mut self,
+        _seat: &Seat<Self>,
+        image: smithay::input::pointer::CursorImageStatus,
+    ) {
+        // Smithay invokes this with the pointer-internal mutex held (the
+        // leave branch of PointerInternal::motion, reached via set_grab),
+        // so PointerHandle::current_focus() here would re-lock it and
+        // self-deadlock the main thread. The input handler tracks the
+        // focus surface in `pointer_focus_surface` instead.
+        if let Some(surface) = &self.pointer_focus_surface {
+            self.client_cursor = Some((surface.clone(), image.clone()));
+        }
+        self.cursor_status = image;
+    }
+
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let dh = &self.display_handle;
+        let client = focused.and_then(|s| dh.get_client(s.id()).ok());
+        set_data_device_focus(dh, seat, client);
+    }
+}
+
+impl PointerConstraintsHandler for Kitwm {}
+
+//
+// Wl Data Device
+//
+
+impl SelectionHandler for Kitwm {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for Kitwm {
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.data_device_state
+    }
+}
+
+impl DndGrabHandler for Kitwm {}
+impl WaylandDndGrabHandler for Kitwm {
+    fn dnd_requested<S: Source>(
+        &mut self,
+        source: S,
+        _icon: Option<WlSurface>,
+        seat: Seat<Self>,
+        serial: Serial,
+        type_: GrabType,
+    ) {
+        match type_ {
+            GrabType::Pointer => {
+                let ptr = seat.get_pointer().unwrap();
+                let start_data = ptr.grab_start_data().unwrap();
+
+                // create a dnd grab to start the operation
+                let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat);
+                ptr.set_grab(self, grab, serial, Focus::Keep);
+            }
+            GrabType::Touch => {
+                // kitwm lacks touch handling
+                source.cancel();
+            }
+        }
+    }
+}
+
+//
+// Wl Output & Xdg Output
+//
+
+impl OutputHandler for Kitwm {}
+
+//
+// Protocol bundle: fractional scale, idle, activation, foreign toplevels,
+// data control, dmabuf, text input, security context
+//
+
+use smithay::wayland::{
+    dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+    foreign_toplevel_list::{ForeignToplevelListHandler, ForeignToplevelListState},
+    fractional_scale::FractionalScaleHandler,
+    idle_inhibit::{IdleInhibitHandler, IdleInhibitManagerState},
+    idle_notify::{IdleNotifierHandler, IdleNotifierState},
+    input_method::{InputMethodHandler, PopupSurface},
+    keyboard_shortcuts_inhibit::{
+        KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
+    },
+    security_context::SecurityContextHandler,
+    selection::{
+        ext_data_control::{
+            DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
+        },
+        primary_selection::{PrimarySelectionHandler, PrimarySelectionState},
+        wlr_data_control::{
+            DataControlHandler as WlrDataControlHandler, DataControlState as WlrDataControlState,
+        },
+    },
+    text_input::TextInputActivation,
+    xdg_activation::{
+        XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
+    },
+};
+
+impl FractionalScaleHandler for Kitwm {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        self.refresh_fractional_scale(&surface);
+    }
+}
+
+impl IdleNotifierHandler for Kitwm {
+    fn idle_notifier_state(&mut self) -> &mut IdleNotifierState<Self> {
+        &mut self.idle_notifier_state
+    }
+}
+
+impl IdleInhibitHandler for Kitwm {
+    fn inhibit(&mut self, surface: WlSurface) {
+        if !self.idle_inhibited_surfaces.contains(&surface) {
+            self.idle_inhibited_surfaces.push(surface);
+        }
+        self.idle_notifier_state.set_is_inhibited(true);
+    }
+
+    fn uninhibit(&mut self, surface: WlSurface) {
+        self.idle_inhibited_surfaces.retain(|s| s != &surface);
+        let inhibited = !self.idle_inhibited_surfaces.is_empty();
+        self.idle_notifier_state.set_is_inhibited(inhibited);
+    }
+}
+
+impl XdgActivationHandler for Kitwm {
+    fn activation_state(&mut self) -> &mut XdgActivationState {
+        &mut self.activation_state
+    }
+
+    fn request_activation(
+        &mut self,
+        token: XdgActivationToken,
+        _token_data: XdgActivationTokenData,
+        surface: WlSurface,
+    ) {
+        self.activation_state.remove_token(&token);
+        let window = self
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| {
+                crate::state::window_root_surface(&client.window).as_ref() == Some(&surface)
+            })
+            .map(|client| client.window.clone());
+        if let Some(window) = window {
+            self.focus_window(Some(window));
+        }
+    }
+}
+
+impl ForeignToplevelListHandler for Kitwm {
+    fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
+        &mut self.foreign_toplevel_state
+    }
+}
+
+impl KeyboardShortcutsInhibitHandler for Kitwm {
+    fn keyboard_shortcuts_inhibit_state(&mut self) -> &mut KeyboardShortcutsInhibitState {
+        &mut self.shortcuts_inhibit_state
+    }
+
+    fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        inhibitor.activate();
+        self.shortcuts_inhibitors.push(inhibitor);
+    }
+
+    fn inhibitor_destroyed(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        let surface = inhibitor.wl_surface().clone();
+        self.shortcuts_inhibitors
+            .retain(|i| i.wl_surface() != &surface);
+    }
+}
+
+impl PrimarySelectionHandler for Kitwm {
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.primary_selection_state
+    }
+}
+
+impl ExtDataControlHandler for Kitwm {
+    fn data_control_state(&mut self) -> &mut ExtDataControlState {
+        &mut self.ext_data_control_state
+    }
+}
+
+impl WlrDataControlHandler for Kitwm {
+    fn data_control_state(&mut self) -> &mut WlrDataControlState {
+        &mut self.wlr_data_control_state
+    }
+}
+
+impl DmabufHandler for Kitwm {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        // Imported by the backend at the next frame; see poll_dmabuf_imports.
+        self.pending_dmabuf_imports.push((dmabuf, notifier));
+    }
+}
+
+impl TextInputActivation for Kitwm {}
+
+impl InputMethodHandler for Kitwm {
+    fn new_popup(&mut self, surface: PopupSurface) {
+        self.im_popups.push(surface);
+    }
+
+    fn dismiss_popup(&mut self, surface: PopupSurface) {
+        let wl_surface = surface.wl_surface().clone();
+        self.im_popups.retain(|p| p.wl_surface() != &wl_surface);
+    }
+
+    fn popup_repositioned(&mut self, _surface: PopupSurface) {}
+
+    fn parent_geometry(
+        &self,
+        parent: &WlSurface,
+    ) -> smithay::utils::Rectangle<i32, smithay::utils::Logical> {
+        for view in &self.views {
+            for client in &view.clients {
+                if crate::state::window_root_surface(&client.window).as_ref() == Some(parent) {
+                    if let Some(frame) = &client.frame {
+                        return frame.content;
+                    }
+                }
+            }
+        }
+        smithay::utils::Rectangle::from_size(smithay::utils::Size::from((1, 1)))
+    }
+}
+
+impl smithay::input::tablet::TabletSeatHandler for Kitwm {
+    type ToolFocus = WlSurface;
+}
+
+impl SecurityContextHandler for Kitwm {
+    fn context_created(
+        &mut self,
+        _source: smithay::wayland::security_context::SecurityContextListenerSource,
+        _context: smithay::wayland::security_context::SecurityContext,
+    ) {
+    }
+}
+
+smithay::delegate_dispatch2!(Kitwm);

@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = ["crates/kitwm", "crates/copland", "crates/kit-ipc", "crates/kit-layout", "crates/talkit", "third_party/smithay-renderer-vulkan"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+authors = ["Kit contributors"]
+repository = "https://github.com/bwliss/kit"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+[workspace.dependencies]
+anyhow = "1.0"
+bitflags = "2.13"
+calloop = { version = "0.14.5", features = ["signals"] }
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+smithay-renderer-vulkan = { path = "third_party/smithay-renderer-vulkan" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Pinned to the exact Smithay revision niri uses.  Do not float this: the
+# renderer/effect code adapted from niri is written against this API.
+smithay = { git = "https://github.com/Smithay/smithay.git", rev = "54cf9c10fe214066f2e69f43784aafde0d921682", default-features = false, features = [
+    "backend_drm",
+    "backend_egl",
+    "backend_gbm",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_udev",
+    "backend_vulkan",
+    "backend_winit",
+    "desktop",
+    "renderer_gl",
+    "renderer_multi",
+    "use_system_lib",
+    "wayland_frontend",
+    "xwayland",
+] }

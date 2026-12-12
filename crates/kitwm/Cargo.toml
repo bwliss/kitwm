@@ -1,0 +1,40 @@
+[package]
+name = "kitwm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Kit — a Smithay compositor with mango-compatible semantics"
+
+[[bin]]
+name = "kit-picker"
+path = "src/bin/kit-picker.rs"
+
+[dependencies]
+anyhow.workspace = true
+bitflags.workspace = true
+calloop.workspace = true
+copland = { path = "../copland" }
+fontdb = "0.24"
+fontdue = "0.9"
+kit-ipc = { path = "../kit-ipc" }
+kit-layout = { path = "../kit-layout" }
+libc.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde.workspace = true
+serde_json.workspace = true
+smithay.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["server"] }
+wayland-scanner = "0.31"
+wayland-server = "0.31"
+wayland-backend = "0.3"
+
+[lints]
+workspace = true

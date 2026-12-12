@@ -1,0 +1,1499 @@
+//! DRM output backend.
+//!
+//! Opens a card node, takes DRM master, modesets a connected connector and
+//! runs the compositor's scene on it. Rendering goes through the Vulkan
+//! renderer into an offscreen target which is read back into a dumb buffer and
+//! page-flipped. The readback is the bridge until the renderer can export
+//! dmabufs for zero-copy scanout.
+
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    os::{
+        fd::{AsFd, BorrowedFd, OwnedFd},
+        unix::fs::OpenOptionsExt,
+    },
+    path::Path,
+    time::Duration,
+};
+
+use anyhow::Context as _;
+use copland::vulkan::{BlurOptions, NativeBlur, NativeError, VulkanTexture, init_vulkan};
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        renderer::{
+            Bind, ExportMem, ImportMem, Offscreen, Renderer as _, Texture as _,
+            damage::OutputDamageTracker,
+            element::{
+                Kind,
+                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+            },
+        },
+    },
+    desktop::Window,
+    output::{Mode, Output, PhysicalProperties, Subpixel},
+    reexports::{
+        calloop::EventLoop,
+        drm::{
+            Device as _,
+            buffer::{Buffer as _, DrmFourcc},
+            control::{Device as ControlDevice, Event, PageFlipFlags, connector},
+        },
+    },
+    utils::{Buffer, Rectangle, Size, Transform},
+};
+
+use crate::Kitwm;
+
+/// Input device access through the logind/libseat session, with a direct
+/// fallback for development VMs where no session manager is present.
+enum Interface {
+    Session(smithay::backend::session::libseat::LibSeatSession),
+    Direct,
+}
+
+impl smithay::reexports::input::LibinputInterface for Interface {
+    fn open_restricted(&mut self, path: &Path, flags: i32) -> Result<OwnedFd, i32> {
+        match self {
+            Self::Session(session) => {
+                use smithay::backend::session::{AsErrno as _, Session as _};
+                let flags =
+                    smithay::reexports::rustix::fs::OFlags::from_bits_truncate(flags as u32);
+                session
+                    .open(path, flags)
+                    .map_err(|err| err.as_errno().unwrap_or(-1))
+            }
+            Self::Direct => OpenOptions::new()
+                .custom_flags(flags)
+                .read(true)
+                .write(true)
+                .open(path)
+                .map(Into::into)
+                .map_err(|err| err.raw_os_error().unwrap_or(-1)),
+        }
+    }
+
+    fn close_restricted(&mut self, fd: OwnedFd) {
+        match self {
+            Self::Session(session) => {
+                use smithay::backend::session::Session as _;
+                let _ = session.close(fd);
+            }
+            Self::Direct => drop(fd),
+        }
+    }
+}
+
+/// A DRM card node.
+struct Card(File);
+
+impl AsFd for Card {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl smithay::reexports::drm::Device for Card {}
+impl ControlDevice for Card {}
+
+/// Copies tightly packed ARGB rows into a pitched dumb buffer.
+fn blit(source: &[u8], destination: &mut [u8], pitch: usize, width: u32, height: u32) {
+    let row = width as usize * 4;
+    debug_assert!(pitch >= row);
+    debug_assert!(source.len() >= row * height as usize);
+    if pitch == row {
+        // Common case (mode width * 4 is already the dumb pitch): one
+        // memcpy for the whole frame instead of a call per row.
+        let len = row * height as usize;
+        destination[..len].copy_from_slice(&source[..len]);
+        return;
+    }
+    for y in 0..height as usize {
+        destination[y * pitch..y * pitch + row].copy_from_slice(&source[y * row..y * row + row]);
+    }
+}
+
+fn wait_busy<T>(
+    what: &str,
+    mut operation: impl FnMut() -> Result<T, NativeError>,
+) -> anyhow::Result<T> {
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(NativeError::Busy(kind)) if std::time::Instant::now() < deadline => {
+                tracing::trace!(?kind, what, "waiting for Vulkan");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(err) => return Err(err).context(what.to_string()),
+        }
+    }
+}
+
+fn capture_scene(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    state: &mut Kitwm,
+    output: &Output,
+    wallpaper: Option<&MemoryRenderBuffer>,
+    format: Fourcc,
+    size: Size<i32, Buffer>,
+    width: u32,
+    height: u32,
+) -> anyhow::Result<copland::vulkan::VulkanTexture> {
+    let space_elements = smithay::desktop::space::space_render_elements::<_, Window, _>(
+        renderer,
+        [&state.space],
+        output,
+        1.0,
+    )
+    .map_err(|err| anyhow::anyhow!("output has no mode: {err:?}"))?;
+    let capture_scale = output.current_scale().fractional_scale();
+    let chrome = crate::scene::Chrome::build(renderer, state, capture_scale);
+    let shadows = crate::scene::Chrome::build_shadows(renderer, state, capture_scale);
+    // Back-to-front, matching the live draw order: wallpaper, shadows,
+    // windows, chrome. (The old order painted the wallpaper last, over
+    // everything, in workspace-switch fade snapshots.)
+    let mut elements: Vec<
+        crate::scene::KitRenderElements<
+            '_,
+            copland::vulkan::NativeRenderer,
+            <Window as smithay::backend::renderer::element::AsRenderElements<
+                copland::vulkan::NativeRenderer,
+            >>::RenderElement,
+        >,
+    > = Vec::new();
+    if let Some(buffer) = wallpaper {
+        if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            smithay::utils::Point::<f64, smithay::utils::Physical>::from((0.0, 0.0)),
+            buffer,
+            None,
+            None,
+            Some(smithay::utils::Size::<i32, smithay::utils::Logical>::from(
+                (
+                    (width as f64 / capture_scale).round() as i32,
+                    (height as f64 / capture_scale).round() as i32,
+                ),
+            )),
+            Kind::Unspecified,
+        ) {
+            elements.push(crate::scene::KitRenderElements::Wallpaper(element));
+        }
+    }
+    if !shadows.is_empty() {
+        elements.push(crate::scene::KitRenderElements::Shadows(&shadows));
+    }
+    elements.extend(
+        space_elements
+            .into_iter()
+            .map(crate::scene::KitRenderElements::Space),
+    );
+    if !chrome.is_empty() {
+        elements.push(crate::scene::KitRenderElements::Chrome(&chrome));
+    }
+    if let Err(err) = renderer.wait_for_uploads() {
+        tracing::trace!(?err, "texture uploads pending; continuing frame");
+    }
+    let mut texture = renderer
+        .create_buffer(format, size)
+        .context("allocating the workspace fade capture")?;
+    let mut framebuffer = renderer.bind(&mut texture)?;
+    let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::from_output(output);
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let result = loop {
+        match tracker.render_output(
+            renderer,
+            &mut framebuffer,
+            0,
+            &elements,
+            [0.055, 0.055, 0.065, 1.0],
+        ) {
+            Ok(result) => break result,
+            Err(err)
+                if std::time::Instant::now() < deadline
+                    && (format!("{err:?}").contains("pending")
+                        || format!("{err:?}").contains("Busy")) =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(err) => return Err(anyhow::anyhow!("capturing the old scene failed: {err:?}")),
+        }
+    };
+    Ok(texture)
+}
+
+fn load_wallpaper_texture(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    path: &std::path::Path,
+) -> Option<VulkanTexture> {
+    let image = image::open(path).ok()?.to_rgba8();
+    let size: Size<i32, Buffer> = (image.width() as i32, image.height() as i32).into();
+    renderer
+        .import_memory(&image.into_raw(), Fourcc::Abgr8888, size, false)
+        .ok()
+}
+
+fn load_wallpaper_buffer(path: &std::path::Path) -> Option<MemoryRenderBuffer> {
+    let image = image::open(path).ok()?.to_rgba8();
+    let size: Size<i32, Buffer> = (image.width() as i32, image.height() as i32).into();
+    let pixels = image.into_raw();
+    let buffer = MemoryRenderBuffer::from_slice(
+        &pixels,
+        Fourcc::Abgr8888,
+        size,
+        1,
+        smithay::utils::Transform::Normal,
+        None,
+    );
+    tracing::info!(path = %path.display(), width = size.w, height = size.h, "loaded wallpaper");
+    Some(buffer)
+}
+
+fn write_ppm(
+    dir: &std::path::Path,
+    index: u64,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let path = dir.join(format!("frame-{index:05}.ppm"));
+    let mut body = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for pixel in pixels.chunks_exact(4) {
+        // Vulkan readback was requested as ARGB8888, which is B,G,R,A on disk.
+        body.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+    }
+    let mut file = std::fs::File::create(path)?;
+    write!(file, "P6\n{width} {height}\n255\n")?;
+    file.write_all(&body)
+}
+
+fn wait_flip(card: &Card) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        // libseat/seatd hands us a non-blocking device fd, so an empty read is
+        // reported as EAGAIN rather than an empty iterator.
+        match card.receive_events() {
+            Ok(events) => {
+                for event in events {
+                    match event {
+                        Event::PageFlip(_) => return Ok(()),
+                        Event::Vblank(_) | Event::Unknown(_) => {}
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            Err(err) => return Err(err),
+        }
+        if std::time::Instant::now() > deadline {
+            // A lost flip event must not freeze input, IPC or the cursor.
+            // The next page flip will either queue or report EBUSY; either way
+            // the event loop is allowed to make progress again.
+            tracing::warn!("page flip completion timed out");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn make_output(state: &mut Kitwm, mode: Mode) -> Output {
+    let output = Output::new(
+        "drm".to_string(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "Kit".into(),
+            model: "DRM".into(),
+            serial_number: "Unknown".into(),
+        },
+    );
+    let _global = output.create_global::<Kitwm>(&state.display_handle);
+    output.change_current_state(
+        Some(mode),
+        Some(Transform::Normal),
+        None,
+        Some((0, 0).into()),
+    );
+    output.set_preferred(mode);
+    state.add_output(output.clone());
+    output
+}
+
+/// Runs Kit on a DRM output until the process is stopped.
+pub fn run_drm(
+    event_loop: &mut EventLoop<Kitwm>,
+    state: &mut Kitwm,
+) -> Result<(), Box<dyn std::error::Error>> {
+    inner(event_loop, state).map_err(|err| {
+        Box::new(std::io::Error::other(format!("{err:#}"))) as Box<dyn std::error::Error>
+    })
+}
+
+/// Picks the DRM card index from `(entry_name, status)` sysfs pairs:
+/// the lowest card with a connected connector, if any.
+fn connected_card_path<'a>(
+    entries: impl Iterator<Item = &'a (String, String)>,
+) -> Option<String> {
+    let mut best: Option<u32> = None;
+    for (name, status) in entries {
+        if status != "connected" {
+            continue;
+        }
+        let Some(card) = name.split('-').next() else {
+            continue;
+        };
+        let Some(index) = card.strip_prefix("card").and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        best = Some(best.map_or(index, |b: u32| b.min(index)));
+    }
+    best.map(|index| format!("/dev/dri/card{index}"))
+}
+
+/// Default DRM device: `KIT_DRM_DEVICE` if set, else the first card
+/// (in enumeration order) with a physically connected connector
+/// according to sysfs, else `/dev/dri/card0`. The old hardcoded
+/// card0 assumption breaks on hybrid-GPU laptops where the panel
+/// hangs off the iGPU (card1) and card0 is the idle dGPU.
+fn default_drm_path() -> String {
+    if let Ok(path) = std::env::var("KIT_DRM_DEVICE") {
+        return path;
+    }
+    let base = std::path::Path::new("/sys/class/drm");
+    let mut entries: Vec<(String, String)> = Vec::new();
+    if let Ok(read_dir) = std::fs::read_dir(base) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.contains('-') {
+                continue;
+            }
+            if let Ok(status) = std::fs::read_to_string(entry.path().join("status")) {
+                entries.push((name, status.trim().to_string()));
+            }
+        }
+    }
+    if let Some(path) = connected_card_path(entries.iter()) {
+        tracing::info!(%path, "selected DRM device with connected display");
+        return path;
+    }
+    "/dev/dri/card0".to_string()
+}
+
+/// Picks the render GPU for Vulkan, independently of the scanout
+/// card. Hybrid laptops display from the iGPU (card1) but render far
+/// better on the dGPU; forcing Vulkan onto the scanout card's node
+/// (Intel ANV) made the native session sluggish and left custom
+/// shader programs pending. Preference: `KIT_RENDER_NODE`, then a
+/// NVIDIA render node, then amdgpu, then the Vulkan default.
+fn preferred_render_node() -> Option<smithay::reexports::drm::node::DrmNode> {
+    use smithay::reexports::drm::node::DrmNode;
+    if let Ok(path) = std::env::var("KIT_RENDER_NODE") {
+        return DrmNode::from_path(&path).ok();
+    }
+    let base = std::path::Path::new("/sys/class/drm");
+    let mut fallback: Option<String> = None;
+    if let Ok(read_dir) = std::fs::read_dir(base) {
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("renderD") {
+                continue;
+            }
+            let driver = std::fs::read_to_string(entry.path().join("device/uevent"))
+                .unwrap_or_default()
+                .lines()
+                .find_map(|line| line.strip_prefix("DRIVER="))
+                .unwrap_or_default()
+                .to_string();
+            entries.push((name, driver));
+        }
+        entries.sort();
+        for want in ["nvidia", "amdgpu"] {
+            if let Some((name, _)) = entries.iter().find(|(_, d)| d == want) {
+                return DrmNode::from_path(format!("/dev/dri/{name}")).ok();
+            }
+        }
+        if let Some((name, _)) = entries.first() {
+            fallback = Some(format!("/dev/dri/{name}"));
+        }
+    }
+    match fallback {
+        Some(path) => DrmNode::from_path(&path).ok(),
+        None => None,
+    }
+}
+
+/// Zero-copy GBM present state (PRIME): buffers allocated on the
+/// scanout card, imported into the renderer's Vulkan device as
+/// render targets, flipped directly. Any failure at probe time (or
+/// on flip) falls back to the readback+dumb-buffer path.
+struct GbmPresent {
+    _allocator: smithay::backend::allocator::gbm::GbmAllocator<std::fs::File>,
+    _buffers: Vec<smithay::backend::allocator::gbm::GbmBuffer>,
+    textures: Vec<VulkanTexture>,
+    framebuffers: Vec<smithay::reexports::drm::control::framebuffer::Handle>,
+}
+
+fn try_gbm_present(
+    card: &Card,
+    renderer: &mut copland::vulkan::NativeRenderer,
+    width: u32,
+    height: u32,
+) -> Option<GbmPresent> {
+    use smithay::backend::allocator::{
+        Fourcc as AllocFourcc, Modifier,
+        dmabuf::AsDmabuf as _,
+        gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+    };
+    use smithay::utils::Physical;
+    use smithay::backend::renderer::{Bind as _, Frame as _, Renderer as _};
+    let probe = |renderer: &mut copland::vulkan::NativeRenderer| -> Option<GbmPresent> {
+        let device = GbmDevice::new(card.0.try_clone().ok()?).ok()?;
+        let flags = GbmBufferFlags::SCANOUT | GbmBufferFlags::RENDERING;
+        let mut allocator = GbmAllocator::new(device, flags);
+        let mut buffers = Vec::new();
+        let mut textures = Vec::new();
+        let mut framebuffers = Vec::new();
+        for _ in 0..3 {
+            let bo = allocator
+                .create_buffer_with_flags(
+                    width,
+                    height,
+                    AllocFourcc::Argb8888,
+                    &[Modifier::Linear],
+                    flags,
+                )
+                .ok()?;
+            let fb = card.add_framebuffer(&bo, 24, 32).ok()?;
+            let dmabuf = bo.export().ok()?;
+            let texture = renderer.vulkan_mut().import_dmabuf_as_target(&dmabuf).ok()?;
+            buffers.push(bo);
+            textures.push(texture);
+            framebuffers.push(fb);
+        }
+        // Probe: clear the first target and read back one pixel; a
+        // cross-device import that lands wrong must never reach the
+        // scanout path (silent garbage is the failure mode here).
+        let size_i = Size::<i32, Physical>::from((width as i32, height as i32));
+        let sync = {
+            let mut fb = renderer.bind(&mut textures[0]).ok()?;
+            // Format pipelines finish warming on the worker after
+            // prepare_output_format: render() Busy-fails at startup.
+            // Retry for a few seconds instead of giving up permanently.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut frame = loop {
+                let _ = renderer.poll_shader_preparation();
+                match renderer.render(&mut fb, size_i, Transform::Normal) {
+                    Ok(frame) => break frame,
+                    Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(err) => {
+                        eprintln!("kitwm: GBM probe render failed: {err:?}");
+                        return None;
+                    }
+                }
+            };
+            frame
+                .clear(
+                    [0.055, 0.055, 0.065, 1.0].into(),
+                    &[Rectangle::from_size(size_i)],
+                )
+                .ok()?;
+            frame.finish().ok()?
+        };
+        use smithay::backend::renderer::sync::Fence as _;
+        sync.wait().ok()?;
+        let region = Rectangle::<i32, Buffer>::from_size(Size::<i32, Buffer>::from((1, 1)));
+        let mapping = renderer.copy_texture(&textures[0], region, Fourcc::Argb8888).ok()?;
+        let pixels = renderer.map_texture(&mapping).ok()?;
+        // Argb8888 memory order is B,G,R,A; clear was (0.055, 0.055, 0.065).
+        // The clear color may land raw or sRGB-converted depending
+        // on the output color scope; garbage/uninitialized memory
+        // fails alpha + greyness either way.
+        let ok = pixels.len() >= 4
+            && pixels[3] == 255
+            && pixels[..3].iter().all(|&v| v <= 90)
+            && (i32::from(pixels[0].max(pixels[1]).max(pixels[2]))
+                - i32::from(pixels[0].min(pixels[1]).min(pixels[2])))
+                <= 32;
+        if !ok {
+            eprintln!("kitwm: GBM probe pixel mismatch {pixels:?}; using readback present");
+            return None;
+        }
+        Some(GbmPresent {
+            _allocator: allocator,
+            _buffers: buffers,
+            textures,
+            framebuffers,
+        })
+    };
+    match probe(renderer) {
+        Some(gbm) => {
+            eprintln!("kitwm: GBM zero-copy present active");
+            tracing::info!("GBM zero-copy present active");
+            Some(gbm)
+        }
+        None => {
+            eprintln!("kitwm: GBM zero-copy present unavailable; using readback present");
+            None
+        }
+    }
+}
+
+/// Waits for all queued work into `target` to finish (queue-ordered
+/// empty frame + fence wait) so the buffer is safe to scan out.
+fn copy_full_texture(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    dst: &mut VulkanTexture,
+    src: &VulkanTexture,
+) -> anyhow::Result<()> {
+    use smithay::backend::renderer::{Bind as _, Frame as _, Renderer as _};
+    use smithay::utils::Physical;
+    let size = Size::<i32, Physical>::from((dst.width as i32, dst.height as i32));
+    let full = [Rectangle::from_size(size)];
+    let mut fb = renderer.bind(dst).context("binding copy target")?;
+    let mut frame = renderer
+        .render(&mut fb, size, Transform::Normal)
+        .context("rendering copy frame")?;
+    frame.render_texture_from_to(
+        src,
+        Rectangle::<f64, Buffer>::from_size((f64::from(src.width), f64::from(src.height)).into()),
+        Rectangle::from_size(size),
+        &full,
+        &[],
+        Transform::Normal,
+        1.0,
+    )?;
+    let _ = frame.finish()?;
+    Ok(())
+}
+
+fn wait_target_idle(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut VulkanTexture,
+) -> anyhow::Result<()> {
+    use smithay::backend::renderer::{Bind as _, Frame as _, Renderer as _, sync::Fence as _};
+    use smithay::utils::Physical;
+    let size = Size::<i32, Physical>::from((target.width as i32, target.height as i32));
+    let mut fb = renderer.bind(target).context("binding present target")?;
+    let frame = renderer
+        .render(&mut fb, size, Transform::Normal)
+        .context("rendering present sync frame")?;
+    let sync = frame.finish().context("finishing present sync frame")?;
+    sync.wait()
+        .map_err(|_| anyhow::anyhow!("present fence wait interrupted"))?;
+    Ok(())
+}
+
+fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result<()> {
+    use smithay::backend::session::{Event as SessionEvent, Session as _, libseat::LibSeatSession};
+
+    let path = default_drm_path();
+    let direct = std::env::var_os("KIT_DRM_DIRECT").is_some();
+
+    // Prefer a real session. libseat asks logind (or seatd) for the device and
+    // keeps DRM master and /dev/input access scoped to the active VT. Running
+    // the compositor therefore no longer needs root.
+    let (session, notifier, card, interface, session_active, needs_modeset) = if direct {
+        let card = Card(OpenOptions::new().read(true).write(true).open(&path)?);
+        card.acquire_master_lock().context("acquiring DRM master")?;
+        tracing::warn!(%path, "using direct DRM device access (KIT_DRM_DIRECT)");
+        (
+            None,
+            None,
+            card,
+            Interface::Direct,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+    } else {
+        match LibSeatSession::new() {
+            Ok((mut session, notifier)) => {
+                let fd = session
+                    .open(
+                        Path::new(&path),
+                        smithay::reexports::rustix::fs::OFlags::RDWR,
+                    )
+                    .context("opening the DRM device through the session")?;
+                let card = Card(File::from(fd));
+                let active =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(session.is_active()));
+                let modeset = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                tracing::info!(
+                    %path,
+                    seat = %session.seat(),
+                    active = session.is_active(),
+                    "opened DRM device through libseat"
+                );
+                (
+                    Some(session.clone()),
+                    Some(notifier),
+                    card,
+                    Interface::Session(session),
+                    active,
+                    modeset,
+                )
+            }
+            Err(err) => {
+                if unsafe { libc::geteuid() } != 0
+                    && std::env::var_os("KIT_ALLOW_DIRECT_DRM").is_none()
+                {
+                    anyhow::bail!(
+                        "no session manager available ({err}); run from a logind/seatd session or set KIT_ALLOW_DIRECT_DRM=1"
+                    );
+                }
+                tracing::warn!(
+                    ?err,
+                    "libseat unavailable; falling back to direct DRM access"
+                );
+                let card = Card(OpenOptions::new().read(true).write(true).open(&path)?);
+                card.acquire_master_lock().context("acquiring DRM master")?;
+                (
+                    None,
+                    None,
+                    card,
+                    Interface::Direct,
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )
+            }
+        }
+    };
+    let _session = session;
+    if let Some(notifier) = notifier {
+        let active = session_active.clone();
+        let modeset = needs_modeset.clone();
+        event_loop
+            .handle()
+            .insert_source(notifier, move |event, _, _| match event {
+                SessionEvent::ActivateSession => {
+                    active.store(true, std::sync::atomic::Ordering::SeqCst);
+                    modeset.store(true, std::sync::atomic::Ordering::SeqCst);
+                    tracing::info!("session activated");
+                }
+                SessionEvent::PauseSession => {
+                    active.store(false, std::sync::atomic::Ordering::SeqCst);
+                    tracing::info!("session paused (VT switch)");
+                }
+            })
+            .map_err(|err| anyhow::anyhow!("inserting the libseat session source: {err:?}"))?;
+    }
+    if !session_active.load(std::sync::atomic::Ordering::SeqCst) {
+        anyhow::bail!("the session is not active; start Kit from its own VT");
+    }
+
+    let resources = card.resource_handles().context("DRM resource handles")?;
+    let mut chosen = None;
+    for handle in resources.connectors() {
+        let info = card
+            .get_connector(*handle, true)
+            .context("reading connector")?;
+        if info.state() != connector::State::Connected || info.modes().is_empty() {
+            continue;
+        }
+        let Some(encoder) = info
+            .current_encoder()
+            .or_else(|| info.encoders().first().copied())
+        else {
+            continue;
+        };
+        let encoder = card.get_encoder(encoder).context("reading encoder")?;
+        let Some(crtc) = encoder.crtc().or_else(|| {
+            resources
+                .filter_crtcs(encoder.possible_crtcs())
+                .first()
+                .copied()
+        }) else {
+            continue;
+        };
+        chosen = Some((*handle, crtc, info.modes()[0]));
+        break;
+    }
+    let Some((connector_handle, crtc_handle, mode)) = chosen else {
+        anyhow::bail!("no connected DRM connector with a mode");
+    };
+    let (width, height) = mode.size();
+    let (width, height) = (u32::from(width), u32::from(height));
+    tracing::info!(
+        ?connector_handle,
+        ?crtc_handle,
+        width,
+        height,
+        refresh = mode.vrefresh(),
+        "selected DRM output"
+    );
+
+    state.drm_session = _session.clone();
+    let allow_software = std::env::var_os("KIT_ALLOW_SOFTWARE_VULKAN").is_some();
+    // Render device is independent of scanout: prefer the discrete
+    // GPU's render node (see preferred_render_node). The presented
+    // target is read back to the scanout card's dumb buffers below.
+    let render_node = if allow_software {
+        None
+    } else {
+        preferred_render_node()
+    };
+    let mut renderer = init_vulkan(render_node.as_ref())
+        .or_else(|err| {
+            tracing::warn!(?err, "preferred render node failed; falling back to Vulkan default device");
+            init_vulkan(None)
+        })
+        .context("initializing Vulkan renderer")?;
+    renderer
+        .install_completion_wakeup(&event_loop.handle())
+        .context("installing the Vulkan completion wakeup")?;
+    renderer
+        .prepare_output_format(Fourcc::Argb8888)
+        .context("preparing Vulkan output format")?;
+    state.genie_enabled = true;
+    state.fade_capture_available = true;
+    state.maximize_capture_available = true;
+    // Compile the genie shader up front; the worker finishes it during the
+    // first frames, long before a window is minimized.
+    let _ = renderer.animation_program(
+        copland::vulkan::ProgramType::Open,
+        crate::genie::GENIE_FRAGMENT,
+    );
+    let _ = renderer.animation_program(
+        copland::vulkan::ProgramType::Open,
+        crate::scene::LAYER_MASK_FRAGMENT,
+    );
+    let size: Size<i32, Buffer> = (width as i32, height as i32).into();
+    let mut target = renderer
+        .create_exact_frame_target(Fourcc::Argb8888, size)
+        .context("creating Vulkan frame target")?;
+
+    let output = make_output(
+        state,
+        Mode {
+            size: (width as i32, height as i32).into(),
+            refresh: mode.vrefresh() as i32 * 1000,
+        },
+    );
+    let mut damage = OutputDamageTracker::from_output(&output);
+
+    let mut buffers = Vec::new();
+    let mut framebuffers = Vec::new();
+    // Three scanout buffers: the flip wait is deferred to just before
+    // the next flip is queued (see the present path), so the buffer
+    // being written may lag the queued flip by a frame; rotation over
+    // three buffers keeps the write target one extra frame clear of
+    // the buffer the kernel is still scanning out.
+    for _ in 0..3 {
+        let mut dumb = card
+            .create_dumb_buffer((width, height), DrmFourcc::Xrgb8888, 32)
+            .context("creating dumb buffer")?;
+        let fb = card
+            .add_framebuffer(&mut dumb, 24, 32)
+            .context("adding framebuffer")?;
+        buffers.push(dumb);
+        framebuffers.push(fb);
+    }
+
+    // Zero-copy GBM present (probed; falls back to readback above).
+    let readback_target = target.clone();
+    let mut clean_scene: Option<VulkanTexture> =
+        renderer.create_exact_frame_target(Fourcc::Argb8888, size).ok();
+    let mut gbm_present = try_gbm_present(&card, &mut renderer, width, height);
+
+    // The path backend does not enumerate devices on its own; add every evdev
+    // node explicitly.
+    let mut libinput_context = smithay::reexports::input::Libinput::new_from_path(interface);
+    let flat_accel = std::env::var_os("KIT_FLAT_ACCEL").is_some();
+    // (device, is_touchpad)
+    let mut libinput_devices: Vec<(smithay::reexports::input::Device, bool)> = Vec::new();
+    let mut applied_accel: Option<(bool, f64, f64)> = None;
+    let cursor_only_enabled = std::env::var_os("KIT_CURSOR_ONLY").is_some();
+    let env_wallpaper = std::env::var("KIT_WALLPAPER").ok();
+    let mut added = 0usize;
+    if let Ok(entries) = std::fs::read_dir("/dev/input") {
+        let mut paths: Vec<_> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("event"))
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            if let Some(mut device) = libinput_context.path_add_device(&path.to_string_lossy()) {
+                if flat_accel {
+                    let _ = device
+                        .config_accel_set_profile(smithay::reexports::input::AccelProfile::Flat);
+                }
+                let is_touchpad = {
+                    use smithay::reexports::input::DeviceCapability;
+                    (device.has_capability(DeviceCapability::Pointer)
+                        && device.has_capability(DeviceCapability::Gesture))
+                        || (device.has_capability(DeviceCapability::Pointer)
+                            && {
+                                let name = device.name().to_lowercase();
+                                name.contains("touchpad")
+                                    || name.contains("trackpad")
+                                    || name.contains("synaptics")
+                            })
+                };
+                libinput_devices.push((device, is_touchpad));
+                added += 1;
+                tracing::info!(path = %path.display(), "libinput device added");
+            }
+        }
+    }
+    tracing::info!(added, "libinput path devices ready");
+    let libinput_backend = smithay::backend::libinput::LibinputInputBackend::new(libinput_context);
+    event_loop
+        .handle()
+        .insert_source(libinput_backend, |event, _, state| {
+            tracing::debug!(?event, "libinput event");
+            state.process_input_event(event);
+        })
+        .map_err(|err| anyhow::anyhow!("inserting the libinput event source: {err:?}"))?;
+
+    card.set_crtc(
+        crtc_handle,
+        Some(framebuffers[0]),
+        (0, 0),
+        &[connector_handle],
+        Some(mode),
+    )
+    .context("setting CRTC")?;
+    tracing::info!("modeset done; entering render loop");
+
+    // SIGTERM/SIGINT from the session manager or the user should leave the VT
+    // cleanly rather than being killed mid-flip.
+    match smithay::reexports::calloop::signals::Signals::new(&[
+        smithay::reexports::calloop::signals::Signal::SIGTERM,
+        smithay::reexports::calloop::signals::Signal::SIGINT,
+    ]) {
+        Ok(signals) => {
+            event_loop
+                .handle()
+                .insert_source(signals, |_, _, state| {
+                    // LoopSignal::stop only affects EventLoop::run; this
+                    // manual loop polls quit_requested (below), so a
+                    // session-manager SIGTERM must set the flag too or
+                    // the compositor would keep spinning on its VT.
+                    state.quit_requested = true;
+                    state.loop_signal.stop();
+                })
+                .map_err(|err| anyhow::anyhow!("inserting signal source: {err:?}"))?;
+        }
+        Err(err) => tracing::warn!(?err, "could not install signal handlers"),
+    }
+
+    let capture_dir = std::env::var_os("KIT_CAPTURE_DIR").map(std::path::PathBuf::from);
+    let capture_trigger = std::env::var_os("KIT_CAPTURE_TRIGGER").map(std::path::PathBuf::from);
+    let capture_every = std::env::var("KIT_CAPTURE_EVERY")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let capture_limit = std::env::var("KIT_CAPTURE_LIMIT")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(240);
+    let mut capture_index = 0u64;
+    let mut frame_number = 0u64;
+    let mut last_idle_frame_send: Option<std::time::Instant> = None;
+    let mut last_flip_at: Option<std::time::Instant> = None;
+    let mut wallpaper_path: Option<String> = None;
+    let mut wallpaper: Option<MemoryRenderBuffer> = None;
+    let mut blurred_wallpaper: Option<VulkanTexture> = None;
+    let mut blur_key: Option<(String, u8, f64, bool, u32, bool)> = None;
+    let mut blur = NativeBlur::default();
+    if let Some(dir) = &capture_dir {
+        std::fs::create_dir_all(dir).ok();
+        tracing::info!(
+            dir = %dir.display(),
+            every = capture_every,
+            limit = capture_limit,
+            "frame capture armed"
+        );
+    }
+
+    let mut current = 0usize;
+    // A page flip has been queued and its completion event not yet
+    // consumed. Consumed lazily just before the next flip (below) so
+    // the vblank wait overlaps this frame's render/readback instead
+    // of serialising after it, and input dispatch resumes as soon as
+    // the flip is queued.
+    let mut flip_pending = false;
+    loop {
+        state.flush_window_sizes(false);
+        event_loop
+            .dispatch(Some(Duration::from_millis(8)), state)
+            .context("dispatching compositor events")?;
+        // calloop 0.13 LoopSignal::stop only affects EventLoop::run;
+        // the manual DRM loop must poll the quit flag itself.
+        if state.quit_requested {
+            tracing::info!("quit requested; exiting");
+            break Ok(());
+        }
+        if !session_active.load(std::sync::atomic::Ordering::SeqCst) {
+            // The VT is switched away. Keep dispatching session/IPC events but
+            // do not touch the card until logind hands it back.
+            continue;
+        }
+        if needs_modeset.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let fb = match &gbm_present {
+                Some(gbm) => gbm.framebuffers[current],
+                None => framebuffers[current],
+            };
+            card.set_crtc(
+                crtc_handle,
+                Some(fb),
+                (0, 0),
+                &[connector_handle],
+                Some(mode),
+            )
+            .context("restoring the CRTC after session activation")?;
+            // The modeset supersedes any flip queued before the VT
+            // switch; its completion event may never arrive, so do
+            // not wait for it before the next flip.
+            flip_pending = false;
+        }
+        let _ = renderer.poll_shader_preparation();
+        state.ensure_dmabuf_global(&mut renderer);
+        state.poll_dmabuf_imports(&mut renderer);
+        let scale = output.current_scale().fractional_scale();
+        state.poll_config();
+        state.poll_lock();
+        let frame_start = std::time::Instant::now();
+        let mut ph_layers_lo = 0u128;
+        let mut ph_windows = 0u128;
+        let mut ph_layers_top = 0u128;
+        let mut ph_chrome = 0u128;
+        let mut did_cursor_only = false;
+        if let Some(gbm) = &gbm_present {
+            let next = (current + 1) % gbm.textures.len();
+            target = gbm.textures[next].clone();
+        }
+        if state.session_locked && !state.frame_needed() {
+            // Locked and static: keep the last flipped lock frame
+            // instead of re-rendering + readback every dispatch tick.
+            let refresh_hz = u64::from(mode.vrefresh().max(1));
+            let interval = Duration::from_millis((1000 + refresh_hz - 1) / refresh_hz);
+            let callback_due = last_idle_frame_send
+                .map_or(true, |sent_at| sent_at.elapsed() >= interval);
+            if callback_due {
+                last_idle_frame_send = Some(std::time::Instant::now());
+                state.send_layer_frames_paced(true);
+                let _ = state.display_handle.flush_clients();
+            }
+            continue;
+        }
+        if state.session_locked {
+            crate::lock_screen::draw(&mut renderer, &mut target, state, scale)?;
+            crate::cursor::draw_cursor(&mut renderer, &mut target, state, scale)?;
+            state.confirm_lock();
+        } else {
+            if state.pending_maximize.is_some() {
+                state.consume_pending_maximize(&mut renderer, &target, scale);
+            }
+            if let Some(pending) = state.pending_workspace_switch.take() {
+                state.workspace_fade = None;
+                state.begin_workspace_switch(pending, false);
+            }
+            state.tick_workspace_transition();
+            {
+                let accel = (
+                    state.settings.input.cursor_accel_enabled,
+                    state.settings.input.cursor_accel_speed,
+                    state.settings.input.touchpad_accel_speed,
+                );
+                if applied_accel != Some(accel) {
+                    applied_accel = Some(accel);
+                    let profile = if accel.0 && !flat_accel {
+                        smithay::reexports::input::AccelProfile::Adaptive
+                    } else {
+                        smithay::reexports::input::AccelProfile::Flat
+                    };
+                    for (device, is_touchpad) in &mut libinput_devices {
+                        let _ = device.config_accel_set_profile(profile);
+                        let _ = device.config_accel_set_speed(if *is_touchpad {
+                            accel.2
+                        } else {
+                            accel.1
+                        });
+                    }
+                }
+            }
+            state.tick_move_animations();
+            state.space.refresh();
+            state.popups.cleanup();
+            if !state.frame_needed() {
+                // Static desktop: keep the last flipped frame instead of
+                // redrawing the whole scene every dispatch tick. Layer
+                // frame callbacks are still sent (and flushed) so a
+                // shell surface that requested a callback without a
+                // dirtying commit wakes up and commits its next frame
+                // instead of stalling until unrelated input arrives.
+                // Pace these unpresented callbacks to the output refresh:
+                // on the raw dispatch grid they would arrive far faster
+                // than flips, and clients animate (and drop) steps the
+                // display never shows.
+                let refresh_hz = u64::from(mode.vrefresh().max(1));
+                let interval = Duration::from_millis((1000 + refresh_hz - 1) / refresh_hz);
+                let callback_due = last_idle_frame_send
+                    .map_or(true, |sent_at| sent_at.elapsed() >= interval);
+                if callback_due {
+                    last_idle_frame_send = Some(std::time::Instant::now());
+                    state.send_layer_frames_paced(true);
+                    let _ = state.display_handle.flush_clients();
+                }
+                continue;
+            }
+
+            // Cursor-only present: pure pointer motion replays the
+            // cached cursor-free scene instead of a full render.
+            let (open_animating, animating) = {
+                let open_ms = state.settings.effects.open_ms;
+                let mut open_animating = false;
+                let mut any_animating = false;
+                for client in state.views.iter().flat_map(|view| view.clients.iter()) {
+                    if open_ms > 0
+                        && !open_animating
+                        && !client.noanimation
+                        && !client.game_mode_active()
+                        && (client.first_presented_at.is_none()
+                            || client
+                                .first_presented_at
+                                .or(client.opened_at)
+                                .is_some_and(|t| t.elapsed().as_millis() < u128::from(open_ms)))
+                    {
+                        open_animating = true;
+                    }
+                    if client.maximize_anim.is_some()
+                        || client.closing_since.is_some()
+                        || client.fs_bar.is_some()
+                        || client.titlebar.hover_animating()
+                    {
+                        any_animating = true;
+                    }
+                    if open_animating && any_animating {
+                        break;
+                    }
+                }
+                let animating = open_animating
+                    || any_animating
+                    || state.workspace_transition.is_some()
+                    || state.overview.is_some()
+                    || state.switcher.is_some()
+                    || state.genie.as_ref().is_some_and(|genie| genie.is_active());
+                (open_animating, animating)
+            };
+            did_cursor_only = cursor_only_enabled
+                && state.motion_pure_cursor
+                && clean_scene.is_some()
+                && !animating
+                && state.pending_maximize.is_none()
+                && state.pending_workspace_switch.is_none()
+                && state.pending_captures.is_empty()
+                && state.pending_wlr_captures.is_empty()
+                && state.pending_exports.is_empty();
+            if did_cursor_only {
+                let clean = clean_scene.as_ref().unwrap().clone();
+                copy_full_texture(&mut renderer, &mut target, &clean)?;
+                crate::cursor::draw_cursor(&mut renderer, &mut target, state, scale)?;
+                state.fulfill_captures(&mut renderer, &mut target);
+                state.fulfill_exports(&mut renderer, &mut target);
+            }
+            let mut phase_tp = std::time::Instant::now();
+            if !did_cursor_only {
+            let wanted_wallpaper = state
+                .settings
+                .appearance
+                .wallpaper
+                .as_deref()
+                .or(env_wallpaper.as_deref());
+            if wanted_wallpaper != wallpaper_path.as_deref() {
+                wallpaper_path = wanted_wallpaper.map(str::to_owned);
+                wallpaper = wallpaper_path
+                    .as_ref()
+                    .and_then(|path| load_wallpaper_buffer(std::path::Path::new(path)));
+                blurred_wallpaper = None;
+                blur_key = None;
+                // Cached window backdrops captured the old wallpaper.
+                state.bump_backdrop_version();
+            }
+            let blur_xray = state.settings.effects.blur_xray;
+            let layer_blur = state.settings.effects.blur_layers;
+            let layer_xray = state.settings.effects.blur_layer_xray;
+            let blur_wanted = ((state.settings.effects.blur_enabled && blur_xray)
+                || (layer_blur && layer_xray))
+                && wallpaper.is_some();
+            if blur_wanted {
+                let key = (
+                    wallpaper_path.clone().unwrap_or_default(),
+                    state.settings.effects.blur_passes,
+                    state.settings.effects.blur_radius,
+                    state.settings.effects.blur_downsample,
+                    state.settings.effects.blur_noise.to_bits(),
+                    state.settings.effects.blur_noise_mono,
+                );
+                if blur_key.as_ref() != Some(&key) {
+                    if let Some(path) = wallpaper_path.as_deref() {
+                        if let Some(texture) =
+                            load_wallpaper_texture(&mut renderer, std::path::Path::new(path))
+                        {
+                            let options = BlurOptions {
+                                passes: state.settings.effects.blur_passes,
+                                offset: state.settings.effects.blur_radius,
+                                downsample: state.settings.effects.blur_downsample,
+                                noise: state.settings.effects.blur_noise,
+                                noise_mono: state.settings.effects.blur_noise_mono,
+                            };
+                            match blur.render(&mut renderer, &texture, options) {
+                                Ok((output, sync)) => {
+                                    let _ = wait_busy("waiting for the backdrop blur", || {
+                                        renderer.wait(&sync)
+                                    });
+                                    blurred_wallpaper = Some(output);
+                                    blur_key = Some(key);
+                                }
+                                Err(NativeError::Busy(_)) => {
+                                    // Format pipelines finish warming on the
+                                    // preparation worker; retry next frame and
+                                    // keep drawing the unblurred wallpaper.
+                                    blurred_wallpaper = None;
+                                    blur_key = None;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(?err, "backdrop blur failed");
+                                    blurred_wallpaper = None;
+                                    blur_key = Some(key);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut elements: Vec<
+                crate::scene::KitRenderElements<
+                    '_,
+                    copland::vulkan::NativeRenderer,
+                    <Window as smithay::backend::renderer::element::AsRenderElements<
+                        copland::vulkan::NativeRenderer,
+                    >>::RenderElement,
+                >,
+            > = Vec::new();
+            // The damage pass only paints the clear colour: layer
+            // surfaces own the desktop background (no compositor
+            // wallpaper). Windows, decorations and titlebars are
+            // drawn by the manual passes below, which can set
+            // per-window rounded-corner radii. The loaded wallpaper
+            // texture remains only as the xray blur source above.
+            if let Err(err) = renderer.wait_for_uploads() {
+                tracing::trace!(?err, "texture uploads pending; continuing frame");
+            }
+            {
+                let mut framebuffer = renderer
+                    .bind(&mut target)
+                    .context("binding Vulkan target")?;
+                // Full redraw each frame: the cursor is composited afterwards, so
+                // partial damage would leave trails behind it.
+                let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                let result = loop {
+                    match damage.render_output(
+                        &mut renderer,
+                        &mut framebuffer,
+                        0,
+                        &elements,
+                        [0.055, 0.055, 0.065, 1.0],
+                    ) {
+                        Ok(result) => break result,
+                        Err(err)
+                            if std::time::Instant::now() < deadline
+                                && (format!("{err:?}").contains("pending")
+                                    || format!("{err:?}").contains("Busy")) =>
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(err) => return Err(anyhow::anyhow!("output render failed: {err:?}")),
+                    }
+                };
+            }
+            for band in [
+                smithay::wayland::shell::wlr_layer::Layer::Background,
+                smithay::wayland::shell::wlr_layer::Layer::Bottom,
+            ] {
+                crate::scene::draw_layers(
+                    &mut renderer,
+                    &mut target,
+                    state,
+                    &output,
+                    band,
+                    if layer_blur && layer_xray {
+                        blurred_wallpaper.as_ref()
+                    } else {
+                        None
+                    },
+                    &mut blur,
+                )?;
+            }
+            ph_layers_lo = phase_tp.elapsed().as_millis();
+            phase_tp = std::time::Instant::now();
+            if state.settings.effects.blur_enabled {
+                let wallpaper_source = if blur_xray {
+                    blurred_wallpaper.as_ref()
+                } else {
+                    None
+                };
+                crate::scene::draw_windows_local_blur(
+                    &mut renderer,
+                    &mut target,
+                    state,
+                    wallpaper_source,
+                    &mut blur,
+                    scale,
+                )?;
+            } else {
+                crate::scene::draw_windows(&mut renderer, &mut target, state, scale)?;
+            }
+            ph_windows = phase_tp.elapsed().as_millis();
+            phase_tp = std::time::Instant::now();
+            // Input-method popups belong to their window's stack
+            // position (below Top/Overlay layers), like xdg popups.
+            crate::scene::draw_im_popups(&mut renderer, &mut target, state, scale)?;
+            for band in [
+                smithay::wayland::shell::wlr_layer::Layer::Top,
+                smithay::wayland::shell::wlr_layer::Layer::Overlay,
+            ] {
+                crate::scene::draw_layers(
+                    &mut renderer,
+                    &mut target,
+                    state,
+                    &output,
+                    band,
+                    if layer_blur && layer_xray {
+                        blurred_wallpaper.as_ref()
+                    } else {
+                        None
+                    },
+                    &mut blur,
+                )?;
+            }
+            ph_layers_top = phase_tp.elapsed().as_millis();
+            phase_tp = std::time::Instant::now();
+            crate::scene::draw_maximize(&mut renderer, &mut target, state, scale)?;
+            crate::scene::draw_chrome(&mut renderer, &mut target, state, scale)?;
+            crate::genie::draw(&mut renderer, &mut target, state, scale, &mut blur)?;
+            crate::scene::draw_closing(
+                &mut renderer,
+                &mut target,
+                state,
+                scale,
+                &mut blur,
+                clean_scene.as_ref(),
+            )?;
+            crate::scene::draw_overview(&mut renderer, &mut target, state, scale)?;
+            crate::scene::draw_switcher(&mut renderer, &mut target, state, scale)?;
+            crate::workspace::draw_fade(&mut renderer, &mut target, state, scale)?;
+            ph_chrome = phase_tp.elapsed().as_millis();
+            if let Some(clean) = &mut clean_scene {
+                if let Err(err) = copy_full_texture(&mut renderer, clean, &target) {
+                    tracing::warn!(?err, "clean scene copy failed");
+                }
+            }
+            } // !did_cursor_only
+            if !did_cursor_only {
+            crate::cursor::draw_cursor(&mut renderer, &mut target, state, scale)?;
+            state.fulfill_captures(&mut renderer, &mut target);
+            state.fulfill_exports(&mut renderer, &mut target);
+            }
+        }
+        let region = Rectangle::<i32, Buffer>::from_size(size);
+        let next = (current + 1) % framebuffers.len();
+        let flip_wait_start = std::time::Instant::now();
+        let mut gbm_failed = false;
+        let mut presented_via_gbm = false;
+        if let Some(gbm) = &gbm_present {
+            match wait_target_idle(&mut renderer, &mut target) {
+                Ok(()) => {
+                    if flip_pending {
+                        if let Err(err) = wait_flip(&card) {
+                            tracing::warn!(?err, "waiting for previous GBM page flip");
+                        }
+                    }
+                    let mut flip_result = card.page_flip(
+                        crtc_handle,
+                        gbm.framebuffers[next],
+                        PageFlipFlags::EVENT,
+                        None,
+                    );
+                    if let Err(err) = &flip_result
+                        && err.raw_os_error() == Some(libc::EBUSY)
+                    {
+                        let _ = wait_flip(&card);
+                        flip_result = card.page_flip(
+                            crtc_handle,
+                            gbm.framebuffers[next],
+                            PageFlipFlags::EVENT,
+                            None,
+                        );
+                    }
+                    match flip_result {
+                        Ok(()) => {
+                            flip_pending = true;
+                            current = next;
+                            presented_via_gbm = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!(?err, "GBM page flip failed; falling back to readback present");
+                            gbm_failed = true;
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "GBM present sync failed; falling back to readback present");
+                    gbm_failed = true;
+                }
+            }
+        }
+        if gbm_failed {
+            // Fall back permanently for this session. The scene for
+            // this frame lives in the GBM texture still bound to
+            // `target`, so the readback path below presents it
+            // correctly; later frames keep drawing into that texture
+            // and reading back from it.
+            tracing::warn!("GBM zero-copy disabled for this session");
+            gbm_present = None;
+        }
+        if !presented_via_gbm {
+        let pitch = buffers[next].pitch() as usize;
+        {
+            // Blit straight from the readback mapping: the previous
+            // `.to_vec()` here copied the whole frame (8 MiB at
+            // 1080p, 33 MiB at 4K) into a fresh allocation on every
+            // presented frame before the dumb-buffer copy.
+            let mapping = renderer
+                .copy_texture(&target, region, Fourcc::Argb8888)
+                .context("reading back the Vulkan target")?;
+            let pixels = renderer
+                .map_texture(&mapping)
+                .context("mapping Vulkan readback")?;
+            if let Some(dir) = &capture_dir {
+                let active = capture_trigger
+                    .as_ref()
+                    .is_none_or(|trigger| trigger.exists());
+                if active && capture_index < capture_limit && frame_number % capture_every == 0 {
+                    if let Err(err) = write_ppm(dir, capture_index, pixels, width, height) {
+                        tracing::warn!(?err, "frame capture failed");
+                    }
+                    capture_index += 1;
+                }
+                frame_number += 1;
+            }
+            let mut dumb = card
+                .map_dumb_buffer(&mut buffers[next])
+                .context("mapping dumb buffer")?;
+            blit(pixels, dumb.as_mut(), pitch, width, height);
+        }
+        // Deferred flip wait: consume the previous flip's completion
+        // only now, after this frame's render/readback/blit work has
+        // overlapped it. Input dispatch resumes immediately after the
+        // flip is queued instead of after the vblank it lands on.
+        let flip_wait_start = std::time::Instant::now();
+        if flip_pending {
+            wait_flip(&card).context("waiting for previous page flip")?;
+        }
+        let mut flip_result =
+            card.page_flip(crtc_handle, framebuffers[next], PageFlipFlags::EVENT, None);
+        if let Err(err) = &flip_result {
+            if err.raw_os_error() == Some(libc::EBUSY) {
+                // A flip is still in flight (e.g. its event was lost
+                // to the wait timeout above): wait for it and retry
+                // once instead of killing the session.
+                wait_flip(&card).context("waiting for previous page flip")?;
+                flip_result =
+                    card.page_flip(crtc_handle, framebuffers[next], PageFlipFlags::EVENT, None);
+            }
+        }
+        flip_result.context("queueing page flip")?;
+        flip_pending = true;
+        current = next;
+        } // !presented_via_gbm
+        if frame_start.elapsed() > Duration::from_millis(50) {
+            tracing::warn!(
+                total = ?frame_start.elapsed(),
+                flip_wait = ?flip_wait_start.elapsed(),
+                layers_lo = ph_layers_lo,
+                windows = ph_windows,
+                layers_top = ph_layers_top,
+                chrome_ghosts = ph_chrome,
+                cursor_only = did_cursor_only,
+                "slow frame (drm)"
+            );
+        }
+        if Kitwm::zdebug() {
+            let delta_ms = last_flip_at.map(|t| t.elapsed().as_millis());
+            tracing::debug!(delta_ms = ?delta_ms, "flip pace");
+        }
+        last_flip_at = Some(std::time::Instant::now());
+
+        // exactly one callback batch per queued flip, one timestamp
+        // (sent at queue time now that the wait is deferred; the flip
+        // lands on the next vblank, before the client-driven next
+        // frame can be rendered and presented)
+        let callback_time = state.start_time.elapsed();
+        for window in state.space.elements() {
+            window.send_frame(
+                &output,
+                callback_time,
+                Some(Duration::ZERO),
+                |_, _| Some(output.clone()),
+            );
+        }
+        state.send_layer_frames_paced(true);
+        state.present_feedback(&output);
+        state.needs_redraw = false;
+        let _ = state.display_handle.flush_clients();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connected_card_path;
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(n, s)| (n.to_string(), s.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn picks_the_connected_card() {
+        // Hybrid laptop: dGPU card0 idle, panel on iGPU card1.
+        let entries = pairs(&[
+            ("card0-DP-1", "disconnected"),
+            ("card0-HDMI-A-1", "disconnected"),
+            ("card1-eDP-1", "connected"),
+        ]);
+        assert_eq!(
+            connected_card_path(entries.iter()).as_deref(),
+            Some("/dev/dri/card1")
+        );
+    }
+
+    #[test]
+    fn lowest_connected_card_wins() {
+        let entries = pairs(&[
+            ("card2-HDMI-A-1", "connected"),
+            ("card1-eDP-1", "connected"),
+        ]);
+        assert_eq!(
+            connected_card_path(entries.iter()).as_deref(),
+            Some("/dev/dri/card1")
+        );
+    }
+
+    #[test]
+    fn none_connected() {
+        let entries = pairs(&[("card0-DP-1", "disconnected")]);
+        assert_eq!(connected_card_path(entries.iter()), None);
+    }
+}
