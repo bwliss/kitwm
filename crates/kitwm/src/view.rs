@@ -40,17 +40,6 @@ impl WindowFrame {
     }
 }
 
-/// Layout-driven move/resize animation (Hyprland windowsMove):
-/// frame content eases from `from` to `to`; retargetable mid-flight.
-#[derive(Clone, Debug)]
-pub struct MoveAnim {
-    pub started: std::time::Instant,
-    pub from: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
-    pub to: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
-    /// content.y - bar.y at arm time (0 without a bar).
-    pub bar_dy: i32,
-}
-
 #[derive(Clone, Debug)]
 pub struct MaximizeAnim {
     /// Animation start.
@@ -192,8 +181,8 @@ pub struct ClientEntry {
     pub closing_since: Option<std::time::Instant>,
     /// In-flight maximize/unmaximize animation, if any.
     pub maximize_anim: Option<MaximizeAnim>,
-    /// In-flight layout move/resize animation, if any.
-    pub move_anim: Option<MoveAnim>,
+    /// When the client entered fullscreen (fadeIn channel start).
+    pub fs_since: Option<std::time::Instant>,
     /// Fullscreen auto-hide titlebar state, while revealed/animating.
     pub fs_bar: Option<FullscreenBar>,
     /// Current fullscreen bar Y offset (0 shown, -bar_h hidden).
@@ -250,7 +239,7 @@ impl View {
     /// Creates a view for an output.
     #[must_use]
     pub fn new(output: Output) -> Self {
-        let tag_count = 9;
+        let tag_count = 10;
         Self {
             output,
             active_tags: 1,

@@ -154,6 +154,10 @@ fn init_vulkan(
         event_loop.handle().insert_source(
             timer,
             |_deadline, _, state: &mut Kitwm| {
+                // Config poll lives here too: redraw-driven polling
+                // starves on a static desktop (no presents -> no
+                // poll -> edits apply only after unrelated activity).
+                state.poll_config();
                 if state.layer_callbacks_pending() && state.send_layer_frames_paced(false) {
                     let _ = state.display_handle.flush_clients();
                 }

@@ -37,10 +37,8 @@ pub struct VulkanNested {
     wsi: VulkanWsi,
     _context: std::sync::Arc<VulkanContext>,
     target: Option<copland::vulkan::VulkanTexture>,
-    wallpaper: Option<copland::vulkan::VulkanTexture>,
-    blurred_wallpaper: Option<copland::vulkan::VulkanTexture>,
+    xray_snapshot: Option<copland::vulkan::VulkanTexture>,
     blur: NativeBlur,
-    blur_key: Option<(u8, f64, bool, u32, bool)>,
     // a fully drawn frame in `target` whose present has not succeeded yet
     // (Pending/Recreate); frame callbacks must wait for the real present
     awaiting_present: bool,
@@ -303,13 +301,6 @@ impl VulkanNested {
         renderer
             .prepare_output_format(smithay::backend::allocator::Fourcc::Argb8888)
             .map_err(|err| anyhow!("Vulkan output format preparation failed: {err}"))?;
-        // Compile the genie shader up front (mirrors drm.rs): without
-        // this the nested backend never requests it and genie waits
-        // forever for readiness, so minimize never completes.
-        let _ = renderer.animation_program(
-            copland::vulkan::ProgramType::Open,
-            crate::genie::GENIE_FRAGMENT,
-        );
         let _ = renderer.animation_program(
             copland::vulkan::ProgramType::Open,
             crate::scene::LAYER_MASK_FRAGMENT,
@@ -320,16 +311,13 @@ impl VulkanNested {
             size.w.max(1) as u32,
             size.h.max(1) as u32,
         )?;
-        let wallpaper = load_wallpaper(&mut renderer);
         Ok(Self {
             renderer,
             wsi,
             _context: context,
             target: None,
-            wallpaper,
-            blurred_wallpaper: None,
+            xray_snapshot: None,
             blur: NativeBlur::default(),
-            blur_key: None,
             awaiting_present: false,
             last_present_at: None,
             clean_target: None,
@@ -492,8 +480,10 @@ impl VulkanNested {
                 state.begin_workspace_switch(pending, false);
             }
         }
+        state.poll_config();
         state.tick_move_animations();
         state.tick_workspace_transition();
+        let _ = state.anim.tick_all(std::time::Instant::now());
         state.ensure_dmabuf_global(&mut self.renderer);
         state.poll_dmabuf_imports(&mut self.renderer);
         if self.awaiting_present {
@@ -618,43 +608,7 @@ impl VulkanNested {
             let xray = state.settings.effects.blur_xray;
             let layer_blur = state.settings.effects.blur_layers;
             let layer_xray = state.settings.effects.blur_layer_xray;
-            let blur_key = (
-                state.settings.effects.blur_passes,
-                state.settings.effects.blur_radius,
-                state.settings.effects.blur_downsample,
-                state.settings.effects.blur_noise.to_bits(),
-                state.settings.effects.blur_noise_mono,
-            );
-            if ((state.settings.effects.blur_enabled && xray) || (layer_blur && layer_xray))
-                && self.blur_key != Some(blur_key)
-            {
-                if let Some(wallpaper) = self.wallpaper.as_ref() {
-                    let options = BlurOptions {
-                        passes: blur_key.0,
-                        offset: blur_key.1,
-                        downsample: blur_key.2,
-                        noise: state.settings.effects.blur_noise,
-                        noise_mono: state.settings.effects.blur_noise_mono,
-                    };
-                    match self.blur.render(&mut self.renderer, wallpaper, options) {
-                        Ok((output, _sync)) => {
-                            self.blurred_wallpaper = Some(output);
-                            self.blur_key = Some(blur_key);
-                        }
-                        Err(copland::vulkan::NativeError::Busy(_)) => {
-                            self.blurred_wallpaper = None;
-                            self.blur_key = None;
-                        }
-                        Err(err) => {
-                            tracing::warn!(?err, "nested backdrop blur failed");
-                            self.blurred_wallpaper = None;
-                            self.blur_key = Some(blur_key);
-                        }
-                    }
-                } else {
-                    self.blur_key = Some(blur_key);
-                }
-            }
+            crate::scene::compute_frame_damage(state, &mut self.renderer, scale);
             let target = self.target.as_mut().unwrap();
             let size = Size::<i32, Physical>::from((buffer_size.w, buffer_size.h));
             let full = [Rectangle::from_size(size)];
@@ -662,36 +616,58 @@ impl VulkanNested {
             let mut frame = self
                 .renderer
                 .render(&mut framebuffer, size, Transform::Normal)?;
-            frame.clear([0.055, 0.055, 0.065, 1.0].into(), &full)?;
+            let clear_rects: Vec<Rectangle<i32, Physical>> = state
+                .frame_damage
+                .clone()
+                .unwrap_or_else(|| full.to_vec());
+            frame.clear([0.055, 0.055, 0.065, 1.0].into(), &clear_rects)?;
             // No compositor wallpaper: layer surfaces own the
             // desktop background (the shell draws its wallpaper as a
-            // Background layer). The config wallpaper texture is
-            // only kept as the xray blur source above.
+            // Background layer). Xray blur sources a snapshot of
+            // this target taken after the bands below its consumer.
             let sync = frame.finish()?;
             let mut attempts = 0;
-            for band in [
+            crate::scene::draw_layers(
+                &mut self.renderer,
+                target,
+                state,
+                _output,
                 smithay::wayland::shell::wlr_layer::Layer::Background,
-                smithay::wayland::shell::wlr_layer::Layer::Bottom,
-            ] {
-                crate::scene::draw_layers(
+                None,
+                &mut self.blur,
+            )?;
+            if layer_blur && layer_xray {
+                crate::scene::snapshot_xray_source(
                     &mut self.renderer,
                     target,
-                    state,
-                    _output,
-                    band,
-                    if layer_blur && layer_xray {
-                        self.blurred_wallpaper.as_ref()
-                    } else {
-                        None
-                    },
-                    &mut self.blur,
-                )?;
+                    &mut self.xray_snapshot,
+                );
+            }
+            crate::scene::draw_layers(
+                &mut self.renderer,
+                target,
+                state,
+                _output,
+                smithay::wayland::shell::wlr_layer::Layer::Bottom,
+                if layer_blur && layer_xray {
+                    self.xray_snapshot.as_mut()
+                } else {
+                    None
+                },
+                &mut self.blur,
+            )?;
+            if xray || (layer_blur && layer_xray) {
+                crate::scene::snapshot_xray_source(
+                    &mut self.renderer,
+                    target,
+                    &mut self.xray_snapshot,
+                );
             }
             layers_ms = frame_start.elapsed().as_millis();
             let phase = std::time::Instant::now();
             if state.settings.effects.blur_enabled {
                 let wallpaper_source = if xray {
-                    self.blurred_wallpaper.as_ref()
+                    self.xray_snapshot.as_mut()
                 } else {
                     None
                 };
@@ -713,6 +689,18 @@ impl VulkanNested {
             // Input-method popups belong to their window's stack
             // position (below Top/Overlay layers), like xdg popups.
             crate::scene::draw_im_popups(&mut self.renderer, target, state, scale)?;
+            // Genie flights and closing ghosts are windows: draw
+            // them in the window plane (below Top/Overlay), not
+            // above every layer.
+            crate::genie::draw(&mut self.renderer, target, state, scale, &mut self.blur)?;
+            crate::scene::draw_closing(
+                &mut self.renderer,
+                target,
+                state,
+                scale,
+                &mut self.blur,
+                self.clean_target.as_ref(),
+            )?;
             for band in [
                 smithay::wayland::shell::wlr_layer::Layer::Top,
                 smithay::wayland::shell::wlr_layer::Layer::Overlay,
@@ -724,7 +712,7 @@ impl VulkanNested {
                     _output,
                     band,
                     if layer_blur && layer_xray {
-                        self.blurred_wallpaper.as_ref()
+                        self.xray_snapshot.as_mut()
                     } else {
                         None
                     },
@@ -738,15 +726,6 @@ impl VulkanNested {
             if phase.elapsed() > std::time::Duration::from_millis(50) {
                 tracing::warn!(elapsed = ?phase.elapsed(), "slow chrome phase");
             }
-            crate::genie::draw(&mut self.renderer, target, state, scale, &mut self.blur)?;
-            crate::scene::draw_closing(
-                &mut self.renderer,
-                target,
-                state,
-                scale,
-                &mut self.blur,
-                self.clean_target.as_ref(),
-            )?;
             crate::scene::draw_overview(&mut self.renderer, target, state, scale)?;
             crate::scene::draw_switcher(&mut self.renderer, target, state, scale)?;
             crate::workspace::draw_fade(&mut self.renderer, target, state, scale)?;
@@ -842,27 +821,6 @@ impl VulkanNested {
 }
 
 /// Loads the wallpaper as a sampled texture, if one is available.
-fn load_wallpaper(renderer: &mut NativeRenderer) -> Option<copland::vulkan::VulkanTexture> {
-    let path = std::env::var_os("KIT_WALLPAPER")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(
-                "/home/miles/Pictures/Wallpapers/ab1ee1c0-3247-11f0-9f11-ad778c3a662b.jpg",
-            )
-        });
-    let image = image::open(&path).ok()?.to_rgba8();
-    let size: Size<i32, Buffer> = (image.width() as i32, image.height() as i32).into();
-    match renderer.import_memory(&image.into_raw(), Fourcc::Abgr8888, size, false) {
-        Ok(texture) => {
-            tracing::info!(path = %path.display(), width = size.w, height = size.h, "loaded wallpaper");
-            Some(texture)
-        }
-        Err(err) => {
-            tracing::warn!(?err, path = %path.display(), "failed to import wallpaper");
-            None
-        }
-    }
-}
 
 fn surface_handle(window: &dyn WinitWindow) -> anyhow::Result<VulkanSurfaceHandle> {
     let window_handle = window

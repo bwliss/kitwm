@@ -2,6 +2,7 @@
 
 mod handlers;
 
+mod anim_tree;
 mod auth;
 mod bindings;
 mod cursor;
@@ -11,19 +12,27 @@ mod error_overlay;
 mod expression;
 mod fonts;
 mod genie;
+#[allow(dead_code)] // warp seam: consumed by the window_frame integration
+mod genie_warp;
 mod grabs;
 mod input;
+mod input_ext;
 mod lock_screen;
 mod native_window;
+mod output_ext;
+mod rules;
 mod scene;
 mod settings;
 mod state;
 mod titlebar;
+mod titlebar_frame;
 mod ui;
 mod view;
+mod window_frame;
 mod winit;
 mod winit_vk;
 mod workspace;
+mod workspaces;
 mod xcursor;
 
 use std::path::PathBuf;

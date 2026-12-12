@@ -12,7 +12,46 @@ use smithay::{
     },
 };
 
+use smithay::reexports::wayland_server::Resource as _;
+
 use crate::Kitwm;
+
+/// Apps that break under client-side decorations (drag regions,
+/// input) and always get server-side decorations.
+fn ssd_forced_list(hay: &str) -> bool {
+    [
+        "electron",
+        "chromium",
+        "chrome",
+        "openchamber",
+        "discord",
+        "slack",
+        "visual studio code",
+        "code-oss",
+        "codium",
+        "spotify",
+        "obsidian",
+        "notion",
+        "figma",
+        "zed",
+        "dev.zed",
+    ]
+    .iter()
+    .any(|needle| hay.contains(needle))
+}
+
+/// GTK4-family apps: forced to server-side decorations while
+/// titlebars are enabled, so Kit's bar is the only titlebar and
+/// GTK draws square-topped content (no CSD headerbar, no baked-in
+/// rounded top corners at the bar/content junction). The
+/// compositor-side equivalent of the kit-gtk-nocsd preload shim;
+/// toggling titlebars re-negotiates live for running apps.
+fn is_gtk_app(app_id: &str) -> bool {
+    let app_id = app_id.to_ascii_lowercase();
+    app_id.contains("gtk4")
+        || app_id.starts_with("org.gnome.")
+        || app_id.starts_with("org.gtk.")
+}
 
 impl XdgDecorationHandler for Kitwm {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
@@ -25,12 +64,17 @@ impl XdgDecorationHandler for Kitwm {
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: Mode) {
+        // Remember the client's own preference so live titlebar
+        // toggles can restore it when forcing turns off.
+        let surface_id = toplevel.wl_surface().id();
+        self.decoration_requested
+            .insert(surface_id.clone(), mode != Mode::ClientSide);
         // Honor the client generally (a client that draws its own
         // decorations must not get a second compositor titlebar), but
-        // force server-side for Electron/Chromium-family apps: their
-        // CSD drag regions and input break under Kit (no movable
-        // titlebar, dead drag), while with server decorations they
-        // behave like ordinary windows.
+        // force server-side for Electron/Chromium-family apps (their
+        // CSD drag regions and input break under Kit) and for
+        // GTK4-family apps while titlebars are enabled (Kit's bar
+        // replaces their headerbar; square content tops).
         let force_ssd = self
             .space
             .elements()
@@ -38,25 +82,8 @@ impl XdgDecorationHandler for Kitwm {
             .map(|window| {
                 let (title, app_id) = crate::state::window_title(window);
                 let hay = format!("{app_id} {title}").to_ascii_lowercase();
-                [
-                    "electron",
-                    "chromium",
-                    "chrome",
-                    "openchamber",
-                    "discord",
-                    "slack",
-                    "visual studio code",
-                    "code-oss",
-                    "codium",
-                    "spotify",
-                    "obsidian",
-                    "notion",
-                    "figma",
-                    "zed",
-                    "dev.zed",
-                ]
-                .iter()
-                .any(|needle| hay.contains(needle))
+                ssd_forced_list(&hay)
+                    || (self.settings.titlebar.enabled && is_gtk_app(&app_id))
             })
             .unwrap_or(false);
         let mode = if force_ssd {
@@ -77,6 +104,8 @@ impl XdgDecorationHandler for Kitwm {
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        self.decoration_requested
+            .insert(toplevel.wl_surface().id(), true);
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(Mode::ServerSide);
         });
@@ -86,6 +115,7 @@ impl XdgDecorationHandler for Kitwm {
     }
 
     fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
+        self.decoration_requested.remove(&toplevel.wl_surface().id());
         toplevel.with_pending_state(|state| {
             state.decoration_mode = None;
         });
@@ -131,6 +161,46 @@ impl Kitwm {
         if changed {
             self.arrange_views();
             self.titlebar_revision = self.titlebar_revision.wrapping_add(1);
+        }
+    }
+
+    /// Re-applies decoration decisions to every toplevel (called on
+    /// config apply): GTK apps follow the titlebar enable switch
+    /// live, without restarting. Sends a configure only when the
+    /// decoration mode actually changes.
+    pub fn refresh_decoration_modes(&mut self) {
+        let titlebars_on = self.settings.titlebar.enabled;
+        let windows: Vec<smithay::desktop::Window> =
+            self.space.elements().cloned().collect();
+        for window in windows {
+            let Some(toplevel) = window.toplevel() else {
+                continue;
+            };
+            let client_wants_ssd = self
+                .decoration_requested
+                .get(&toplevel.wl_surface().id())
+                .copied()
+                .unwrap_or(true);
+            let (title, app_id) = crate::state::window_title(&window);
+            let hay = format!("{app_id} {title}").to_ascii_lowercase();
+            let forced =
+                ssd_forced_list(&hay) || (titlebars_on && is_gtk_app(&app_id));
+            let desired_server = forced || client_wants_ssd;
+            let desired = if desired_server {
+                Mode::ServerSide
+            } else {
+                Mode::ClientSide
+            };
+            let current = toplevel.with_pending_state(|state| state.decoration_mode);
+            if current != Some(desired) {
+                toplevel.with_pending_state(|state| {
+                    state.decoration_mode = Some(desired);
+                });
+                if toplevel.is_initial_configure_sent() {
+                    toplevel.send_pending_configure();
+                }
+            }
+            self.set_compositor_titlebar(&toplevel, desired_server);
         }
     }
 

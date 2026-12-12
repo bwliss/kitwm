@@ -34,7 +34,7 @@ pub enum Align {
 }
 
 /// One traffic-light button's configuration.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ButtonStyle {
     /// Whether the button is shown.
@@ -54,7 +54,7 @@ pub struct ButtonStyle {
 }
 
 /// Parsed titlebar configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Style {
     /// `tb_enabled`.

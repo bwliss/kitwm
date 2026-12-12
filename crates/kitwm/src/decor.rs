@@ -12,7 +12,7 @@ use copland::style::{CornerRadius, ShadowStyle};
 use crate::titlebar::{rounded_offset_row_span, span_pixel_window};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
-use smithay::utils::{Buffer, Point, Size, Transform};
+use smithay::utils::{Buffer, Logical, Point, Rectangle, Size, Transform};
 
 use crate::settings::{Settings, WindowStyle};
 use crate::view::ClientEntry;
@@ -261,6 +261,18 @@ pub fn effective(settings: &Settings, client: &ClientEntry, _focused: bool) -> E
     effective
 }
 
+/// Game-mode resolution shared rule: the last layer that sets the
+/// flag wins, and the runtime toggle ORs on top of it (matching
+/// `effective`, which ORs `client.game_mode` with the merged style).
+/// The previous `effective_light` let an explicit `Some(false)` in
+/// any layer clear the runtime toggle, so the content clip could
+/// keep a corner radius while `effective` stripped border/shadow
+/// (or vice versa) for the same window.
+fn resolve_game_mode(runtime: bool, layers: &[Option<bool>]) -> bool {
+    let resolved = layers.iter().rev().find_map(|g| *g).unwrap_or(false);
+    runtime || resolved
+}
+
 /// Lightweight (radius, opacity, game_mode) resolution for per-frame
 /// draw paths: same merge order as `effective`, no style/gradient clones.
 pub fn effective_light(settings: &Settings, client: &ClientEntry) -> (i32, f32, bool) {
@@ -270,7 +282,6 @@ pub fn effective_light(settings: &Settings, client: &ClientEntry) -> (i32, f32, 
         radius = appearance.maximized.radius;
     }
     let mut opacity = 1.0f32;
-    let mut game_mode = client.game_mode;
     let mut layers: Vec<&WindowStyle> = vec![&client.style];
     if client.maximized {
         layers.push(&client.maximized_style);
@@ -280,6 +291,7 @@ pub fn effective_light(settings: &Settings, client: &ClientEntry) -> (i32, f32, 
     }
     layers.push(&client.hover_style);
     layers.push(&client.transient_style);
+    let game_layers: Vec<Option<bool>> = layers.iter().map(|l| l.game_mode).collect();
     for layer in layers {
         if let Some(r) = layer.border_radius {
             radius = r;
@@ -287,10 +299,8 @@ pub fn effective_light(settings: &Settings, client: &ClientEntry) -> (i32, f32, 
         if let Some(o) = layer.opacity {
             opacity = o;
         }
-        if let Some(g) = layer.game_mode {
-            game_mode = g;
-        }
     }
+    let game_mode = resolve_game_mode(client.game_mode, &game_layers);
     if game_mode || client.fullscreen || client.fake_fullscreen {
         radius = 0;
     }
@@ -549,6 +559,398 @@ fn build_border_pixels(
     pixels
 }
 
+/// One rectangle of the shadow interior hole, in scaled (half-res
+/// when applicable) pixels with the origin at the silhouette's
+/// top-left. Canvas pixel `(mx, my)` sits at `(mx + mask_off_x,
+/// my + mask_off_y)` in this frame, and its centre is at `+0.5`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShadowHole {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radii: CornerRadius,
+}
+
+impl ShadowHole {
+    fn max_radius(&self) -> f32 {
+        self.radii
+            .top_left
+            .max(self.radii.top_right)
+            .max(self.radii.bottom_right)
+            .max(self.radii.bottom_left)
+    }
+
+    /// Deep inside: inset by the largest corner radius on every
+    /// side, so coverage is exactly 1 regardless of per-corner radii.
+    fn deep_inside(&self, u: f32, v: f32) -> bool {
+        let r = self.max_radius();
+        let (lx, ly) = (u - self.x, v - self.y);
+        lx > r && ly > r && lx < self.w - r && ly < self.h - r
+    }
+
+    /// More than the 1px coverage filter outside this rectangle.
+    fn far_outside(&self, u: f32, v: f32) -> bool {
+        let (lx, ly) = (u - self.x, v - self.y);
+        lx < -1.0 || ly < -1.0 || lx > self.w + 1.0 || ly > self.h + 1.0
+    }
+}
+
+/// Builds the interior hole rectangles (relative to the silhouette
+/// top-left) matching the drawn footprint: the attached titlebar
+/// rect (when present) unioned with the *visible* content rect
+/// (frame content inset by the client's shadow margins, exactly
+/// the rect the scene content clip uses). A single hole rect over
+/// the whole frame left a rim at the visible edge of CSD windows
+/// (compositor shadow jumped from subtracted to full blurred
+/// strength across the transparent margin ring, where the client's
+/// own shadow had already faded out) and at the bar/content
+/// junction whenever the bar bottom radius notched the footprint.
+#[allow(clippy::too_many_arguments)]
+fn shadow_hole_rects(
+    sil: Rectangle<i32, Logical>,
+    bar: Option<Rectangle<i32, Logical>>,
+    visible: Rectangle<i32, Logical>,
+    bar_radii: CornerRadius,
+    content_radii: CornerRadius,
+    scale: f32,
+) -> Vec<ShadowHole> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let mk = |rect: Rectangle<i32, Logical>, radii: CornerRadius| ShadowHole {
+        x: (rect.loc.x - sil.loc.x) as f32 / scale,
+        y: (rect.loc.y - sil.loc.y) as f32 / scale,
+        w: rect.size.w.max(1) as f32 / scale,
+        h: rect.size.h.max(1) as f32 / scale,
+        radii: CornerRadius {
+            top_left: radii.top_left.max(0.0) / scale,
+            top_right: radii.top_right.max(0.0) / scale,
+            bottom_right: radii.bottom_right.max(0.0) / scale,
+            bottom_left: radii.bottom_left.max(0.0) / scale,
+        },
+    };
+    let mut holes = Vec::with_capacity(2);
+    if let Some(bar) = bar {
+        holes.push(mk(bar, bar_radii));
+    }
+    holes.push(mk(visible, content_radii));
+    holes
+}
+
+/// Fraction of the shadow to keep at silhouette-frame point
+/// `(u, v)`: 0 deep inside the footprint, 1 far outside it, and a
+/// 1px-AA ramp on the footprint edge (`1 - max coverage`).
+fn shadow_hole_keep(u: f32, v: f32, holes: &[ShadowHole]) -> f32 {
+    if holes.iter().any(|h| h.deep_inside(u, v)) {
+        return 0.0;
+    }
+    if holes.iter().all(|h| h.far_outside(u, v)) {
+        return 1.0;
+    }
+    let coverage = holes
+        .iter()
+        .map(|h| {
+            copland::rounded_rect_coverage(u - h.x + 0.5, v - h.y + 0.5, h.w, h.h, h.radii, 1.0)
+        })
+        .fold(0.0f32, f32::max);
+    1.0 - coverage.clamp(0.0, 1.0)
+}
+
+/// Client shadow/surface margins (e.g. Electron ~28px), mirroring
+/// scene's `visible_margins`: how much of the frame content rect is
+/// transparent margin around the visible surface.
+fn visible_margins(
+    window: &smithay::desktop::Window,
+    content: Size<i32, Logical>,
+) -> (i32, i32, i32, i32) {
+    let g = window.geometry();
+    let ml = (-g.loc.x).clamp(0, 256);
+    let mt = (-g.loc.y).clamp(0, 256);
+    let mr = (content.w - g.size.w - ml).clamp(0, 256);
+    let mb = (content.h - g.size.h - mt).clamp(0, 256);
+    (ml, mt, mr, mb)
+}
+
+/// Frame content inset by the margins above. Falls back to the
+/// full content rect when the margins would eat the whole surface
+/// (hostile geometry), matching the scene clip's `.max(1)` sizes
+/// without producing a degenerate hole.
+fn visible_content_rect(
+    content: Rectangle<i32, Logical>,
+    margins: (i32, i32, i32, i32),
+) -> Rectangle<i32, Logical> {
+    let (ml, mt, mr, mb) = margins;
+    if content.size.w - ml - mr <= 0 || content.size.h - mt - mb <= 0 {
+        return content;
+    }
+    Rectangle::new(
+        (content.loc.x + ml, content.loc.y + mt).into(),
+        ((content.size.w - ml - mr).max(1), (content.size.h - mt - mb).max(1)).into(),
+    )
+}
+
+/// Half-res shadow canvas dims. Ceil (not truncation like the old
+/// `size / scale`): an odd sil size truncated the blurred rect by
+/// one logical pixel on the right/bottom edges only.
+fn shadow_canvas_dims(w: i32, h: i32, scale: i32) -> (u32, u32) {
+    let scale = scale.max(1);
+    let ceil_div = |v: i32| ((v.max(0) + scale - 1) / scale).max(1) as u32;
+    (ceil_div(w), ceil_div(h))
+}
+
+
+/// GPU shadow parameters resolved without rasterizing: when this
+/// returns `Some`, the shadow is drawn by the vendored renderer's
+/// analytic shadow shader (`draw_shadow_direct`) instead of the CPU
+/// `ShadowMask` texture. Eligibility is exactness-driven: client
+/// margins must be zero (the shader hole is a single rect; the CPU
+/// path subtracts bar ∪ visible-content exactly).
+#[derive(Clone, Debug)]
+pub struct GpuShadowSpec {
+    pub sil: Rectangle<i32, Logical>,
+    pub attached: bool,
+    pub radii: [f32; 4],
+    pub blur: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub color: [f32; 3],
+    pub opacity: f32,
+}
+
+#[must_use]
+pub fn gpu_shadow_spec(
+    settings: &Settings,
+    client: &ClientEntry,
+    _focused: bool,
+) -> Option<GpuShadowSpec> {
+    let frame = client.frame.as_ref()?;
+    if client.game_mode_active() || client.fullscreen || client.fake_fullscreen {
+        return None;
+    }
+    let appearance = &settings.appearance;
+    let margins = visible_margins(&client.window, frame.content.size);
+    if margins != (0, 0, 0, 0) {
+        return None;
+    }
+    let mut enabled = appearance.shadow.enabled;
+    let mut blur = appearance.shadow.blur;
+    let mut offset_x = appearance.shadow.offset_x;
+    let mut offset_y = appearance.shadow.offset_y;
+    let mut color = appearance.shadow.color;
+    let mut opacity = appearance.shadow.opacity;
+    let mut radius = appearance.border_radius;
+    if client.maximized {
+        if appearance.maximized.radius_enabled {
+            radius = appearance.maximized.radius;
+        }
+        if appearance.maximized.shadow_enabled {
+            enabled = true;
+            blur = appearance.maximized.shadow_blur;
+            offset_x = appearance.maximized.shadow_offset_x;
+            offset_y = appearance.maximized.shadow_offset_y;
+            color = appearance.maximized.shadow_color;
+            opacity = appearance.maximized.shadow_opacity;
+        }
+    }
+    // Style layers in `effective` merge order.
+    let mut layers: Vec<&WindowStyle> = vec![&client.style];
+    if client.maximized {
+        layers.push(&client.maximized_style);
+    }
+    if client.fullscreen {
+        layers.push(&client.fullscreen_style);
+    }
+    layers.push(&client.hover_style);
+    layers.push(&client.transient_style);
+    let mut game = client.game_mode;
+    for layer in &layers {
+        if let Some(enabled_v) = layer.shadow_enabled {
+            enabled = enabled_v;
+        }
+        if let Some(v) = layer.shadow_blur {
+            blur = v;
+        }
+        if let Some(v) = layer.shadow_offset_x {
+            offset_x = v;
+        }
+        if let Some(v) = layer.shadow_offset_y {
+            offset_y = v;
+        }
+        if let Some(v) = layer.shadow_color {
+            color = v;
+        }
+        if let Some(v) = layer.shadow_opacity {
+            opacity = v;
+        }
+        if let Some(v) = layer.border_radius {
+            radius = v;
+        }
+        if let Some(g) = layer.game_mode {
+            game = g;
+        }
+    }
+    if game || !enabled || opacity <= 0.001 {
+        return None;
+    }
+    let attached = client.titlebar_visible
+        && frame.bar.is_some()
+        && settings.titlebar.attached;
+    let sil = if attached { frame.outer() } else { frame.content };
+    let r = radius.max(0) as f32;
+    let radii = if attached {
+        let t = settings.titlebar.radius.max(0) as f32;
+        [t, t, r, r]
+    } else {
+        [r, r, r, r]
+    };
+    Some(GpuShadowSpec {
+        sil,
+        attached,
+        radii,
+        blur,
+        offset_x,
+        offset_y,
+        color,
+        opacity,
+    })
+}
+
+/// GPU border parameters: when `Some`, the border is drawn by the
+/// vendored gradient/rounding shader (`draw_border_direct`) instead
+/// of the CPU-rasterized ring texture. Multi-stop gradients (>2)
+/// stay on the CPU path (the shader interpolates two stops).
+#[derive(Clone, Debug)]
+pub struct GpuBorderSpec {
+    pub include_titlebar: bool,
+    /// Corner radii of the border rect `[TL,TR,BR,BL]`, logical px.
+    pub radii: [f32; 4],
+    pub width: f32,
+    pub color_from: [f32; 3],
+    pub color_to: [f32; 3],
+    pub angle: f32,
+    pub opacity: f32,
+}
+
+#[must_use]
+pub fn gpu_border_spec(
+    settings: &Settings,
+    client: &ClientEntry,
+    focused: bool,
+) -> Option<GpuBorderSpec> {
+    let frame = client.frame.as_ref()?;
+    if client.game_mode_active() || client.fullscreen || client.fake_fullscreen {
+        return None;
+    }
+    let appearance = &settings.appearance;
+    let mut enabled = appearance.border_enabled;
+    let mut width = appearance.border_width;
+    let mut color_f = appearance.border_color;
+    let mut opacity_f = appearance.border_opacity;
+    let mut color_u = appearance.border_color_unfocused;
+    let mut opacity_u = appearance.border_opacity_unfocused;
+    let mut gradient_f = appearance.border_gradient.clone();
+    let mut gradient_u = appearance.border_gradient_unfocused.clone();
+    let mut angle = appearance.border_angle;
+    let mut include = appearance.border_include_titlebar;
+    let mut radius = appearance.border_radius;
+    if client.maximized {
+        if appearance.maximized.radius_enabled {
+            radius = appearance.maximized.radius;
+        }
+        if appearance.maximized.border_enabled {
+            width = appearance.maximized.border_width;
+            color_f = appearance.maximized.border_color;
+            opacity_f = appearance.maximized.border_opacity;
+            color_u = appearance.maximized.border_color_unfocused;
+            opacity_u = appearance.maximized.border_opacity_unfocused;
+            gradient_f = appearance.maximized.border_gradient.clone();
+            gradient_u = appearance.maximized.border_gradient_unfocused.clone();
+            angle = appearance.maximized.border_angle;
+            include = appearance.maximized.border_include_titlebar;
+        }
+    }
+    let mut layers: Vec<&WindowStyle> = vec![&client.style];
+    if client.maximized {
+        layers.push(&client.maximized_style);
+    }
+    if client.fullscreen {
+        layers.push(&client.fullscreen_style);
+    }
+    layers.push(&client.hover_style);
+    layers.push(&client.transient_style);
+    let mut game = client.game_mode;
+    for layer in &layers {
+        if let Some(v) = layer.border_enabled {
+            enabled = v;
+        }
+        if let Some(v) = layer.border_width {
+            width = v;
+        }
+        if let Some(v) = layer.border_color {
+            color_f = v;
+        }
+        if let Some(v) = layer.border_opacity {
+            opacity_f = v;
+        }
+        if let Some(v) = &layer.border_gradient_unfocused {
+            gradient_u = v.clone();
+        }
+        if let Some(v) = &layer.border_gradient {
+            gradient_f = v.clone();
+        }
+        if let Some(v) = layer.border_angle {
+            angle = v;
+        }
+        if let Some(v) = layer.border_include_titlebar {
+            include = v;
+        }
+        if let Some(v) = layer.border_radius {
+            radius = v;
+        }
+        if let Some(g) = layer.game_mode {
+            game = g;
+        }
+    }
+    if game || !enabled || width <= 0 {
+        return None;
+    }
+    let (color, opacity, gradient) = if focused {
+        (color_f, opacity_f, &gradient_f)
+    } else if gradient_u.is_empty() && !gradient_f.is_empty() {
+        (color_u, opacity_u, &gradient_f)
+    } else {
+        (color_u, opacity_u, &gradient_u)
+    };
+    if gradient.len() > 2 {
+        return None;
+    }
+    let (color_from, color_to) = match gradient.as_slice() {
+        [] => (color, color),
+        [only] => (*only, *only),
+        [first, last, ..] => (*first, *last),
+    };
+    let titlebar_visible = client.titlebar_visible && frame.bar.is_some();
+    let r = radius.max(0) as f32;
+    let radii = if include && titlebar_visible {
+        let t = settings.titlebar.radius.max(0) as f32;
+        [t, t, r, r]
+    } else {
+        [r, r, r, r]
+    };
+    Some(GpuBorderSpec {
+        include_titlebar: include,
+        radii,
+        width: width as f32,
+        color_from,
+        color_to,
+        angle,
+        opacity,
+    })
+}
+
 /// Rebuilds the shadow texture when necessary and returns it.
 pub fn shadow_for<'a>(
     client: &'a mut ClientEntry,
@@ -558,6 +960,12 @@ pub fn shadow_for<'a>(
     let frame = client.frame.clone()?;
     let content = frame.content;
     if content.size.w <= 0 || content.size.h <= 0 {
+        return None;
+    }
+    // GPU path: the analytic shadow shader draws this window; no
+    // CPU texture needed (scene draws it from the spec).
+    if gpu_shadow_spec(settings, client, focused).is_some() {
+        client.shadow = None;
         return None;
     }
     let effective = effective(settings, client, focused);
@@ -578,9 +986,23 @@ pub fn shadow_for<'a>(
     } else {
         effective.radius.max(0)
     };
+    // The hole footprint depends on the client margins and the
+    // titlebar bottom radius, neither of which the style key
+    // covers — fold them in so a margin/bottom-radius change
+    // rebuilds instead of reusing a stale hole.
+    let margins = visible_margins(&client.window, content.size);
+    let hole_mix = |mut k: u64| {
+        k = k.wrapping_mul(0x0000_0100_0000_01b3);
+        k ^= (settings.titlebar.bottom_radius.max(0) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for v in [margins.0, margins.1, margins.2, margins.3] {
+            k = k.wrapping_mul(0x0000_0100_0000_01b3) ^ (v as u64).wrapping_add(0x100);
+        }
+        k
+    };
     let mut key = effective.key(sil.size.w, sil.size.h, focused, &client.style) ^ 0x51ed_2701;
     key ^= (settings.titlebar.radius.max(0) as u64) << 8;
     key ^= u64::from(attached_bar) << 1;
+    key = hole_mix(key);
     if client.shadow_key == Some(key) {
         return client.shadow.as_ref();
     }
@@ -590,6 +1012,7 @@ pub fn shadow_for<'a>(
     let mut style_key = effective.key(0, 0, focused, &client.style) ^ 0x51ed_2701;
     style_key ^= (settings.titlebar.radius.max(0) as u64) << 8;
     style_key ^= u64::from(attached_bar) << 1;
+    style_key = hole_mix(style_key);
     let seen_size = (sil.size.w, sil.size.h);
     let stable = client.shadow_seen_size == seen_size;
     client.shadow_seen_size = seen_size;
@@ -631,8 +1054,7 @@ pub fn shadow_for<'a>(
     } else {
         1
     };
-    let width = (sil.size.w / scale).max(1) as u32;
-    let height = (sil.size.h / scale).max(1) as u32;
+    let (width, height) = shadow_canvas_dims(sil.size.w, sil.size.h, scale);
     let mut style = style;
     style.sigma /= scale as f32;
     style.offset_x /= scale as f32;
@@ -657,39 +1079,57 @@ pub fn shadow_for<'a>(
         let opacity = byte as f32 / 255.0;
         *out = premultiplied(effective.shadow_color, opacity * effective.shadow_opacity);
     }
-    // Subtract the window silhouette: the mask interior is solid, which
-    // leaks through translucent titlebars, client shadow margins and
-    // rounded-corner cutouts as an interior dark ring. Exterior alpha
-    // (outside the hole) is unchanged.
-    let (hole_x, hole_y, hole_w, hole_h, hole_radius) = {
+    // Subtract the window footprint: the mask interior is solid,
+    // which leaks through translucent titlebars, client shadow
+    // margins and rounded-corner cutouts as an interior dark ring.
+    // Exterior alpha (outside the hole) is unchanged.
+    //
+    // Root cause of the attached-bar junction artifact: hole
+    // coordinates were taken relative to the *content* rect
+    // (`hole.loc - content.loc`) while canvas pixels are relative
+    // to the *silhouette* rect, shifting the hole up by the bar
+    // height for attached windows — shadow erased above the top
+    // edge and leaked unsubtracted through the bottom strip and
+    // bottom corners. Holes are now built relative to `sil` and
+    // match the drawn footprint (attached bar union visible
+    // content), with per-rect radii matching the scene clips.
+    let holes = {
         let frame = client.frame.as_ref().expect("frame checked above");
-        let hole = if attached_bar { frame.outer() } else { content };
-        let scale_f = scale as f32;
-        let top_r = if attached_bar {
-            settings.titlebar.radius.max(0)
+        let bottom_radius = settings.titlebar.bottom_radius.max(0) as f32;
+        let eff_radius = effective.radius.max(0) as f32;
+        let (bar_radii, content_radii) = if attached_bar {
+            (
+                CornerRadius {
+                    top_left: settings.titlebar.radius.max(0) as f32,
+                    top_right: settings.titlebar.radius.max(0) as f32,
+                    bottom_right: bottom_radius,
+                    bottom_left: bottom_radius,
+                },
+                CornerRadius {
+                    top_left: bottom_radius,
+                    top_right: bottom_radius,
+                    bottom_right: eff_radius,
+                    bottom_left: eff_radius,
+                },
+            )
         } else {
-            effective.radius.max(0)
+            (
+                CornerRadius::ZERO,
+                CornerRadius::uniform(eff_radius),
+            )
         };
-        (
-            (hole.loc.x - content.loc.x) as f32 / scale_f,
-            (hole.loc.y - content.loc.y) as f32 / scale_f,
-            hole.size.w as f32 / scale_f,
-            hole.size.h as f32 / scale_f,
-            CornerRadius {
-                top_left: top_r as f32 / scale_f,
-                top_right: top_r as f32 / scale_f,
-                bottom_right: effective.radius.max(0) as f32 / scale_f,
-                bottom_left: effective.radius.max(0) as f32 / scale_f,
-            },
+        let visible = visible_content_rect(content, margins);
+        shadow_hole_rects(
+            sil,
+            if attached_bar { frame.bar } else { None },
+            visible,
+            bar_radii,
+            content_radii,
+            scale as f32,
         )
     };
     let (mask_off_x, mask_off_y) = shadow.offset();
     let mask_w = mask.width() as i32;
-    let max_hole_r = hole_radius
-        .top_left
-        .max(hole_radius.top_right)
-        .max(hole_radius.bottom_right)
-        .max(hole_radius.bottom_left);
     let mut pixels = vec![0u8; mask.data().len() * 4];
     let mut my: i32 = 0;
     for row in pixels.chunks_exact_mut(mask_w as usize * 4) {
@@ -701,22 +1141,11 @@ pub fn shadow_for<'a>(
             continue;
         }
         let mx = mx as i32;
-        let sx = (mx + mask_off_x) as f32 - hole_x;
-        let sy = (my + mask_off_y) as f32 - hole_y;
-        // deep inside / far outside need no coverage call
-        let keep = if sx > max_hole_r
-            && sy > max_hole_r
-            && sx < hole_w - max_hole_r
-            && sy < hole_h - max_hole_r
-        {
-            0.0
-        } else if sx < -1.0 || sy < -1.0 || sx > hole_w + 1.0 || sy > hole_h + 1.0 {
-            1.0
-        } else {
-            let hole =
-                copland::rounded_rect_coverage(sx + 0.5, sy + 0.5, hole_w, hole_h, hole_radius, 1.0);
-            1.0 - hole.clamp(0.0, 1.0)
-        };
+        let keep = shadow_hole_keep(
+            (mx + mask_off_x) as f32,
+            (my + mask_off_y) as f32,
+            &holes,
+        );
         if keep >= 0.999 {
             dst.copy_from_slice(&base);
         } else {
@@ -761,6 +1190,10 @@ pub fn border_for<'a>(
 ) -> Option<&'a Decoration> {
     let frame = client.frame.clone()?;
     if frame.content.size.w <= 0 || frame.content.size.h <= 0 {
+        return None;
+    }
+    if gpu_border_spec(settings, client, focused).is_some() {
+        client.border = None;
         return None;
     }
     let effective = effective(settings, client, focused);
@@ -934,6 +1367,216 @@ mod tests {
         assert!((middle[1] - 1.0).abs() < 0.01);
         assert!(middle[0] < 0.01);
         assert!(middle[2] < 0.01);
+    }
+
+    #[test]
+    fn game_mode_runtime_toggle_or_s_stays_on() {
+        // `effective`: runtime || last-layer. The old
+        // `effective_light` let a layer `Some(false)` clear the
+        // runtime toggle, diverging the clip radius from the
+        // border/shadow strip decision.
+        assert!(resolve_game_mode(true, &[Some(false)]));
+        assert!(resolve_game_mode(true, &[None]));
+        assert!(resolve_game_mode(false, &[Some(true)]));
+        assert!(!resolve_game_mode(false, &[Some(true), Some(false), None]));
+        assert!(resolve_game_mode(false, &[Some(false), Some(true)]));
+        assert!(!resolve_game_mode(false, &[None, Some(false)]));
+        assert!(!resolve_game_mode(false, &[]));
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn shadow_holes_match_visible_footprint_and_sil_frame() {
+        // Attached bar (38px) over CSD content with 28px margins on
+        // every side. Silhouette = outer (0,0,400,310); bar =
+        // (0,0,400,38); visible content = (28,66,344,216).
+        let sil = rect(100, 200, 400, 310);
+        let bar = rect(100, 200, 400, 38);
+        let visible = rect(128, 266, 344, 216);
+        let holes = shadow_hole_rects(
+            sil,
+            Some(bar),
+            visible,
+            CornerRadius {
+                top_left: 13.0,
+                top_right: 13.0,
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            },
+            CornerRadius {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_right: 12.0,
+                bottom_left: 12.0,
+            },
+            1.0,
+        );
+        assert_eq!(holes.len(), 2);
+        // Relative to the silhouette top-left, NOT the content
+        // rect: the old content-relative origin shifted the hole
+        // up by the bar height.
+        assert_eq!((holes[0].x, holes[0].y), (0.0, 0.0));
+        assert_eq!((holes[1].x, holes[1].y), (28.0, 66.0));
+        // Above the top edge the shadow must survive (keep ~1);
+        // the shifted hole erased it in a bar-height band.
+        assert!((shadow_hole_keep(200.0, -2.0, &holes) - 1.0).abs() < 0.01);
+        // Bar interior and visible-content interior are subtracted.
+        assert_eq!(shadow_hole_keep(200.0, 19.0, &holes), 0.0);
+        assert_eq!(shadow_hole_keep(200.0, 150.0, &holes), 0.0);
+        // Inside the visible rect near the bottom edge (old hole
+        // leaked this strip because the hole ended bar_h early).
+        assert_eq!(shadow_hole_keep(200.0, 280.0, &holes), 0.0);
+        // Transparent margin ring beside/below the visible surface
+        // is OUTSIDE the footprint: compositor shadow continues
+        // under it instead of ending at the frame edge.
+        assert_eq!(shadow_hole_keep(5.0, 150.0, &holes), 1.0);
+        assert_eq!(shadow_hole_keep(200.0, 295.0, &holes), 1.0);
+        // Top-left corner cutout (outside the bar arc) keeps shadow.
+        assert_eq!(shadow_hole_keep(0.0, 0.0, &holes), 1.0);
+    }
+
+    #[test]
+    fn shadow_holes_half_scale_and_detached() {
+        // Half-res: logical offsets halve; a detached bar adds no
+        // hole (its shadow lives in the bar texture).
+        let sil = rect(0, 0, 400, 300);
+        let visible = rect(0, 0, 400, 300);
+        let holes = shadow_hole_rects(
+            sil,
+            None,
+            visible,
+            CornerRadius::ZERO,
+            CornerRadius::uniform(12.0),
+            2.0,
+        );
+        assert_eq!(holes.len(), 1);
+        assert_eq!((holes[0].w, holes[0].h), (200.0, 150.0));
+        assert_eq!(shadow_hole_keep(100.0, 75.0, &holes), 0.0);
+        assert_eq!(shadow_hole_keep(100.0, -2.0, &holes), 1.0);
+        assert_eq!(shadow_hole_keep(-2.0, 75.0, &holes), 1.0);
+    }
+
+    #[test]
+    fn shadow_canvas_dims_ceil_odd_sizes() {
+        assert_eq!(shadow_canvas_dims(801, 601, 2), (401, 301));
+        assert_eq!(shadow_canvas_dims(800, 600, 2), (400, 300));
+        assert_eq!(shadow_canvas_dims(1, 1, 2), (1, 1));
+        assert_eq!(shadow_canvas_dims(640, 480, 1), (640, 480));
+    }
+
+    #[test]
+    fn shadow_expansion_covers_blur_support_at_half_res() {
+        // Artifact (6): the canvas expansion must reach at least
+        // the blur kernel support or the shadow clips hard at the
+        // canvas edge. Copland sizes the padding from the box
+        // support (`3 * box_radius(sigma) + 2`); verify at the
+        // half-res scale decor actually builds, odd sizes included.
+        for &(w, h, sigma, ox, oy) in &[
+            (801, 601, 16.0f32, 0.0f32, 4.0f32),
+            (1024, 768, 24.0, 0.0, 6.0),
+            (641, 481, 1.0, 3.0, -2.0),
+        ] {
+            let (cw, ch) = shadow_canvas_dims(w, h, 2);
+            let style = ShadowStyle {
+                sigma: sigma / 2.0,
+                offset_x: ox / 2.0,
+                offset_y: oy / 2.0,
+                color: [0.0, 0.0, 0.0, 1.0],
+            };
+            let shadow = ShadowMask::rounded_rect(
+                cw,
+                ch,
+                CornerRadius::uniform(6.0),
+                style,
+            )
+            .unwrap();
+            let mask = shadow.mask();
+            let edge_max = (0..mask.width())
+                .map(|x| mask.get(x, 0).max(mask.get(x, mask.height() - 1)))
+                .chain(
+                    (0..mask.height())
+                        .map(|y| mask.get(0, y).max(mask.get(mask.width() - 1, y))),
+                )
+                .max()
+                .unwrap_or(0);
+            assert_eq!(
+                edge_max, 0,
+                "canvas edge lit: {w}x{h} sigma={sigma} mask={}x{}",
+                mask.width(),
+                mask.height()
+            );
+            assert!(mask.width() > cw && mask.height() > ch);
+        }
+    }
+
+    #[test]
+    fn border_ring_is_symmetric_and_gradient_monotonic() {
+        // Square window, uniform radius: top and left edge profiles
+        // are the same SDF, so centre-sampled alphas must match
+        // exactly (a per-side rounding difference would show as a
+        // 1px thin/thick side).
+        let pixels = build_border_pixels(
+            100,
+            100,
+            CornerRadius::uniform(10.0),
+            2.0,
+            [1.0, 0.0, 0.0],
+            1.0,
+            &[],
+            0.0,
+        );
+        let alpha = |x: usize, y: usize| pixels[(y * 100 + x) * 4 + 3];
+        for i in 12..88 {
+            assert_eq!(alpha(i, 0), alpha(0, i), "top/left profile at {i}");
+            assert_eq!(alpha(i, 99), alpha(99, i), "bottom/right at {i}");
+        }
+        // Fractional logical width (as reached when a scaled
+        // texture lands on a fractional output grid): left/right
+        // profiles stay mirror-identical on odd widths.
+        let pixels = build_border_pixels(
+            101,
+            81,
+            CornerRadius::uniform(0.0),
+            1.5,
+            [1.0, 0.0, 0.0],
+            1.0,
+            &[],
+            0.0,
+        );
+        let a2 = |x: usize, y: usize| pixels[(y * 101 + x) * 4 + 3];
+        for y in 5..76 {
+            assert_eq!(a2(0, y), a2(100, y), "left/right at y={y}");
+        }
+        // Gradient (angle 0, red->blue) is monotonic along the top
+        // edge and continuous through the corner: no seam between
+        // the top run and the side run at the arc.
+        let gradient = vec![[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let pixels = build_border_pixels(
+            100,
+            100,
+            CornerRadius::uniform(10.0),
+            2.0,
+            [1.0, 0.0, 0.0],
+            1.0,
+            &gradient,
+            0.0,
+        );
+        let px = |x: usize, y: usize| pixels[(y * 100 + x) * 4..(y * 100 + x) * 4 + 4].to_vec();
+        let mut prev_r = 256u16;
+        for x in 12..88 {
+            let p = px(x, 0);
+            let r = u16::from(p[0]);
+            assert!(r <= prev_r, "top-edge R not monotonic at x={x}: {p:?}");
+            prev_r = r;
+        }
+        // The fully-covered diagonal corner pixel (3,3) (see the
+        // hollow-ring test in bench_tests) sits between the left
+        // stop and the first straight-top pixel: the linear field
+        // has no step where the top run meets the arc.
+        assert!(px(3, 3)[0] >= px(12, 0)[0]);
     }
 }
 

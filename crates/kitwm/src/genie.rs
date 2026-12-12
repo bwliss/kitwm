@@ -6,12 +6,22 @@
 //! curve the C implementation uses. The animation is drawn in its own
 //! non-clearing frame after the scene, so the flying window always sits above
 //! every other window and the cursor stays on top of it.
+//!
+//! The animation state is expressed as a native frame transform
+//! ([`Animation::frame_transform`]): one clock started at launch, one eased
+//! progress sampled per draw, and a rect lerped from the window rect to the
+//! dock point-rect by that same progress (see [`crate::genie_warp`] for the
+//! sheet-fold grid a mesh draw would consume). The per-frame capture exists
+//! only because the Vulkan warp needs a texture; it never restarts the
+//! clock. If the shader is not compiled yet the flight simply waits —
+//! progress keeps advancing from the launch instant — and after three
+//! durations the animation is force-completed so a stuck compile can never
+//! strand the window outside the normal draw.
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use copland::vulkan::{NativeBlur, NativeRenderer, Program, ProgramType, VulkanTexture};
+use copland::vulkan::{NativeBlur, NativeRenderer, VulkanTexture};
 use smithay::backend::{
     allocator::Fourcc,
     renderer::{
@@ -27,98 +37,11 @@ use smithay::desktop::Window;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
 use crate::Kitwm;
+use crate::genie_warp::RectF;
 
 /// The one-quad genie warp. The interpolation of `clarion_v_coords` gives the
 /// destination pixel position in the union rectangle; the shader inverts the
 /// strip geometry and samples the captured frame.
-pub const GENIE_FRAGMENT: &str = r#"
-precision mediump float;
-uniform sampler2D clarion_tex;
-uniform float progress;
-uniform float frame_x;
-uniform float frame_y;
-uniform float frame_w;
-uniform float frame_h;
-uniform float icon_x;
-uniform float icon_y;
-uniform float icon_w;
-uniform float icon_h;
-uniform float lead;
-uniform float trail;
-uniform float absorb;
-uniform float curvature;
-uniform float tail_fade;
-uniform float dst_w;
-uniform float dst_h;
-uniform float src_w;
-uniform float src_h;
-
-float saturate(float v) { return clamp(v, 0.0, 1.0); }
-float smooth01(float v) { v = saturate(v); return v * v * (3.0 - 2.0 * v); }
-float side_curve(float t, float c1, float c2) {
-    float mt = 1.0 - t;
-    return 3.0 * mt * mt * t * c1 + 3.0 * mt * t * t * c2 + t * t * t;
-}
-
-void main() {
-    float p = saturate(progress);
-    float s_lead = smooth01(saturate(p / max(lead, 0.001)));
-    float s_trail = smooth01(saturate((p - trail) / max(1.0 - trail, 0.001)));
-    float c1 = 0.04 + 0.10 * (1.0 - curvature);
-    float c2 = 0.55 + (0.24 - 0.55) * curvature;
-
-    float icon_rx = icon_x - frame_x;
-    float icon_ry = icon_y - frame_y;
-    float b_end = icon_ry + absorb * icon_h;
-    float b_lead = frame_h + (b_end - frame_h) * s_lead;
-    float b_trail = b_end * s_trail;
-    float span = b_lead - b_trail;
-
-    vec2 q = clarion_v_coords * vec2(dst_w, dst_h);
-    float b0 = q.y - frame_y;
-    float v = (b0 - b_trail) / max(span, 0.0001);
-
-    float depth = max(1.0, icon_ry);
-    float tau = saturate(b0 / depth);
-    float curve = side_curve(tau, c1, c2) * s_lead;
-
-    float a0 = icon_rx * curve;
-    float a1 = frame_w + (icon_rx + icon_w - frame_w) * curve;
-    float width = a1 - a0;
-    float sx = (q.x - frame_x - a0) / max(width, 0.0001);
-
-    vec2 uv = vec2(sx, v);
-    // Screen-space footprint of the source coordinate. This gives the genie
-    // contour one pixel of anti-aliasing and tells us when the texture is
-    // being minified enough to need extra taps.
-    vec2 footprint = max(vec2(fwidth(uv.x), fwidth(uv.y)), vec2(1e-6));
-    float coverage = smoothstep(0.0, footprint.x, uv.x)
-        * (1.0 - smoothstep(1.0 - footprint.x, 1.0, uv.x))
-        * smoothstep(0.0, footprint.y, uv.y)
-        * (1.0 - smoothstep(1.0 - footprint.y, 1.0, uv.y));
-    if (coverage <= 0.0005 || span <= 0.0001 || width <= 0.0001) discard;
-
-    vec4 color;
-    float texels = max(footprint.x * src_w, footprint.y * src_h);
-    if (texels > 1.35) {
-        // Rotated-grid style four-tap average: cheap, GPU-resident and much
-        // cleaner than a single bilinear fetch when the window collapses.
-        vec2 offset = footprint * 0.5;
-        color = 0.25 * (
-            texture2D(clarion_tex, uv + vec2(-offset.x, -offset.y))
-          + texture2D(clarion_tex, uv + vec2( offset.x, -offset.y))
-          + texture2D(clarion_tex, uv + vec2(-offset.x,  offset.y))
-          + texture2D(clarion_tex, uv + vec2( offset.x,  offset.y))
-        );
-    } else {
-        color = texture2D(clarion_tex, uv);
-    }
-    float fade_start = 1.0 - tail_fade;
-    float fade = 1.0 - smoothstep(fade_start, 1.0, p);
-    gl_FragColor = color * (coverage * fade);
-}
-"#;
-
 /// One in-flight genie animation.
 pub struct Animation {
     /// Window being folded or unfolded.
@@ -129,19 +52,159 @@ pub struct Animation {
     pub icon: Rectangle<i32, Logical>,
     /// True while minimizing.
     pub fold: bool,
-    /// Animation start.
+    /// Launch instant. Set once when the fold/restore starts and never
+    /// restarted afterwards — captures and shader waits included.
     started: Instant,
     /// Total duration.
     duration: Duration,
-    /// First live capture done (clock restarted then).
-    captured_once: bool,
+    /// Easing curve snapshot taken at launch (see [`Params::from_settings`]).
+    curve: [f32; 4],
+}
+
+/// How long after launch an animation may live before it is
+/// force-completed. Normal flights end at `duration`; the extra span only
+/// covers a shader that is still compiling when the flight time runs out.
+fn hard_timeout(duration: Duration) -> Duration {
+    duration.checked_mul(3).unwrap_or(Duration::MAX)
+}
+
+/// Raw (uneased) progress at `now`: elapsed since launch over `duration`,
+/// clamped to `[0, 1]`. A zero duration is instantly complete.
+fn raw_progress_at(started: Instant, duration: Duration, now: Instant) -> f32 {
+    if duration.is_zero() {
+        return 1.0;
+    }
+    let elapsed = now.checked_duration_since(started).unwrap_or_default();
+    (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
+}
+
+/// Whether the hard timeout has passed at `now`.
+fn timed_out_at(started: Instant, duration: Duration, now: Instant) -> bool {
+    let elapsed = now.checked_duration_since(started).unwrap_or_default();
+    elapsed > hard_timeout(duration)
+}
+
+/// Whether an animation launched at `started` should still be considered
+/// active at `now`. This holds until the hard timeout, not merely until
+/// `duration`: when the shader is still compiling at `duration`, the
+/// frame-needed gates must keep pumping frames so the timeout
+/// force-completion in [`draw`] is actually reached. Normal flights are
+/// removed from `state.genie` by the draw that completes them, so this
+/// extension is only observable on the stuck-shader path.
+fn active_at(started: Instant, duration: Duration, now: Instant) -> bool {
+    !timed_out_at(started, duration, now)
+}
+
+/// Eased warp progress at `now` for a flight launched at `started`:
+/// `bezier_y(curve, raw)` while folding, its complement while restoring,
+/// clamped to `[0, 1]` (overshooting curves cannot fold past the dock).
+fn warp_progress_at(
+    started: Instant,
+    duration: Duration,
+    fold: bool,
+    curve: [f32; 4],
+    now: Instant,
+) -> f32 {
+    let eased = crate::anim_tree::bezier_y(curve, raw_progress_at(started, duration, now));
+    let warp = if fold { eased } else { 1.0 - eased };
+    warp.clamp(0.0, 1.0)
+}
+
+/// The per-frame geometry of an in-flight genie flight: the seam a native
+/// `window_frame` integration consumes instead of skipping the window in
+/// the live draw and warping a capture in a side path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GenieFrameTransform {
+    /// Animated frame rect `(x, y, w, h)` in output coordinates: the window
+    /// rect lerped toward the dock point-rect by `warp_progress`. At
+    /// `warp_progress = 0` this is the full window rect; at `1` it has
+    /// collapsed onto `dock`.
+    pub rect: RectF,
+    /// Eased warp amount: `0` = full window, `1` = fully folded into the
+    /// dock. Follows the same curve as the rect so a mesh warp and the
+    /// rect animation can never disagree within a frame.
+    pub warp_progress: f64,
+    /// Dock target point (icon centre) in output coordinates.
+    pub dock: (f64, f64),
+    /// True once the raw flight time has elapsed. The caller draws one
+    /// final collapsed frame (if it needs to) and then finalizes the
+    /// minimized/restored state.
+    pub complete: bool,
+}
+
+/// Computes the frame transform for a flight with the given launch state.
+/// Returns `None` once the hard timeout passes, signalling the caller to
+/// force-complete without drawing.
+#[allow(clippy::too_many_arguments)]
+fn compute_frame_transform(
+    frame: Rectangle<i32, Logical>,
+    icon: Rectangle<i32, Logical>,
+    fold: bool,
+    started: Instant,
+    duration: Duration,
+    curve: [f32; 4],
+    now: Instant,
+) -> Option<GenieFrameTransform> {
+    if timed_out_at(started, duration, now) {
+        return None;
+    }
+    let warp = f64::from(warp_progress_at(started, duration, fold, curve, now));
+    let dock = (
+        f64::from(icon.loc.x) + f64::from(icon.size.w) * 0.5,
+        f64::from(icon.loc.y) + f64::from(icon.size.h) * 0.5,
+    );
+    let from = (
+        f64::from(frame.loc.x),
+        f64::from(frame.loc.y),
+        f64::from(frame.size.w.max(0)),
+        f64::from(frame.size.h.max(0)),
+    );
+    Some(GenieFrameTransform {
+        rect: crate::genie_warp::lerp_rect_f(from, (dock.0, dock.1, 0.0, 0.0), warp),
+        warp_progress: warp,
+        dock,
+        complete: raw_progress_at(started, duration, now) >= 1.0,
+    })
 }
 
 impl Animation {
-    /// Whether the animation is still progressing.
+    /// Whether the animation is still progressing, measured from the
+    /// launch instant (which is never restarted). See [`active_at`] for
+    /// why this extends to the hard timeout rather than `duration`.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        self.started.elapsed() < self.duration
+        active_at(self.started, self.duration, Instant::now())
+    }
+
+    /// Raw (uneased) progress at `now`, clamped to `[0, 1]`.
+    #[must_use]
+    pub fn raw_progress(&self, now: Instant) -> f32 {
+        raw_progress_at(self.started, self.duration, now)
+    }
+
+    /// Eased warp progress at `now`: `0` = full window, `1` = folded into
+    /// the dock. Pure in `now` — repeated calls with the same instant
+    /// return the same value, so one sample per draw is enough.
+    #[must_use]
+    pub fn progress(&self, now: Instant) -> f32 {
+        warp_progress_at(self.started, self.duration, self.fold, self.curve, now)
+    }
+
+    /// This frame's native transform at `now`, or `None` once the hard
+    /// timeout has passed and the flight must be force-completed without
+    /// drawing. This is the single progress computation for a draw: the
+    /// rect and `warp_progress` always describe the same instant.
+    #[must_use]
+    pub fn frame_transform(&self, now: Instant) -> Option<GenieFrameTransform> {
+        compute_frame_transform(
+            self.frame,
+            self.icon,
+            self.fold,
+            self.started,
+            self.duration,
+            self.curve,
+            now,
+        )
     }
 }
 
@@ -154,6 +217,8 @@ pub struct Params {
     pub absorb: f32,
     pub curvature: f32,
     pub tail_fade: f32,
+    /// Easing curve `(x1, y1, x2, y2)` for the flight progress.
+    pub curve: [f32; 4],
 }
 
 impl Params {
@@ -168,6 +233,11 @@ impl Params {
             absorb: genie.absorb,
             curvature: genie.curvature,
             tail_fade: genie.tail_fade,
+            // `settings::Genie` has no curve field, so fall back to the
+            // documented MD3 accelerate curve. When a genie curve lands
+            // in settings, read it here and `Animation` snapshots it at
+            // launch exactly like the durations.
+            curve: crate::anim_tree::MD3_ACCEL,
         }
     }
 }
@@ -204,15 +274,12 @@ fn target_for(state: &Kitwm, window: &Window) -> Option<Rectangle<i32, Logical>>
         .map(|(_, rect)| *rect)
 }
 
-/// Snap-completes any in-flight animation before a new one takes the
-/// single genie slot. Without this, a second restore issued during an
-/// unfold (repeated dock clicks) silently drops the first animation:
-/// its genie_minimized entry was already removed at restore start, so
-/// the window stayed minimized with no way back but another restore.
-fn finish_in_flight(state: &mut Kitwm) {
-    let Some(animation) = state.genie.take() else {
-        return;
-    };
+/// Lands an animation in its final state: a fold ends minimized with a
+/// `genie_minimized` entry for the later unfold, an unfold ends restored
+/// and focused. Used for normal completion, snap-completion of a
+/// superseded flight, and hard-timeout force-completion so every path
+/// leaves identical state behind.
+fn finalize(state: &mut Kitwm, animation: Animation) {
     if animation.fold {
         state.set_minimized(&animation.window, true);
         state
@@ -232,6 +299,18 @@ fn finish_in_flight(state: &mut Kitwm) {
         state.focus_window(Some(animation.window.clone()));
         notify_done(state, &animation.window, true);
     }
+}
+
+/// Snap-completes any in-flight animation before a new one takes the
+/// single genie slot. Without this, a second restore issued during an
+/// unfold (repeated dock clicks) silently drops the first animation:
+/// its genie_minimized entry was already removed at restore start, so
+/// the window stayed minimized with no way back but another restore.
+fn finish_in_flight(state: &mut Kitwm) {
+    let Some(animation) = state.genie.take() else {
+        return;
+    };
+    finalize(state, animation);
 }
 
 /// Starts folding a window into its dock target.
@@ -259,7 +338,7 @@ pub fn minimize(state: &mut Kitwm, window: &Window) {
         fold: true,
         started: Instant::now(),
         duration: Duration::from_millis(params.fold_ms),
-        captured_once: false,
+        curve: params.curve,
     });
 }
 
@@ -310,7 +389,7 @@ pub fn restore(state: &mut Kitwm, window: &Window, icon: Option<Rectangle<i32, L
         fold: false,
         started: Instant::now(),
         duration: Duration::from_millis(params.unfold_ms),
-        captured_once: false,
+        curve: params.curve,
     });
 }
 
@@ -687,28 +766,26 @@ pub fn draw(
     scale: f64,
     blur: &mut NativeBlur,
 ) -> anyhow::Result<()> {
-    let Some(mut animation) = state.genie.take() else {
+    let Some(animation) = state.genie.take() else {
         return Ok(());
     };
     let size: Size<i32, Physical> = (target.width as i32, target.height as i32).into();
-    let elapsed = animation.started.elapsed();
-    let t = (elapsed.as_secs_f32() / animation.duration.as_secs_f32()).clamp(0.0, 1.0);
-    let ease = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
-    let progress = if animation.fold { ease } else { 1.0 - ease };
-
+    // One clock sample drives capture, warp, and completion for the whole
+    // draw. The launch instant is never restarted.
+    let now = Instant::now();
+    let Some(transform) = animation.frame_transform(now) else {
+        // Hard timeout (three durations): force-complete into the same
+        // state a landed flight would leave.
+        tracing::warn!("genie animation timed out; force-completing");
+        finalize(state, animation);
+        return Ok(());
+    };
     // Live every frame: elements + realtime backdrop blur are
-    // re-rendered from the current scene, then warped. No stored
+    // re-rendered from the current scene, then mesh-warped. No stored
     // snapshot; the window itself is skipped by the window draws
     // while this runs, so the warp is the only copy on screen.
     let snapshot = match capture_window(renderer, target, state, &animation, scale, blur) {
-        Ok(texture) => {
-            if !animation.captured_once {
-                animation.captured_once = true;
-                // First capture time must not consume flight progress.
-                animation.started = Instant::now();
-            }
-            texture
-        }
+        Ok(texture) => texture,
         Err(err) => {
             tracing::warn!("genie capture failed: {err:#}");
             if animation.fold {
@@ -723,96 +800,95 @@ pub fn draw(
         }
     };
 
-    // Recompute progress after any capture clock restart above.
-    let elapsed = animation.started.elapsed();
-    let t = (elapsed.as_secs_f32() / animation.duration.as_secs_f32()).clamp(0.0, 1.0);
-    let ease = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
-    let progress = if animation.fold { ease } else { 1.0 - ease };
-
     let frame_rect = animation.frame;
     let icon = animation.icon;
-    let union = {
-        let min_x = frame_rect.loc.x.min(icon.loc.x);
-        let min_y = frame_rect.loc.y.min(icon.loc.y);
-        let max_x = (frame_rect.loc.x + frame_rect.size.w).max(icon.loc.x + icon.size.w);
-        let max_y = (frame_rect.loc.y + frame_rect.size.h).max(icon.loc.y + icon.size.h);
-        Rectangle::new(
-            (min_x, min_y).into(),
-            ((max_x - min_x).max(1), (max_y - min_y).max(1)).into(),
-        )
-    };
-    if !renderer.animation_program_ready(ProgramType::Open, GENIE_FRAGMENT) {
-        // Trigger preparation in case this backend never warmed it at
-        // init (nested only warmed it via drm.rs before). The fallback
-        // open shader has a different geometry contract. Keep the
-        // animation waiting (progress is time based) until ours is installed,
-        // restarting its clock so the flight does not lose the wait.
-        let _ = renderer.animation_program(ProgramType::Open, GENIE_FRAGMENT);
-        animation.started = Instant::now();
-        state.genie = Some(animation);
-        return Ok(());
-    }
     let params = Params::from_settings(&state.settings);
-    let program: std::sync::Arc<Program> = renderer
-        .animation_program(ProgramType::Open, GENIE_FRAGMENT)
-        .context("compiling the genie shader")?;
-    let mut textures = HashMap::new();
-    textures.insert("clarion_tex".to_owned(), snapshot);
-    let uniforms = [
-        Uniform::new("progress", UniformValue::_1f(progress)),
-        Uniform::new(
-            "frame_x",
-            UniformValue::_1f((frame_rect.loc.x - union.loc.x) as f32),
+    let shader_params = crate::genie_warp::GenieShaderParams {
+        lead: f64::from(params.lead),
+        trail: f64::from(params.trail),
+        absorb: f64::from(params.absorb),
+        curvature: f64::from(params.curvature),
+    };
+    // Forward mesh warp: grid vertices are exact shader-model screen
+    // positions (see genie_warp::warp_grid_shader), rasterized as a
+    // triangle mesh over the captured frame texture. This replaces
+    // the inverse-warp fragment shader: same fold profile and
+    // parameters, no per-pixel shader compile gate, no one-quad
+    // interpolation of a nonlinear warp.
+    const SEGS: usize = 24;
+    let grid = crate::genie_warp::warp_grid_shader(
+        crate::rules::layout_semantics::IRect::new(
+            frame_rect.loc.x,
+            frame_rect.loc.y,
+            frame_rect.size.w,
+            frame_rect.size.h,
         ),
-        Uniform::new(
-            "frame_y",
-            UniformValue::_1f((frame_rect.loc.y - union.loc.y) as f32),
-        ),
-        Uniform::new("frame_w", UniformValue::_1f(frame_rect.size.w as f32)),
-        Uniform::new("frame_h", UniformValue::_1f(frame_rect.size.h as f32)),
-        Uniform::new(
-            "icon_x",
-            UniformValue::_1f((icon.loc.x - union.loc.x) as f32),
-        ),
-        Uniform::new(
-            "icon_y",
-            UniformValue::_1f((icon.loc.y - union.loc.y) as f32),
-        ),
-        Uniform::new("icon_w", UniformValue::_1f(icon.size.w as f32)),
-        Uniform::new("icon_h", UniformValue::_1f(icon.size.h as f32)),
-        Uniform::new("lead", UniformValue::_1f(params.lead)),
-        Uniform::new("trail", UniformValue::_1f(params.trail)),
-        Uniform::new("absorb", UniformValue::_1f(params.absorb)),
-        Uniform::new("curvature", UniformValue::_1f(params.curvature)),
-        Uniform::new("tail_fade", UniformValue::_1f(params.tail_fade)),
-        Uniform::new(
-            "dst_w",
-            UniformValue::_1f((union.size.w as f64 * scale) as f32),
-        ),
-        Uniform::new(
-            "dst_h",
-            UniformValue::_1f((union.size.h as f64 * scale) as f32),
-        ),
-        Uniform::new(
-            "src_w",
-            UniformValue::_1f((frame_rect.size.w as f64 * scale) as f32),
-        ),
-        Uniform::new(
-            "src_h",
-            UniformValue::_1f((frame_rect.size.h as f64 * scale) as f32),
-        ),
-    ];
-
-    let source = Rectangle::<f64, Buffer>::new((0.0, 0.0).into(), (1.0, 1.0).into());
-    let union_loc: Point<i32, Physical> = union.loc.to_physical_precise_round(scale);
-    let union_end: Point<i32, Physical> = (union.loc + union.size).to_physical_precise_round(scale);
+        crate::rules::layout_semantics::IRect::new(icon.loc.x, icon.loc.y, icon.size.w, icon.size.h),
+        f64::from(transform.warp_progress),
+        SEGS,
+        &shader_params,
+    );
+    let (mut bx0, mut by0, mut bx1, mut by1) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for v in &grid {
+        bx0 = bx0.min(f64::from(v[0]));
+        by0 = by0.min(f64::from(v[1]));
+        bx1 = bx1.max(f64::from(v[0]));
+        by1 = by1.max(f64::from(v[1]));
+    }
+    let bbox = Rectangle::new(
+        (bx0.floor() as i32, by0.floor() as i32).into(),
+        (
+            ((bx1.ceil() - bx0.floor()) as i32).max(1),
+            ((by1.ceil() - by0.floor()) as i32).max(1),
+        )
+            .into(),
+    );
+    let bbox_loc: Point<i32, Physical> = bbox.loc.to_physical_precise_round(scale);
+    let bbox_end: Point<i32, Physical> =
+        (bbox.loc + bbox.size).to_physical_precise_round(scale);
     let destination = Rectangle::<i32, Physical>::new(
-        union_loc,
+        bbox_loc,
         Size::from((
-            (union_end.x - union_loc.x).max(1),
-            (union_end.y - union_loc.y).max(1),
+            (bbox_end.x - bbox_loc.x).max(1),
+            (bbox_end.y - bbox_loc.y).max(1),
         )),
     );
+    let bw = f64::from(bbox.size.w.max(1));
+    let bh = f64::from(bbox.size.h.max(1));
+    let vertex = |index: usize| -> copland::vulkan::MeshGpuVertex {
+        let row = index / (SEGS + 1);
+        let col = index % (SEGS + 1);
+        let g = grid[index];
+        copland::vulkan::MeshGpuVertex {
+            position: [
+                ((f64::from(g[0]) - f64::from(bbox.loc.x)) / bw) as f32,
+                ((f64::from(g[1]) - f64::from(bbox.loc.y)) / bh) as f32,
+            ],
+            uv: [
+                col as f32 / SEGS as f32,
+                row as f32 / SEGS as f32,
+            ],
+        }
+    };
+    let mut vertices = Vec::with_capacity(SEGS * SEGS * 6);
+    for row in 0..SEGS {
+        for col in 0..SEGS {
+            let a = row * (SEGS + 1) + col;
+            let b = a + 1;
+            let c = a + SEGS + 1;
+            let d = c + 1;
+            vertices.extend([vertex(a), vertex(b), vertex(c), vertex(b), vertex(d), vertex(c)]);
+        }
+    }
+    let alpha = crate::genie_warp::tail_alpha(
+        f64::from(transform.warp_progress),
+        f64::from(params.tail_fade),
+    ) as f32;
     let draw = (|| -> anyhow::Result<()> {
         let mut framebuffer = renderer.bind(target).context("binding the genie target")?;
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -826,15 +902,15 @@ pub fn draw(
             }
         };
         frame
-            .draw_animation_shader(
-                &program,
-                &textures,
-                &uniforms,
-                source,
+            .draw_mesh_texture(
+                &snapshot,
                 destination,
                 &[Rectangle::from_size(destination.size)],
+                vertices,
+                [1.0, 1.0],
+                alpha,
             )
-            .context("drawing the genie")?;
+            .context("drawing the genie mesh")?;
         let sync = frame.finish().context("submitting the genie frame")?;
         wait_frame(renderer, &sync);
         Ok(())
@@ -849,20 +925,8 @@ pub fn draw(
         return Ok(());
     }
 
-    if t >= 1.0 {
-        if animation.fold {
-            state.set_minimized(&animation.window, true);
-            notify_done(state, &animation.window, false);
-            state.genie_minimized.push(crate::state::MinimizedGenie {
-                window: animation.window,
-                frame: frame_rect,
-                icon,
-            });
-        } else {
-            state.set_minimized(&animation.window, false);
-            state.focus_window(Some(animation.window.clone()));
-            notify_done(state, &animation.window, true);
-        }
+    if transform.complete {
+        finalize(state, animation);
         return Ok(());
     }
     state.genie = Some(animation);
@@ -890,4 +954,162 @@ fn notify_done(state: &Kitwm, window: &Window, restore: bool) {
         "restore": restore,
     });
     server.events().publish(event.to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(started: Instant, ms: u64) -> Instant {
+        started + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn raw_progress_measures_from_launch_and_clamps() {
+        let started = Instant::now();
+        let duration = Duration::from_millis(400);
+        assert_eq!(raw_progress_at(started, duration, started), 0.0);
+        assert_eq!(raw_progress_at(started, duration, at(started, 200)), 0.5);
+        assert_eq!(raw_progress_at(started, duration, at(started, 400)), 1.0);
+        assert_eq!(raw_progress_at(started, duration, at(started, 4_000)), 1.0);
+        // An instant before launch saturates to zero instead of panicking.
+        assert_eq!(
+            raw_progress_at(at(started, 100), duration, started),
+            0.0
+        );
+        // Zero duration is instantly complete.
+        assert_eq!(raw_progress_at(started, Duration::ZERO, started), 1.0);
+    }
+
+    #[test]
+    fn warp_progress_uses_configured_bezier_not_cosine() {
+        let started = Instant::now();
+        let duration = Duration::from_millis(400);
+        let curve = crate::anim_tree::MD3_ACCEL;
+        // Endpoints.
+        assert_eq!(warp_progress_at(started, duration, true, curve, started), 0.0);
+        assert_eq!(
+            warp_progress_at(started, duration, true, curve, at(started, 400)),
+            1.0
+        );
+        assert_eq!(
+            warp_progress_at(started, duration, false, curve, started),
+            1.0
+        );
+        assert_eq!(
+            warp_progress_at(started, duration, false, curve, at(started, 400)),
+            0.0
+        );
+        // Mid-flight follows the bezier exactly; the old cosine ease would
+        // give 0.5 here, which the accelerate curve must not produce.
+        let mid = at(started, 200);
+        let warp = warp_progress_at(started, duration, true, curve, mid);
+        let expected = crate::anim_tree::bezier_y(curve, 0.5);
+        assert!((warp - expected).abs() < 1e-6, "warp {warp} != bezier {expected}");
+        assert!(
+            (warp - 0.5).abs() > 0.05,
+            "mid-flight warp {warp} still matches the old cosine at 0.5"
+        );
+        // Restore is the exact complement at the same instant.
+        let restore = warp_progress_at(started, duration, false, curve, mid);
+        assert!((restore - (1.0 - expected)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn warp_progress_is_pure_in_now() {
+        // The single-computation contract: sampling the same instant more
+        // than once (the old draw sampled twice, after a clock restart)
+        // cannot change the answer, and sampling is measured from launch
+        // regardless of how many earlier samples happened.
+        let started = Instant::now();
+        let duration = Duration::from_millis(400);
+        let curve = crate::anim_tree::MD3_ACCEL;
+        let now = at(started, 150);
+        let first = warp_progress_at(started, duration, true, curve, now);
+        let _ = warp_progress_at(started, duration, true, curve, at(started, 50));
+        let _ = warp_progress_at(started, duration, true, curve, at(started, 300));
+        assert_eq!(first, warp_progress_at(started, duration, true, curve, now));
+        // Monotonic in now for a fold.
+        let mut previous = 0.0f32;
+        for ms in (0..=400).step_by(25) {
+            let warp = warp_progress_at(started, duration, true, curve, at(started, ms));
+            assert!(warp >= previous, "warp went backwards at {ms}ms");
+            previous = warp;
+        }
+        assert_eq!(previous, 1.0);
+    }
+
+    #[test]
+    fn hard_timeout_bounds_a_stuck_flight() {
+        let started = Instant::now();
+        let duration = Duration::from_millis(100);
+        assert_eq!(hard_timeout(duration), Duration::from_millis(300));
+        // Active through the nominal flight and the shader-wait span...
+        assert!(active_at(started, duration, started));
+        assert!(active_at(started, duration, at(started, 100)));
+        assert!(active_at(started, duration, at(started, 299)));
+        assert!(active_at(started, duration, at(started, 300)));
+        // ...and inactive once the timeout passes, so the frame-needed
+        // gates in state/drm/winit_vk cannot stay blocked forever.
+        assert!(!active_at(started, duration, at(started, 301)));
+        assert!(!active_at(started, duration, at(started, 10_000)));
+        assert!(timed_out_at(started, duration, at(started, 301)));
+        assert!(!timed_out_at(started, duration, at(started, 300)));
+    }
+
+    #[test]
+    fn frame_transform_collapses_rect_to_dock() {
+        let frame = Rectangle::new((10, 20).into(), (200, 100).into());
+        let icon = Rectangle::new((500, 900).into(), (56, 56).into());
+        let started = Instant::now();
+        let duration = Duration::from_millis(400);
+        let curve = crate::anim_tree::MD3_ACCEL;
+
+        // Fold at launch: full rect, no warp, not complete.
+        let start = compute_frame_transform(frame, icon, true, started, duration, curve, started)
+            .expect("in flight at launch");
+        assert_eq!(start.rect, (10.0, 20.0, 200.0, 100.0));
+        assert_eq!(start.warp_progress, 0.0);
+        assert_eq!(start.dock, (528.0, 928.0));
+        assert!(!start.complete);
+
+        // Fold at the end: collapsed onto the dock point, complete.
+        let end = compute_frame_transform(frame, icon, true, started, duration, curve, at(started, 400))
+            .expect("in flight at duration");
+        assert_eq!(end.warp_progress, 1.0);
+        assert_eq!(end.rect, (528.0, 928.0, 0.0, 0.0));
+        assert!(end.complete);
+
+        // Restore runs the same transform backwards.
+        let restore_start =
+            compute_frame_transform(frame, icon, false, started, duration, curve, started)
+                .expect("restoring at launch");
+        assert_eq!(restore_start.warp_progress, 1.0);
+        assert_eq!(restore_start.rect, (528.0, 928.0, 0.0, 0.0));
+        let restore_end =
+            compute_frame_transform(frame, icon, false, started, duration, curve, at(started, 400))
+                .expect("restoring at duration");
+        assert_eq!(restore_end.warp_progress, 0.0);
+        assert_eq!(restore_end.rect, (10.0, 20.0, 200.0, 100.0));
+        assert!(restore_end.complete);
+
+        // Mid-flight the rect has shrunk toward the dock by the warp amount.
+        let mid = compute_frame_transform(frame, icon, true, started, duration, curve, at(started, 200))
+            .expect("mid flight");
+        assert!(mid.warp_progress > 0.0 && mid.warp_progress < 1.0);
+        assert!(mid.rect.2 < 200.0 && mid.rect.3 < 100.0, "rect shrank: {:?}", mid.rect);
+        assert!(!mid.complete);
+
+        // Past the hard timeout there is no transform: force-complete.
+        assert!(compute_frame_transform(
+            frame,
+            icon,
+            true,
+            started,
+            duration,
+            curve,
+            at(started, 1_201)
+        )
+        .is_none());
+    }
 }

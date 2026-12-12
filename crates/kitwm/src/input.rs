@@ -330,10 +330,19 @@ impl Kitwm {
                             modifiers.alt,
                             modifiers.shift,
                         );
+                        // Track physical key state: smithay delivers
+                        // auto-repeat as further Pressed events, which
+                        // must not re-fire toggles/VT-switch/bindr.
+                        let down_raw = handle.modified_sym().raw();
+                        let key_repeat = key_state == KeyState::Pressed
+                            && !state.keys_down.insert(down_raw);
+                        if key_state == KeyState::Released {
+                            state.keys_down.remove(&down_raw);
+                        }
                         // VT switching: in KD_GRAPHICS mode the kernel
                         // does not switch on Ctrl+Alt+Fn, so the
                         // compositor must ask libseat/logind itself.
-                        if key_state == KeyState::Pressed && modifiers.ctrl && modifiers.alt {
+                        if key_state == KeyState::Pressed && !key_repeat && modifiers.ctrl && modifiers.alt {
                             if let Some(vt) = vt_number(&handle) {
                                 vt_switch(state, vt);
                                 return FilterResult::Intercept(Shortcut::KbGrab);
@@ -360,6 +369,7 @@ impl Kitwm {
                                     && !modifiers.ctrl
                                     && !modifiers.alt
                                     && !modifiers.shift
+                                    && state.super_tap.is_none()
                                 {
                                     state.super_tap = Some((std::time::Instant::now(), false));
                                 }
@@ -369,6 +379,9 @@ impl Kitwm {
                                 }
                             } else if key_state == KeyState::Released && is_super {
                                 if let Some((pressed_at, other)) = state.super_tap.take()
+                                    && !state.session_locked
+                                    && !state.shortcuts_inhibited()
+                                    && state.kb_grab.is_none()
                                     && !other
                                     && pressed_at.elapsed()
                                         < std::time::Duration::from_millis(700)
@@ -443,6 +456,9 @@ impl Kitwm {
                             return FilterResult::Forward;
                         }
                         if key_state != KeyState::Pressed {
+                            return FilterResult::Forward;
+                        }
+                        if key_repeat {
                             return FilterResult::Forward;
                         }
                         let sym = handle.modified_sym();
@@ -906,8 +922,7 @@ impl Kitwm {
                         {
                             self.focus_window(Some(window));
                         } else {
-                            keyboard.set_focus(self, Option::<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>::None, serial);
-                            self.focused = None;
+                            self.focus_window_inner(None, false);
                         }
                     }
                 };

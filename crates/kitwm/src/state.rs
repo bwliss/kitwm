@@ -69,6 +69,26 @@ pub struct PendingMaximize {
     pub old_outer: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
 }
 
+/// Per-client snapshot for damage-union computation (scene.rs
+/// `compute_frame_damage`): any field change damages the rect.
+#[derive(Clone, PartialEq)]
+pub struct DamageSnap {
+    pub outer: smithay::utils::Rectangle<i32, Logical>,
+    pub content: smithay::utils::Rectangle<i32, Logical>,
+    pub buffer: smithay::utils::Size<i32, Logical>,
+    pub commits: Vec<smithay::backend::renderer::utils::CommitCounter>,
+    pub title_hash: u64,
+    pub hover: i64,
+    pub shadow_rect: Option<smithay::utils::Rectangle<i32, Logical>>,
+}
+
+/// Per-layer-surface snapshot for damage-union computation.
+#[derive(Clone, PartialEq)]
+pub struct LayerDamageSnap {
+    pub rect: smithay::utils::Rectangle<i32, Logical>,
+    pub commits: Vec<smithay::backend::renderer::utils::CommitCounter>,
+}
+
 pub struct Kitwm {
     pub start_time: std::time::Instant,
     pub socket_name: OsString,
@@ -241,6 +261,31 @@ pub struct Kitwm {
     /// window backdrops, and window commits below a glass panel must
     /// invalidate the panel even when no other window overlaps.
     pub layer_backdrop_version: u64,
+    /// First-presented instants for layer surfaces (fadeLayersIn).
+    pub layer_seen_at: std::collections::HashMap<
+        smithay::reexports::wayland_server::backend::ObjectId,
+        std::time::Instant,
+    >,
+    /// Client-requested decoration mode per toplevel surface
+    /// (`true` = wants server-side), for live re-negotiation when
+    /// the titlebar enable switch flips.
+    pub decoration_requested: std::collections::HashMap<
+        smithay::reexports::wayland_server::backend::ObjectId,
+        bool,
+    >,
+    /// Damage union for the current present (`None` = full redraw).
+    /// Computed by `scene::compute_frame_damage` before the draws;
+    /// draw paths skip entries disjoint from it and backends clear
+    /// only damaged rects (retained target keeps the rest).
+    pub frame_damage: Option<Vec<smithay::utils::Rectangle<i32, smithay::utils::Physical>>>,
+    /// Previous-present snapshots for damage diffing.
+    pub damage_snap: std::collections::HashMap<u64, DamageSnap>,
+    pub layer_damage_snap: std::collections::HashMap<
+        smithay::reexports::wayland_server::backend::ObjectId,
+        LayerDamageSnap,
+    >,
+    /// Force full damage on the next present (config reload).
+    pub damage_full_next: bool,
     /// Per-surface blurred-backdrop cache for `draw_layers` (Glass):
     /// wl_surface object id -> (layer version, expanded capture rect,
     /// blur options, blurred texture, sharp capture, band). Captures
@@ -361,6 +406,10 @@ pub struct Kitwm {
     autostart_ran: bool,
     /// In-flight workspace slide/fade.
     pub workspace_transition: Option<crate::workspace::Transition>,
+    /// Hyprland-style workspace objects (Phase 2 layer over tag masks).
+    pub workspaces: crate::workspaces::WorkspaceManager,
+    /// Hyprland animation tree (Phase 1; bespoke paths migrate onto it).
+    pub anim: crate::anim_tree::AnimationManager,
     /// Visible configuration error card.
     pub config_error: Option<crate::error_overlay::Overlay>,
     /// Workspace switch waiting for the old scene capture.
@@ -393,6 +442,11 @@ pub struct Kitwm {
     pub genie_minimized: Vec<MinimizedGenie>,
     /// Whole-frame close snapshots (windowsOut texture), captured once.
     pub closing_snapshots: Vec<(Window, copland::vulkan::VulkanTexture)>,
+    /// Sharp (unblurred) outer-size backdrop crops for closing
+    /// windows, re-blurred at the shrinking dest size per frame
+    /// (live pre-blur, Hyprland windowsOut semantics). Present only
+    /// when the live-elements capture path produced one.
+    pub closing_backdrops: Vec<(Window, copland::vulkan::VulkanTexture)>,
     /// Compiled keyboard bindings.
     pub keymap: crate::bindings::Keymap,
     /// Running IPC server.
@@ -424,6 +478,8 @@ pub struct Kitwm {
     pub next_group_id: u64,
     /// Keyboard move/resize grab (moveresize).
     pub kb_grab: Option<crate::state::KbGrab>,
+    /// Currently pressed key codes (repeat detection in input.rs).
+    pub keys_down: std::collections::HashSet<u32>,
     /// Last seen keyboard modifiers (logo, ctrl, alt, shift) for gesture binds.
     pub kb_modifiers: (bool, bool, bool, bool),
     /// Super-tap tracking for bindr: (pressed_at, other_key_pressed).
@@ -701,6 +757,12 @@ impl Kitwm {
             backdrop_version: 0,
             backdrop_cache: std::collections::HashMap::new(),
             layer_backdrop_version: 0,
+            layer_seen_at: std::collections::HashMap::new(),
+            decoration_requested: std::collections::HashMap::new(),
+            frame_damage: None,
+            damage_snap: std::collections::HashMap::new(),
+            layer_damage_snap: std::collections::HashMap::new(),
+            damage_full_next: true,
             layer_blur_cache: std::collections::HashMap::new(),
             layer_band_blur_cache: std::collections::HashMap::new(),
             layer_mask_cache: std::collections::HashMap::new(),
@@ -726,6 +788,11 @@ impl Kitwm {
             last_config_poll: std::time::Instant::now(),
             autostart_ran: false,
             workspace_transition: None,
+            workspaces: crate::workspaces::WorkspaceManager::with_numbered_count(
+                settings.appearance.workspace_count,
+                None,
+            ),
+            anim: crate::anim_tree::AnimationManager::new(),
             config_error: None,
             pending_workspace_switch: None,
             workspace_fade: None,
@@ -741,6 +808,7 @@ impl Kitwm {
             genie: None,
             genie_minimized: Vec::new(),
             closing_snapshots: Vec::new(),
+            closing_backdrops: Vec::new(),
             settings,
             ipc,
             session_lock_state,
@@ -757,6 +825,7 @@ impl Kitwm {
             caps_lock: false,
             next_group_id: 1,
             kb_grab: None,
+            keys_down: std::collections::HashSet::new(),
             kb_modifiers: (false, false, false, false),
             super_tap: None,
             motion_pure_cursor: false,
@@ -1564,8 +1633,21 @@ impl Kitwm {
             }
             _ => smithay::output::Scale::Integer(1),
         };
+        // Only touch outputs/surfaces when the scale actually
+        // changed: re-setting state + poking every surface on
+        // EVERY reload (even for unrelated toggles like xray)
+        // made clients reconfigure and the desktop flicker.
+        let mut changed = false;
         for output in self.space.outputs() {
-            output.change_current_state(None, None, Some(scale), None);
+            if (output.current_scale().fractional_scale() - scale.fractional_scale()).abs()
+                > 0.000001
+            {
+                output.change_current_state(None, None, Some(scale), None);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
         }
         let surfaces: Vec<_> = self
             .space
@@ -2280,7 +2362,7 @@ impl Kitwm {
                         .iter()
                         .flat_map(|view| view.clients.iter())
                         .find(|client| &client.window == window)
-                        .and_then(|client| maximize_progress(client, &self.settings))
+                        .and_then(|client| maximize_progress(client, &self.settings, std::time::Instant::now()))
                         .map_or((frame.content, frame.outer()), |(_, visual)| {
                             (
                                 visual,
@@ -2334,16 +2416,43 @@ impl Kitwm {
         self.apply_set_maximized(&pending.window, pending.maximized);
         if let Some(snapshot) = snapshot {
             if let Some(new_frame) = self.window_frame(&pending.window) {
+                let started = std::time::Instant::now();
                 for view in &mut self.views {
                     for client in &mut view.clients {
                         if client.window == pending.window {
                             client.maximize_anim = Some(crate::view::MaximizeAnim {
-                                started: std::time::Instant::now(),
+                                started,
                                 old_content: pending.old_content,
                                 new_content: new_frame.content,
                                 old_outer: pending.old_outer,
                                 snapshot: snapshot.clone(),
                             });
+                            // Mirror the flight onto the manager so
+                            // `tick_all` tracks its lifecycle. There
+                            // is no maximize leaf in the animation
+                            // tree (Hyprland maximize is a plain
+                            // goal change on the position/size vars,
+                            // i.e. windowsMove), so this uses the
+                            // WindowsMove key; it is a lifecycle
+                            // mirror only, not the visual driver --
+                            // `maximize_progress` keeps its frozen
+                            // signature (client + settings, no
+                            // manager handle) and samples the
+                            // maximize_ms/maximize_curve clock with
+                            // anim_tree curve math. `tick_move_\
+                            // animations` cancels this mirror once
+                            // both `maximize_anim` and `move_anim`
+                            // are gone, and the move arm site
+                            // `begin`-warps over it before reuse.
+                            self.anim.begin(
+                                crate::anim_tree::AnimKey::new(
+                                    client.id,
+                                    crate::anim_tree::Leaf::WindowsMove,
+                                ),
+                                rect_to_geom(pending.old_content),
+                                rect_to_geom(new_frame.content),
+                                started,
+                            );
                         }
                     }
                 }
@@ -2369,6 +2478,7 @@ impl Kitwm {
                 client.restore = client.frame.as_ref().map(|frame| frame.content);
                 client.restore_home = client.home;
                 client.fullscreen = false;
+                client.fs_since = None;
             } else {
                 if let Some(home) = client.restore_home.take() {
                     client.home = Some(home);
@@ -2419,6 +2529,11 @@ impl Kitwm {
             {
                 changed = client.fullscreen != fullscreen;
                 client.fullscreen = fullscreen;
+                client.fs_since = if fullscreen {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 if fullscreen && client.maximized {
                     client.maximized = false;
                     client.restore = None;
@@ -2701,8 +2816,9 @@ impl Kitwm {
     /// Title sync on commit (replaces per-frame polling): title
     /// changes only arrive with commits.
     pub fn note_window_title(&mut self, window: &Window) {
-        let (title, _) = window_title(window);
+        let (title, app_id) = window_title(window);
         let mut changed = false;
+        let mut titlebar_changed = false;
         for view in &mut self.views {
             for client in &mut view.clients {
                 if &client.window == window && title != client.last_title {
@@ -2716,11 +2832,25 @@ impl Kitwm {
                     }
                     client.last_title = title.clone();
                     changed = true;
+                    // Title-matched titlebar rules re-evaluate live
+                    // (per-app title show/hide by title or class).
+                    let settings = self.settings.clone();
+                    if let Some(tb) = settings
+                        .rule_for(&app_id, &title)
+                        .and_then(|r| r.titlebar)
+                        && client.titlebar_visible != tb
+                    {
+                        client.titlebar_visible = tb;
+                        titlebar_changed = true;
+                    }
                 }
             }
         }
         if changed {
             self.emit_window_event("title", window);
+        }
+        if titlebar_changed {
+            self.arrange_views();
         }
     }
 
@@ -2978,11 +3108,10 @@ impl Kitwm {
         if first || self.autostart_ran == false {
             self.autostart_ran = true;
             for command in self.settings.autostart.clone() {
-                if let Err(err) = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(&command)
-                    .spawn()
-                {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg("-c").arg(&command);
+                Self::kit_spawn_env(&mut cmd, self.settings.titlebar.enabled);
+                if let Err(err) = cmd.spawn() {
                     tracing::error!(%command, ?err, "autostart failed");
                 }
             }
@@ -2993,25 +3122,42 @@ impl Kitwm {
             let active = view.active_tags;
             for client in &mut view.clients {
                 let (title, app_id) = window_title(&client.window);
-                let rule = settings.rule_for(&app_id, &title).cloned();
-                if let Some(rule) = rule {
-                    if let Some(floating) = rule.floating {
-                        client.floating = floating;
+                let rule = settings.rule_for(&app_id, &title);
+                // Recompute from defaults so removing a rule clears
+                // its effects instead of leaving them stuck on.
+                client.floating = rule
+                    .as_ref()
+                    .and_then(|r| r.floating)
+                    .unwrap_or(settings.appearance.layout == "floating");
+                client.fullscreen = rule.as_ref().and_then(|r| r.fullscreen).unwrap_or(false);
+                if client.fullscreen {
+                    if client.fs_since.is_none() {
+                        client.fs_since = Some(std::time::Instant::now());
                     }
-                    if let Some(titlebar) = rule.titlebar {
-                        client.titlebar_visible = titlebar;
-                    }
-                    if let Some(fullscreen) = rule.fullscreen {
-                        client.fullscreen = fullscreen;
-                    }
-                    if let Some(maximized) = rule.maximized {
-                        client.maximized = maximized;
-                    }
-                    if let Some(workspace) = rule.workspace {
-                        if workspace > 0 && workspace <= view.tag_count {
-                            client.tags = 1 << (workspace - 1);
-                            let _ = active;
-                        }
+                } else {
+                    client.fs_since = None;
+                }
+                client.maximized = rule.as_ref().and_then(|r| r.maximized).unwrap_or(false);
+                client.game_mode = rule.as_ref().and_then(|r| r.game_mode).unwrap_or(false);
+                // Titlebar visibility recomputes from defaults so
+                // removing a rule restores the decoration-mode
+                // decision instead of leaving the bar stuck.
+                let default_tb = client.window.toplevel().is_some_and(|t| {
+                    t.with_pending_state(|state| {
+                        state.decoration_mode
+                            == Some(
+                                smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ServerSide,
+                            )
+                    })
+                });
+                client.titlebar_visible = rule
+                    .as_ref()
+                    .and_then(|r| r.titlebar)
+                    .unwrap_or(default_tb);
+                if let Some(workspace) = rule.as_ref().and_then(|r| r.workspace) {
+                    if workspace > 0 && workspace <= view.tag_count {
+                        client.tags = 1 << (workspace - 1);
+                        let _ = active;
                     }
                 }
             }
@@ -3023,8 +3169,10 @@ impl Kitwm {
     pub fn apply_config(&mut self) {
         self.settings_fp = crate::scene::settings_fingerprint(&self.settings);
         self.keymap = crate::bindings::Keymap::from_bindings(&self.settings.bindings);
-        self.titlebar_style = self.settings.titlebar.clone();
-        self.titlebar_revision = self.titlebar_revision.wrapping_add(1);
+        if self.titlebar_style != self.settings.titlebar {
+            self.titlebar_style = self.settings.titlebar.clone();
+            self.titlebar_revision = self.titlebar_revision.wrapping_add(1);
+        }
         if let Some(fallback) = self.fallback_lock.as_mut() {
             fallback.set_palette(crate::ui::Palette::from_settings(&self.settings.ui));
         }
@@ -3044,12 +3192,20 @@ impl Kitwm {
         );
         for view in &mut self.views {
             view.tag_count = tag_count;
-            let valid = if tag_count == 31 {
-                u32::MAX
-            } else {
-                (1_u32 << tag_count) - 1
-            };
+            // (1 << 31) - 1, not u32::MAX: bit 31 is workspace 32,
+            // which does not exist at tag_count == 31.
+            let valid = (1_u32 << tag_count) - 1;
             view.active_tags &= valid;
+            // Shrinking workspace_count must not strand clients on
+            // unreachable tags: migrate them to workspace 1.
+            for client in &mut view.clients {
+                if client.special.is_none()
+                    && client.tags != 0
+                    && client.tags & valid == 0
+                {
+                    client.tags = 1;
+                }
+            }
             if view.active_tags == 0 {
                 view.active_tags = 1;
             }
@@ -3078,6 +3234,76 @@ impl Kitwm {
                 _ => kit_layout::LayoutKind::Horizontal,
             };
         }
+        // Seed/resync the workspace-object layer from the tag masks
+        // (single view today; per-output managers come with output 2).
+        if let Some(view) = self.views.first() {
+            for n in 1..=tag_count {
+                self.workspaces.ensure_numbered(n);
+            }
+            for name in &self.settings.workspaces.special_names {
+                self.workspaces.ensure_special(name);
+            }
+            let window_tags: Vec<(u64, u64)> = view
+                .clients
+                .iter()
+                .map(|c| (c.id, u64::from(c.tags)))
+                .collect();
+            self.workspaces
+                .sync_from_tags(&[u64::from(view.active_tags)], &window_tags);
+            for client in &view.clients {
+                if let Some(special) = &client.special {
+                    let ws = self.workspaces.ensure_special(special);
+                    self.workspaces.add_window(&ws, client.id);
+                }
+            }
+        }
+        // Mirror scripted Effects onto the animation-tree leaves.
+        {
+            use crate::anim_tree::{AnimStyle, CurveKind, Leaf, LeafConfig};
+            let fx = &self.settings.effects;
+            let bez = |c: [f64; 4]| {
+                CurveKind::Bezier([c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32])
+            };
+            let mut set = |leaf: Leaf, ms: u32, curve: CurveKind, style: &str, enabled: bool| {
+                self.anim.set_leaf_config(LeafConfig {
+                    leaf,
+                    enabled,
+                    speed: ms as f32 / 100.0,
+                    curve,
+                    style: AnimStyle::parse(style),
+                });
+            };
+            set(Leaf::WindowsIn, fx.open_ms.max(fx.fade_in_ms) as u32, bez(fx.open_curve), &format!("popin {}%", (fx.open_zoom * 100.0).round() as i32), fx.open_ms > 0);
+            set(Leaf::WindowsOut, fx.close_ms.max(fx.fade_out_ms) as u32, bez(fx.close_curve), &format!("popin {}%", (fx.close_zoom * 100.0).round() as i32), fx.close_ms > 0);
+            set(Leaf::WindowsMove, fx.move_ms as u32, bez(fx.move_curve), "", fx.move_ms > 0);
+            set(Leaf::FadeIn, fx.fade_in_ms as u32, bez(fx.fade_in_curve), "", fx.fade_in_ms > 0);
+            set(Leaf::FadeOut, fx.fade_out_ms as u32, bez(fx.fade_out_curve), "", fx.fade_out_ms > 0);
+            set(Leaf::Workspaces, self.settings.workspaces.duration as u32, bez(self.settings.workspaces.curve), &self.settings.workspaces.transition.clone(), self.settings.workspaces.duration > 0);
+        }
+        // Blur-affecting settings may have changed (xray, radius,
+        // passes, noise, layers): invalidate backdrop caches so the
+        // next present recaptures atomically instead of reusing
+        // patches from the previous mode (e.g. xray toggles).
+        self.bump_backdrop_version();
+        self.damage_full_next = true;
+        // Publish live titlebar state for the GTK no-CSD shim: it
+        // rechecks this flag per hook call, so toggling titlebars
+        // here enables/disables stripping in already-running GTK
+        // apps (no restart). Written to the shared default path
+        // (shell-launched apps) and an instance-specific path
+        // (apps spawned by this instance carry it via env).
+        {
+            let content = if self.settings.titlebar.enabled { "1\n" } else { "0\n" };
+            if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+                let dir = std::path::PathBuf::from(&runtime);
+                let _ = std::fs::write(dir.join("kit-titlebars.enabled"), content);
+                let _ = std::fs::write(
+                    dir.join(format!("kit-{}-titlebars.enabled", std::process::id())),
+                    content,
+                );
+            }
+        }
+        self.refresh_decoration_modes();
         self.arrange_views();
     }
 
@@ -3093,7 +3319,7 @@ impl Kitwm {
         let id = self.next_client_id;
         self.next_client_id += 1;
         let (title, app_id) = window_title(&window);
-        let rule = self.settings.rule_for(&app_id, &title).cloned();
+        let rule = self.settings.rule_for(&app_id, &title);
         let floating = rule
             .as_ref()
             .and_then(|rule| rule.floating)
@@ -3187,13 +3413,21 @@ impl Kitwm {
                 .and_then(|rule| rule.game_mode)
                 .unwrap_or(false),
             closing_since: None,
+            fs_since: None,
             maximize_anim: None,
-            move_anim: None,
             fs_bar: None,
             fs_bar_slide: 0,
             wlr_handles: Vec::new(),
             last_wlr_state: u32::MAX,
         });
+        // Register membership in the workspace-object layer.
+        if tags != 0 {
+            if let Some(ws_id) =
+                crate::workspaces::WorkspaceId::numbered(tags.trailing_zeros() + 1)
+            {
+                self.workspaces.add_window(&ws_id, id);
+            }
+        }
         // Traditional floating placement: centre with a small cascade so new
         // windows do not stack invisibly on top of each other.
         let location: Point<i32, Logical> = if floating && !fullscreen {
@@ -3231,7 +3465,17 @@ impl Kitwm {
             }
         }
         self.wlr_create_handles(&window);
-        self.focus_window(Some(window));
+        // Bug fix: never steal keyboard focus to a window that landed
+        // on a hidden tag or under a showing special.
+        let visible_now = self.views.first().is_some_and(|view| {
+            view.clients
+                .iter()
+                .find(|client| client.window == window)
+                .is_some_and(|client| view.client_visible_on(client, view.active_tags))
+        });
+        if visible_now {
+            self.focus_window(Some(window));
+        }
     }
 
     /// Applies a floating client's first committed buffer size.
@@ -3384,7 +3628,16 @@ impl Kitwm {
     /// Finishes a closing animation: drops the ghost client for real.
     pub fn finish_closing(&mut self, window: &Window) {
         self.closing_snapshots.retain(|(w, _)| w != window);
+        self.closing_backdrops.retain(|(w, _)| w != window);
         for view in &mut self.views {
+            if let Some(cid) = view
+                .clients
+                .iter()
+                .find(|client| &client.window == window)
+                .map(|client| client.id)
+            {
+                self.workspaces.remove_window(cid);
+            }
             view.clients.retain(|client| &client.window != window);
         }
         self.genie_minimized.retain(|entry| &entry.window != window);
@@ -3532,6 +3785,14 @@ impl Kitwm {
             return;
         }
         for view in &mut self.views {
+            if let Some(cid) = view
+                .clients
+                .iter()
+                .find(|client| &client.window == window)
+                .map(|client| client.id)
+            {
+                self.workspaces.remove_window(cid);
+            }
             view.clients.retain(|client| &client.window != window);
         }
         self.genie_minimized.retain(|entry| &entry.window != window);
@@ -3586,6 +3847,7 @@ impl Kitwm {
     /// at display rate while nothing is happening.
     #[must_use]
     pub fn frame_needed(&self) -> bool {
+        let now = std::time::Instant::now();
         if self
             .geometry_settle_until
             .is_some_and(|deadline| deadline > std::time::Instant::now())
@@ -3602,6 +3864,13 @@ impl Kitwm {
             || self.pending_workspace_switch.is_some()
             || self.workspace_transition.is_some()
             || self.genie.as_ref().is_some_and(|genie| genie.is_active())
+            || self.layer_seen_at.values().any(|t| {
+                now.checked_duration_since(*t).unwrap_or_default()
+                    < self
+                        .anim
+                        .config_for(crate::anim_tree::Leaf::FadeLayersIn)
+                        .duration()
+            })
         {
             return true;
         }
@@ -3613,14 +3882,24 @@ impl Kitwm {
                 client.fs_bar.is_some()
                     || client.titlebar.hover_animating()
                     || client.maximize_anim.is_some()
-                    || client.move_anim.is_some()
+                    || self
+                        .anim
+                        .get(crate::anim_tree::AnimKey::new(
+                            client.id,
+                            crate::anim_tree::Leaf::WindowsMove,
+                        ))
+                        .is_some()
                     || client.closing_since.is_some()
                     || (open_ms > 0
                         && !client.noanimation
                         && !client.game_mode_active()
                         && (client.first_presented_at.is_none()
                             || open_start(client).is_some_and(
-                                |t| t.elapsed().as_millis() < u128::from(open_ms),
+                                |t| now
+                                    .checked_duration_since(t)
+                                    .unwrap_or_default()
+                                    .as_millis()
+                                    < u128::from(open_ms),
                             )))
             })
     }
@@ -3704,13 +3983,20 @@ impl Kitwm {
                     } else {
                         0
                     };
-                    let bar = (bar_height > 0).then(|| {
-                        smithay::utils::Rectangle::new((x, y).into(), (w, bar_height).into())
-                    });
-                    let content = smithay::utils::Rectangle::new(
-                        (x, y + bar_height).into(),
-                        (w, (h - bar_height).max(1)).into(),
-                    );
+                    let plan = crate::titlebar_frame::plan_titlebar_frame(
+                    &crate::titlebar_frame::TitlebarFrameInput {
+                        outer: crate::titlebar_frame::IRect::from_smithay(smithay::utils::Rectangle::new((x, y).into(), (w, h).into())),
+                        attached: self.titlebar_style.attached,
+                        bar_visible: bar_height > 0,
+                        bar_height: self.titlebar_style.reserved(),
+                        outer_radii: [0.0; 4],
+                        bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                        border_width: 0,
+                        scale: 1.0,
+                    },
+                );
+                    let bar = plan.bar_rect.map(|rect| rect.to_smithay());
+                    let content = plan.content_rect.to_smithay();
                     seen.push(client.window.clone());
                     wanted.push(Wanted {
                         window: client.window.clone(),
@@ -3756,16 +4042,20 @@ impl Kitwm {
                         } else {
                             0
                         };
-                        let bar = (bar_height > 0).then(|| {
-                            smithay::utils::Rectangle::new(
-                                content.loc,
-                                (content.size.w, bar_height).into(),
-                            )
-                        });
-                        let content = smithay::utils::Rectangle::new(
-                            (content.loc.x, content.loc.y + bar_height).into(),
-                            (content.size.w, (content.size.h - bar_height).max(1)).into(),
+                        let plan = crate::titlebar_frame::plan_titlebar_frame(
+                            &crate::titlebar_frame::TitlebarFrameInput {
+                                outer: crate::titlebar_frame::IRect::from_smithay(content),
+                                attached: self.titlebar_style.attached,
+                                bar_visible: bar_height > 0,
+                                bar_height: self.titlebar_style.reserved(),
+                                outer_radii: [0.0; 4],
+                                bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                                border_width: 0,
+                                scale: 1.0,
+                            },
                         );
+                        let bar = plan.bar_rect.map(|rect| rect.to_smithay());
+                        let content = plan.content_rect.to_smithay();
                         seen.push(client.window.clone());
                         wanted.push(Wanted {
                             window: client.window.clone(),
@@ -3783,6 +4073,19 @@ impl Kitwm {
                             )
                                 .into(),
                         );
+                        let plan = crate::titlebar_frame::plan_titlebar_frame(
+                            &crate::titlebar_frame::TitlebarFrameInput {
+                                outer: crate::titlebar_frame::IRect::from_smithay(content),
+                                attached: self.titlebar_style.attached,
+                                bar_visible: false,
+                                bar_height: self.titlebar_style.reserved(),
+                                outer_radii: [0.0; 4],
+                                bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                                border_width: 0,
+                                scale: 1.0,
+                            },
+                        );
+                        let content = plan.content_rect.to_smithay();
                         seen.push(client.window.clone());
                         wanted.push(Wanted {
                             window: client.window.clone(),
@@ -3797,6 +4100,11 @@ impl Kitwm {
                                 .element_location(&client.window)
                                 .unwrap_or_else(|| (100, 100).into())
                         });
+                        let (dx, dy) = if client.global || client.overlay {
+                            (0, 0)
+                        } else {
+                            (dx, dy)
+                        };
                         let location: Point<i32, Logical> = (base.x + dx, base.y + dy).into();
                         // Kit's floating frame is authoritative for size
                         // (persisted across maximize/unmaximize like
@@ -3820,16 +4128,27 @@ impl Kitwm {
                             0
                         };
                         let bar_y = (location.y - bar_height).max(area.y.round() as i32 + dy);
-                        let bar = (bar_height > 0).then(|| {
-                            smithay::utils::Rectangle::new(
-                                (location.x, bar_y).into(),
-                                (size.w, bar_height).into(),
-                            )
-                        });
-                        let content = smithay::utils::Rectangle::new(
-                            (location.x, bar_y + bar_height).into(),
-                            size,
+                        // Detached plan over the (possibly area-clamped)
+                        // content box the builder already settled on.
+                        let plan = crate::titlebar_frame::plan_titlebar_frame(
+                            &crate::titlebar_frame::TitlebarFrameInput {
+                                outer: crate::titlebar_frame::IRect::new(
+                                    location.x,
+                                    bar_y + bar_height,
+                                    size.w,
+                                    size.h,
+                                ),
+                                attached: false,
+                                bar_visible: bar_height > 0,
+                                bar_height,
+                                outer_radii: [0.0; 4],
+                                bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                                border_width: 0,
+                                scale: 1.0,
+                            },
                         );
+                        let bar = plan.bar_rect.map(|rect| rect.to_smithay());
+                        let content = plan.content_rect.to_smithay();
                         seen.push(client.window.clone());
                         wanted.push(Wanted {
                             window: client.window.clone(),
@@ -3912,7 +4231,7 @@ impl Kitwm {
         {
             let pending_window = self.pending_maximize.as_ref().map(|p| p.window.clone());
             let drag_window = self.titlebar_drag.as_ref().map(|d| d.window.clone());
-            let mut actions: Vec<(Window, crate::view::WindowFrame, smithay::utils::Rectangle<i32, Logical>)> = Vec::new();
+            let mut actions: Vec<(Window, u64, crate::view::WindowFrame, smithay::utils::Rectangle<i32, Logical>)> = Vec::new();
             for (window, pre) in &pre_frames {
                 let Some(client) = self
                     .views
@@ -3943,24 +4262,42 @@ impl Kitwm {
                 if cur.content == pre.content {
                     continue;
                 }
-                actions.push((window.clone(), pre.clone(), cur.content));
+                actions.push((window.clone(), client.id, pre.clone(), cur.content));
             }
-            for (window, pre, to) in actions {
+            for (window, client_id, pre, to) in actions {
+                use crate::anim_tree::{AnimKey, Leaf};
                 let bar_dy = pre.bar.map_or(0, |b| pre.content.loc.y - b.loc.y);
                 let from = pre.content;
                 if self.space.element_location(&window).is_some() {
                     self.space
                         .relocate_element(&window, from.loc - window_inset(&window));
                 }
+                let key = AnimKey::new(client_id, Leaf::WindowsMove);
+                let goal_geom = rect_to_geom(to);
+                let now = std::time::Instant::now();
                 for view in &mut self.views {
                     for client in &mut view.clients {
                         if client.window == window {
-                            client.move_anim = Some(crate::view::MoveAnim {
-                                started: std::time::Instant::now(),
-                                from,
-                                to,
-                                bar_dy,
-                            });
+                            // Compare the new goal against the
+                            // in-flight manager goal, not against the
+                            // last ticked visual frame. Mid-flight,
+                            // goal != visual on every arrange;
+                            // restarting the clock each time made
+                            // windows crawl under commit storms.
+                            let goal_unchanged = self
+                                .anim
+                                .get(key)
+                                .is_some_and(|var| var.goal() == goal_geom);
+                            if !goal_unchanged {
+                                // Retarget from the current value
+                                // (manager materializes it at `now`,
+                                // preserving spring velocity); begin
+                                // when no variable is tracked.
+                                if !self.anim.retarget(key, goal_geom, now) {
+                                    self.anim.begin(key, rect_to_geom(from), goal_geom, now);
+                                }
+                            }
+                            let _ = bar_dy;
                             client.frame = Some(pre.clone());
                         }
                     }
@@ -4097,10 +4434,23 @@ impl Kitwm {
                 }
                 if let Some(frame) = &mut client.frame {
                     frame.content = content;
-                    if let Some(bar) = &mut frame.bar {
-                        bar.loc.x = content.loc.x;
-                        bar.loc.y = content.loc.y - bar.size.h;
-                        bar.size.w = content.size.w.max(1);
+                    if let Some(bar_h) = frame.bar.as_ref().map(|bar| bar.size.h) {
+                        let plan = crate::titlebar_frame::plan_titlebar_frame(
+                            &crate::titlebar_frame::TitlebarFrameInput {
+                                outer: crate::titlebar_frame::IRect::from_smithay(content),
+                                attached: false,
+                                bar_visible: true,
+                                bar_height: bar_h,
+                                outer_radii: [0.0; 4],
+                                bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                                border_width: 0,
+                                scale: 1.0,
+                            },
+                        );
+                        *frame.bar.as_mut().unwrap() = plan
+                            .bar_rect
+                            .map(|rect| rect.to_smithay())
+                            .unwrap_or(frame.bar.take().unwrap());
                     }
                 }
             }
@@ -4301,13 +4651,29 @@ impl Kitwm {
                     continue;
                 }
                 if let Some(frame) = &mut client.frame {
-                    let dx = content.x - frame.content.loc.x;
-                    let dy = content.y - frame.content.loc.y;
                     frame.content.loc = content;
                     client.home = Some(content);
-                    if let Some(bar) = &mut frame.bar {
-                        bar.loc.x += dx;
-                        bar.loc.y += dy;
+                    if let Some(bar_h) = frame.bar.as_ref().map(|bar| bar.size.h) {
+                        let plan = crate::titlebar_frame::plan_titlebar_frame(
+                            &crate::titlebar_frame::TitlebarFrameInput {
+                                outer: crate::titlebar_frame::IRect::new(
+                                    content.x,
+                                    content.y,
+                                    frame.content.size.w,
+                                    frame.content.size.h,
+                                ),
+                                attached: false,
+                                bar_visible: true,
+                                bar_height: bar_h,
+                                outer_radii: [0.0; 4],
+                                bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                                border_width: 0,
+                                scale: 1.0,
+                            },
+                        );
+                        if let Some(bar_rect) = plan.bar_rect {
+                            *frame.bar.as_mut().unwrap() = bar_rect.to_smithay();
+                        }
                     }
                 }
             }
@@ -4469,6 +4835,17 @@ impl Kitwm {
             self.previous_focused = previous.clone();
         }
         self.focused = window;
+        if let Some(focused_window) = &self.focused {
+            if let Some(cid) = self
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter())
+                .find(|client| &client.window == focused_window)
+                .map(|client| client.id)
+            {
+                self.workspaces.record_focus(cid);
+            }
+        }
         if previous != self.focused {
             if let Some(previous) = previous {
                 self.emit_window_event("unfocus", &previous);
@@ -4486,6 +4863,40 @@ impl Kitwm {
             .iter()
             .flat_map(|view| view.clients.iter().map(|client| client.window.clone()))
             .collect()
+    }
+
+    /// Focuses the remembered last-focused window of the active
+    /// regular workspace, falling back to the last visible window.
+    fn focus_visible_restore(&mut self) {
+        let restore_id = self
+            .workspaces
+            .active_regular()
+            .and_then(|id| self.workspaces.focus_restore_for(id));
+        let mut next = None;
+        if let Some(cid) = restore_id {
+            for view in &self.views {
+                if let Some(client) = view.clients.iter().find(|c| c.id == cid) {
+                    if view.client_visible_on(client, view.active_tags) {
+                        next = Some(client.window.clone());
+                    }
+                }
+            }
+        }
+        if next.is_none() {
+            next = self
+                .views
+                .first()
+                .and_then(|view| view.visible().last().map(|client| client.window.clone()));
+        }
+        self.focus_window_inner(next, false);
+    }
+
+    fn window_for_client_id(&self, cid: u64) -> Option<Window> {
+        self.views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| client.id == cid)
+            .map(|client| client.window.clone())
     }
 
     /// Activates one tag on the first view and refocuses a visible window.
@@ -4514,8 +4925,17 @@ impl Kitwm {
             if pending.old_tags == new_tags {
                 self.pending_workspace_switch = None;
                 self.workspace_fade = None;
+                let hid_special = self
+                    .views
+                    .first()
+                    .is_some_and(|view| view.active_special.is_some());
                 if let Some(view) = self.views.first_mut() {
                     view.active_special = None;
+                }
+                self.workspaces.hide_special();
+                self.arrange_views();
+                if hid_special {
+                    self.focus_visible_restore();
                 }
                 self.mark_dirty();
                 return;
@@ -4542,16 +4962,33 @@ impl Kitwm {
             self.workspace_transition = None;
             self.workspace_fade = None;
         }
+        let hid_special = self
+            .views
+            .first()
+            .is_some_and(|view| view.active_special.is_some());
         if let Some(view) = self.views.first_mut() {
             view.active_special = None;
+        }
+        if hid_special {
+            self.workspaces.hide_special();
         }
         let Some(view) = self.views.first() else {
             return;
         };
         if old_tags == new_tags {
+            if hid_special {
+                self.arrange_views();
+                self.focus_visible_restore();
+            }
             return;
         }
-        let old_index = old_tags.trailing_zeros() + 1;
+        // Direction origin from the manager's authoritative current
+        // workspace when known (active_tags may be multi-bit).
+        let old_index = self
+            .workspaces
+            .active_regular()
+            .and_then(crate::workspaces::WorkspaceId::tag_index)
+            .map_or_else(|| old_tags.trailing_zeros() + 1, |i| i + 1);
         let new_index = index + 1;
         let settings = self.settings.workspaces.clone();
         let (base_style, style_percent) =
@@ -4665,6 +5102,7 @@ impl Kitwm {
             return;
         };
         view.active_tags = transition.new_tags;
+        let committed_new_tags = transition.new_tags;
         self.workspace_transition = if immediate { None } else { Some(transition) };
         self.arrange_views();
         let windows: Vec<Window> = self
@@ -4680,10 +5118,27 @@ impl Kitwm {
         for window in windows {
             self.emit_window_event("workspace", &window);
         }
-        let next = self
-            .views
-            .first()
-            .and_then(|view| view.visible().last().map(|client| client.window.clone()));
+        // Mirror the commit in the workspace-object layer and focus
+        // the target workspace's remembered window when it has one.
+        let restore_id = {
+            let new_idx = committed_new_tags.trailing_zeros() + 1;
+            match crate::workspaces::WorkspaceId::numbered(new_idx) {
+                Some(ws_id) => match self.workspaces.switch_to(&ws_id) {
+                    crate::workspaces::SwitchOutcome::Switched { focus_restore, .. } => {
+                        focus_restore
+                    }
+                    _ => None,
+                },
+                None => None,
+            }
+        };
+        let next = restore_id
+            .and_then(|cid| self.window_for_client_id(cid))
+            .or_else(|| {
+                self.views
+                    .first()
+                    .and_then(|view| view.visible().last().map(|client| client.window.clone()))
+            });
         self.focus_window_inner(next, false);
     }
 
@@ -4708,69 +5163,134 @@ impl Kitwm {
         }
     }
 
+    /// Begins the manager `windowsIn` variable at first present.
+    ///
+    /// The `None -> Some` transition itself lives in `scene.rs`
+    /// (first buffer drawn sets `first_presented_at`); this hook runs
+    /// on the next presented frame from `tick_move_animations`, the
+    /// per-frame `&mut self` entry both backends call before draw,
+    /// and backdates the segment to `open_start` so the manager
+    /// clock matches the `open_animation_*` helper clocks exactly.
+    /// Called unconditionally (including `noanimation`/game-mode
+    /// clients): a disabled leaf warps instantly in the manager, and
+    /// the helpers still gate those clients to settled values.
+    ///
+    /// Termination: once begun, `anim.get(key)` is `Some` until
+    /// `tick_all` removes the completed variable. By then the
+    /// segment origin is at least one leaf duration in the past, so
+    /// the elapsed guard below stops re-beginning. (Instant leaves
+    /// keep a settled entry forever, so they never re-begin either.)
+    /// `windowsIn` is a bezier leaf under both the seeded defaults
+    /// and the `Effects` mirror in `apply_config`, so its nominal
+    /// duration is its true completion time.
+    fn begin_windows_in_for_newly_presented(&mut self) {
+        let now = std::time::Instant::now();
+        use crate::anim_tree::{AnimKey, Leaf};
+        let leaf = self.anim.config_for(Leaf::WindowsIn);
+        let duration = leaf.duration();
+        for view in &mut self.views {
+            for client in &mut view.clients {
+                if client.first_presented_at.is_none() {
+                    continue;
+                }
+                let key = AnimKey::new(client.id, Leaf::WindowsIn);
+                if self.anim.get(key).is_some() {
+                    continue;
+                }
+                let Some(start) = open_start(client) else {
+                    continue;
+                };
+                if !leaf.is_instant()
+                    && now.checked_duration_since(start).unwrap_or_default() >= duration
+                {
+                    continue;
+                }
+                let Some(frame) = client.frame.as_ref() else {
+                    continue;
+                };
+                let goal = rect_to_geom(frame.content);
+                self.anim.begin_windows_in(client.id, goal, start);
+            }
+        }
+    }
+
     /// Advances layout move/resize animations toward their goals
-    /// (Hyprland GEOMETRIC_CURRENT). Frame rects ease; clients were
-    /// already configured at the goal size by arrange/grabs, so the
-    /// committed buffer stretches to the animated rect when drawn.
+    /// (Hyprland GEOMETRIC_CURRENT). The manager `WindowsMove`
+    /// variable is the sole move state: arrange arms/retargets it,
+    /// this tick samples it once per present and writes the visual
+    /// frame rects (clients were already configured at the goal
+    /// size by arrange/grabs, so the committed buffer stretches to
+    /// the animated rect when drawn). Settled variables are
+    /// cancelled here; backends tick in an order where this runs
+    /// before `anim.tick_all` for moves (drm) or after (winit_vk,
+    /// where tick_all completion of a settled var is harmless:
+    /// the frame was already written at the goal by this tick).
     pub fn tick_move_animations(&mut self) {
-        let ms = self.settings.effects.move_ms;
-        if ms == 0 {
+        use crate::anim_tree::{AnimKey, Leaf};
+        self.begin_windows_in_for_newly_presented();
+        let now = std::time::Instant::now();
+        let leaf = self.anim.config_for(Leaf::WindowsMove);
+        if self.settings.effects.move_ms == 0 || leaf.is_instant() {
+            // Runtime-disable must not strand stale vars that a
+            // later arrange would resurrect with the old goal.
+            for view in &mut self.views {
+                for client in &mut view.clients {
+                    self.anim.cancel(AnimKey::new(client.id, Leaf::WindowsMove));
+                }
+            }
             return;
         }
-        let curve = self.settings.effects.move_curve;
+        let mut relocates: Vec<(Window, smithay::utils::Rectangle<i32, Logical>)> = Vec::new();
         let mut any = false;
         for view in &mut self.views {
             for client in &mut view.clients {
-                let Some(anim) = client.move_anim.clone() else {
+                // Maximize flights drive the frame from
+                // `maximize_progress` in scene; the manager mirror
+                // var waits (cleaned on the tick after it ends,
+                // when it samples settled at its goal).
+                if client.maximize_anim.is_some() {
                     continue;
+                }
+                let key = AnimKey::new(client.id, Leaf::WindowsMove);
+                let ticked = {
+                    let Some(var) = self.anim.get_mut(key) else {
+                        continue;
+                    };
+                    let done = var.tick(now);
+                    let settled = done || !var.is_animating();
+                    let rect = if settled {
+                        geom_to_rect(var.goal())
+                    } else {
+                        geom_to_rect(var.current())
+                    };
+                    (rect, settled)
                 };
                 any = true;
-                let t = (anim.started.elapsed().as_millis() as f64 / ms as f64).clamp(0.0, 1.0);
-                let e = crate::workspace::bezier(curve, t);
-                let lerp = |a: i32, b: i32| (f64::from(a) + f64::from(b - a) * e).round() as i32;
-                let rect = if t >= 1.0 {
-                    anim.to
-                } else {
-                    smithay::utils::Rectangle::new(
-                        (
-                            lerp(anim.from.loc.x, anim.to.loc.x),
-                            lerp(anim.from.loc.y, anim.to.loc.y),
-                        )
-                            .into(),
-                        (
-                            (
-                                lerp(
-                                    anim.from.loc.x + anim.from.size.w,
-                                    anim.to.loc.x + anim.to.size.w,
-                                ) - lerp(anim.from.loc.x, anim.to.loc.x)
-                            )
-                            .max(1),
-                            (
-                                lerp(
-                                    anim.from.loc.y + anim.from.size.h,
-                                    anim.to.loc.y + anim.to.size.h,
-                                ) - lerp(anim.from.loc.y, anim.to.loc.y)
-                            )
-                            .max(1),
-                        )
-                            .into(),
-                    )
-                };
-                if t >= 1.0 {
-                    client.move_anim = None;
+                let (rect, settled) = ticked;
+                if settled {
+                    self.anim.cancel(key);
                 }
                 if let Some(frame) = &mut client.frame {
+                    // Bar offset derives from the pre-write frame
+                    // (bar sits bar_dy above content, maintained by
+                    // arrange and every tick here).
+                    let bar_dy = frame
+                        .bar
+                        .map_or(0, |bar| frame.content.loc.y - bar.loc.y);
                     frame.content = rect;
                     if let Some(bar) = &mut frame.bar {
                         bar.loc.x = rect.loc.x;
-                        bar.loc.y = rect.loc.y - anim.bar_dy;
+                        bar.loc.y = rect.loc.y - bar_dy;
                         bar.size.w = rect.size.w;
                     }
                 }
-                let origin = rect.loc - window_inset(&client.window);
-                if self.space.element_location(&client.window).is_some() {
-                    self.space.relocate_element(&client.window, origin);
-                }
+                relocates.push((client.window.clone(), rect));
+            }
+        }
+        for (window, rect) in relocates {
+            let origin = rect.loc - window_inset(&window);
+            if self.space.element_location(&window).is_some() {
+                self.space.relocate_element(&window, origin);
             }
         }
         if any {
@@ -4787,6 +5307,7 @@ impl Kitwm {
         if index >= tag_count {
             return;
         }
+        let mut moved_id = None;
         for view in &mut self.views {
             if let Some(client) = view
                 .clients
@@ -4794,6 +5315,15 @@ impl Kitwm {
                 .find(|client| client.window == window)
             {
                 client.tags = 1 << index;
+                // A numbered tag assignment ends scratchpad membership;
+                // leaving `special` set strands the window invisibly.
+                client.special = None;
+                moved_id = Some(client.id);
+            }
+        }
+        if let Some(cid) = moved_id {
+            if let Some(ws_id) = crate::workspaces::WorkspaceId::numbered(index + 1) {
+                self.workspaces.move_window_to(cid, &ws_id, follow);
             }
         }
         if follow {
@@ -4864,6 +5394,11 @@ impl Kitwm {
                 .find(|client| client.window == focused)
             {
                 client.fullscreen = !client.fullscreen;
+                client.fs_since = if client.fullscreen {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 break;
             }
         }
@@ -5004,13 +5539,41 @@ impl Kitwm {
     }
 
     fn spawn_shell_command(&self, command: &str) {
-        if let Err(err) = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .spawn()
-        {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(command);
+        Self::kit_spawn_env(&mut cmd, self.settings.titlebar.enabled);
+        if let Err(err) = cmd.spawn() {
             tracing::error!(%command, ?err, "spawn failed");
         }
+    }
+
+    /// Injects the GTK no-CSD preload into spawned children, but
+    /// only while titlebars are enabled (the shim self-gates on
+    /// `KIT_GTK_NOCSD`). Already-running apps are handled by the
+    /// protocol-level forcing in `refresh_decoration_modes`.
+    fn kit_spawn_env(cmd: &mut std::process::Command, _titlebars_on: bool) {
+        // Always inject: the shim self-gates on the live flag file
+        // (written on every config apply), so spawned apps follow
+        // titlebar toggles without restarting either way.
+        const LIB: &str = "/usr/local/lib/kit-gtk-nocsd.so";
+        if !std::path::Path::new(LIB).exists() {
+            return;
+        }
+        cmd.env("KIT_GTK_NOCSD", "1");
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let flag = std::path::PathBuf::from(&runtime)
+                .join(format!("kit-{}-titlebars.enabled", std::process::id()));
+            cmd.env("KIT_TITLEBAR_FLAG", flag);
+        }
+        let existing = std::env::var("LD_PRELOAD").unwrap_or_default();
+        let combined = if existing.is_empty() {
+            LIB.to_string()
+        } else if existing.split(':').any(|p| p == LIB) {
+            existing
+        } else {
+            format!("{LIB}:{existing}")
+        };
+        cmd.env("LD_PRELOAD", combined);
     }
 
     /// Focuses a client, revealing its tag/special first if hidden.
@@ -5029,8 +5592,12 @@ impl Kitwm {
             }
             self.arrange_views();
         } else if tags != 0 {
-            let view = self.views.first();
-            let visible = view.is_some_and(|view| view.active_tags & tags != 0);
+            let visible = self.views.first().is_some_and(|view| {
+                view.clients
+                    .iter()
+                    .find(|client| client.window == window)
+                    .is_some_and(|client| view.client_visible_on(client, view.active_tags))
+            });
             if !visible {
                 self.switch_tag(tags.trailing_zeros());
             }
@@ -5040,7 +5607,7 @@ impl Kitwm {
 
     fn register_special(&mut self, name: &str) {
         if let Some(view) = self.views.first_mut() {
-            if !view.special_names.iter().any(|n| n == name) && view.special_names.len() < 7 {
+            if !view.special_names.iter().any(|n| n == name) {
                 view.special_names.push(name.to_string());
             }
         }
@@ -5049,36 +5616,59 @@ impl Kitwm {
     /// Toggles a named special workspace on the first view.
     fn toggle_special(&mut self, name: &str) {
         self.register_special(name);
-        let now_showing = {
-            let Some(view) = self.views.first_mut() else {
-                return;
-            };
-            if view.active_special.as_deref() == Some(name) {
-                view.active_special = None;
-                false
-            } else {
-                view.active_special = Some(name.to_string());
-                true
+        let outcome = self.workspaces.toggle_special_by_name(name);
+        let (now_showing, restore_id) = match &outcome {
+            crate::workspaces::SwitchOutcome::SpecialShown { focus_restore, .. } => {
+                (true, *focus_restore)
             }
+            crate::workspaces::SwitchOutcome::SpecialHidden { focus_restore, .. } => {
+                (false, *focus_restore)
+            }
+            _ => (false, None),
         };
-        self.arrange_views();
-        let next = self.views.first().and_then(|view| {
-            if now_showing {
-                view.visible().first().map(|client| client.window.clone())
+        if let Some(view) = self.views.first_mut() {
+            view.active_special = if now_showing {
+                Some(name.to_string())
             } else {
-                view.visible().last().map(|client| client.window.clone())
-            }
-        });
+                None
+            };
+        }
+        self.arrange_views();
+        let next = restore_id
+            .and_then(|cid| self.window_for_client_id(cid))
+            .or_else(|| {
+                self.views.first().and_then(|view| {
+                    if now_showing {
+                        view.visible().first().map(|client| client.window.clone())
+                    } else {
+                        view.visible().last().map(|client| client.window.clone())
+                    }
+                })
+            });
         self.focus_window_inner(next, false);
     }
 
     /// Sets tags/special for one client (mask 0 means the scratchpad).
     fn set_client_tags(&mut self, window: &Window, mask: u32, special: Option<String>) {
+        let mut moved_id = None;
         for view in &mut self.views {
             for client in &mut view.clients {
                 if &client.window == window {
                     client.tags = mask;
                     client.special = special.clone();
+                    moved_id = Some(client.id);
+                }
+            }
+        }
+        if let Some(cid) = moved_id {
+            if let Some(name) = &special {
+                let ws = self.workspaces.ensure_special(name);
+                self.workspaces.move_window_to(cid, &ws, false);
+            } else if mask != 0 {
+                if let Some(ws_id) =
+                    crate::workspaces::WorkspaceId::numbered(mask.trailing_zeros() + 1)
+                {
+                    self.workspaces.move_window_to(cid, &ws_id, false);
                 }
             }
         }
@@ -5196,15 +5786,19 @@ impl Kitwm {
             .map(|(_, arg)| arg)
             .collect();
         let arg0 = positional.first().map(|s| s.as_str()).unwrap_or("");
+        let valid_mask = self.views.first().map_or(u32::MAX, |view| {
+            (1u32 << view.tag_count.min(31)) - 1
+        });
         let parse_mask = |text: &str| -> u32 {
             if text == "0" {
                 return 0;
             }
             text.split('|')
                 .fold(0u32, |mask, part| match part.trim().parse::<u32>() {
-                    Ok(n) if (1..31).contains(&n) => mask | (1 << (n - 1)),
+                    Ok(n) if (1..=31).contains(&n) => mask | (1 << (n - 1)),
                     _ => mask,
                 })
+                & valid_mask
         };
         let parse_int = |text: &str| text.parse::<i32>().unwrap_or(0);
 
@@ -5300,6 +5894,10 @@ impl Kitwm {
                             client.tags ^= mask;
                             if client.tags != 0 {
                                 client.special = None;
+                            } else {
+                                // Empty mask would strand the window
+                                // invisibly; park it in the scratchpad.
+                                client.special = Some("scratchpad".to_string());
                             }
                         }
                     }
@@ -6379,13 +6977,21 @@ fn open_start(client: &crate::view::ClientEntry) -> Option<std::time::Instant> {
 pub fn open_animation_alpha(
     client: &crate::view::ClientEntry,
     settings: &crate::settings::Settings,
+    now: std::time::Instant,
 ) -> f32 {
     // Hyprland fadeIn is its own leaf: separate duration/curve when set.
+    // No manager handle here (helpers take client + settings + the
+    // frame's single clock sample), so the manager var begun at
+    // first present cannot be sampled directly.
+    // Instead this evaluates the leaf that `apply_config` mirrors
+    // into the manager (FadeIn when fade_in_ms > 0, else WindowsIn)
+    // with the same closed-form bezier math `AnimatedVar::tick`
+    // uses (`CurveKind::eval_progress`). The leaf style carries no
+    // `fade` token under the mirror, so `fade_in_alpha` on the
+    // default style reduces to the eased progress clamped to
+    // [0, 1] (alpha cannot overshoot; scene also clamps products).
     let (ms, curve) = if settings.effects.fade_in_ms > 0 {
-        (
-            settings.effects.fade_in_ms,
-            settings.effects.fade_in_curve,
-        )
+        (settings.effects.fade_in_ms, settings.effects.fade_in_curve)
     } else {
         (settings.effects.open_ms, settings.effects.open_curve)
     };
@@ -6395,19 +7001,25 @@ pub fn open_animation_alpha(
     let Some(started) = open_start(client) else {
         return 1.0;
     };
-    let t = started.elapsed().as_millis() as f64 / ms as f64;
-    if t >= 1.0 {
+    let elapsed = now.checked_duration_since(started).unwrap_or_default();
+    if elapsed.as_millis() >= u128::from(ms) {
         return 1.0;
     }
-    crate::workspace::bezier(curve, t).clamp(0.0, 1.0) as f32
+    let eased = eased_progress_at(curve, elapsed, ms);
+    crate::anim_tree::fade_in_alpha(&crate::anim_tree::AnimStyle::default(), eased)
 }
 
 /// Open zoom (mango zoom_initial_ratio 0.85): scale follows the
 /// eased progress unclamped, so overshooting curves overshoot size.
+/// Evaluates the WindowsIn leaf that `apply_config` mirrors into
+/// the manager (`popin <open_zoom>%`, open curve/duration) with
+/// `anim_tree` math, for the same frozen-signature reason as
+/// `open_animation_alpha`.
 #[must_use]
 pub fn open_animation_scale(
     client: &crate::view::ClientEntry,
     settings: &crate::settings::Settings,
+    now: std::time::Instant,
 ) -> f64 {
     let ms = settings.effects.open_ms;
     if ms == 0 || client.noanimation || client.game_mode_active() {
@@ -6416,77 +7028,120 @@ pub fn open_animation_scale(
     let Some(started) = open_start(client) else {
         return 1.0;
     };
-    let t = (started.elapsed().as_millis() as f64 / ms as f64).clamp(0.0, 1.0);
-    if t >= 1.0 {
+    let elapsed = now.checked_duration_since(started).unwrap_or_default();
+    if elapsed.as_millis() >= u128::from(ms) {
         return 1.0;
     }
-    let zoom = f64::from(settings.effects.open_zoom.clamp(0.05, 1.0));
-    zoom + (1.0 - zoom) * crate::workspace::bezier(settings.effects.open_curve, t)
+    let eased = eased_progress_at(settings.effects.open_curve, elapsed, ms);
+    open_scale_at(settings.effects.open_zoom, eased)
 }
 
-/// Close zoom (mango zoom_end_ratio 0.45): (scale, alpha) for a
-/// closing window rendered live. None when settled/animating off.
-#[must_use]
-pub fn close_animation(
-    client: &crate::view::ClientEntry,
-    settings: &crate::settings::Settings,
-) -> Option<(f64, f32)> {
-    let ms = settings.effects.close_ms;
-    if ms == 0 || client.noanimation || client.game_mode_active() {
-        return None;
-    }
-    let started = client.closing_since?;
-    let t = (started.elapsed().as_millis() as f64 / ms as f64).clamp(0.0, 1.0);
-    if t >= 1.0 {
-        return None;
-    }
-    let e = crate::workspace::bezier(settings.effects.close_curve, t);
-    let zoom = f64::from(settings.effects.close_zoom.clamp(0.05, 1.0));
-    let scale = (1.0 - (1.0 - zoom) * e).max(0.05);
-    // fadeOut leaf has its own timing when set (Hyprland parity).
-    let alpha = if settings.effects.fade_out_ms > 0 {
-        let ft = (started.elapsed().as_millis() as f64
-            / settings.effects.fade_out_ms as f64)
-            .clamp(0.0, 1.0);
-        (1.0 - crate::workspace::bezier(settings.effects.fade_out_curve, ft)).clamp(0.0, 1.0) as f32
-    } else {
-        (1.0 - e).clamp(0.0, 1.0) as f32
+// (`close_animation` deleted: repo-wide grep found zero callers --
+// only its own definition. The live close ghost in scene.rs samples
+// its own clock; wiring windowsOut is separate cleanup.)
+//
+// Pure helpers shared by the frozen-signature scene helpers above
+// and testable without a Kitwm instance.
+
+/// Eased progress for a settings bezier at `elapsed` into a nominal
+/// `duration_ms`, via `anim_tree::CurveKind::eval_progress` -- the
+/// identical closed-form evaluation `AnimatedVar::tick` performs
+/// each tick, so helper samples and manager ticks agree.
+fn eased_progress_at(curve: [f64; 4], elapsed: std::time::Duration, duration_ms: u64) -> f32 {
+    let curve = crate::anim_tree::CurveKind::Bezier([
+        curve[0] as f32,
+        curve[1] as f32,
+        curve[2] as f32,
+        curve[3] as f32,
+    ]);
+    curve.eval_progress(elapsed, std::time::Duration::from_millis(duration_ms))
+}
+
+/// WindowsIn pop-in scale at eased progress `eased` (unclamped, so
+/// overshoot curves scale past full size, matching
+/// `AnimStyle::popin_scale`). Floored at the 0.05 zoom clamp:
+/// scene multiplies sizes by this factor, and a pathological
+/// negative-overshoot curve must not produce a non-positive scale.
+fn open_scale_at(zoom: f32, eased: f32) -> f64 {
+    let style = crate::anim_tree::AnimStyle {
+        popin: Some(zoom.clamp(0.05, 1.0)),
+        ..crate::anim_tree::AnimStyle::default()
     };
-    Some((scale, alpha))
+    f64::from(crate::anim_tree::popin_scale(&style, eased)).max(0.05)
 }
 
-/// Maximize-animation progress: eased t in [0,1) and the interpolated
-/// visual content rect (old → new per component). None when settled.
+/// Converts a logical content rect to a manager geometry (alpha 1).
+fn rect_to_geom(rect: smithay::utils::Rectangle<i32, Logical>) -> crate::anim_tree::WindowGeom {
+    crate::anim_tree::WindowGeom::new(
+        crate::anim_tree::Vec2::new(rect.loc.x as f32, rect.loc.y as f32),
+        crate::anim_tree::Vec2::new(rect.size.w as f32, rect.size.h as f32),
+        1.0,
+    )
+}
+
+/// Converts manager geometry back to a logical rect by lerping
+/// edges (not loc+size), preserving the pre-manager edge-lerp
+/// rounding. Size is clamped to >= 1 px per component: spring or
+/// overshoot progress can push edges past each other, and scene
+/// rect math requires positive sizes. Location is left as lerped.
+fn geom_to_rect(geom: crate::anim_tree::WindowGeom) -> smithay::utils::Rectangle<i32, Logical> {
+    let x0 = geom.pos.x.round() as i32;
+    let x1 = (geom.pos.x + geom.size.x).round() as i32;
+    let y0 = geom.pos.y.round() as i32;
+    let y1 = (geom.pos.y + geom.size.y).round() as i32;
+    smithay::utils::Rectangle::new((x0, y0).into(), ((x1 - x0).max(1), (y1 - y0).max(1)).into())
+}
+
+/// Maximize visual rect at eased progress `e`: edge lerp old -> new
+/// with `e` unclamped (overshoot travels past the goal, as a real
+/// animated var does), size clamped to >= 1 px per component so
+/// edge-crossing overshoot on a shrinking rect stays drawable.
+fn maximize_rect_at(
+    old: smithay::utils::Rectangle<i32, Logical>,
+    new: smithay::utils::Rectangle<i32, Logical>,
+    e: f64,
+) -> smithay::utils::Rectangle<i32, Logical> {
+    let lerp = |a: i32, b: i32| (f64::from(a) + f64::from(b - a) * e).round() as i32;
+    let x0 = lerp(old.loc.x, new.loc.x);
+    let x1 = lerp(old.loc.x + old.size.w, new.loc.x + new.size.w);
+    let y0 = lerp(old.loc.y, new.loc.y);
+    let y1 = lerp(old.loc.y + old.size.h, new.loc.y + new.size.h);
+    smithay::utils::Rectangle::new((x0, y0).into(), ((x1 - x0).max(1), (y1 - y0).max(1)).into())
+}
+
+/// Maximize-animation progress: eased t and the interpolated
+/// visual content rect (old -> new per component). None when
+/// settled. `t` is unclamped: Hyprland animated vars lerp with the
+/// raw bezier value, so overshoot curves travel past the goal
+/// (phase-1 audit B4; `open_animation_scale` already did this).
+/// Safety lives at rect level in `maximize_rect_at` (size >= 1 px)
+/// rather than progress level. Scene ignores the progress value
+/// and only consumes the rect. Sampling still uses the compat
+/// `maximize_anim.started` clock (frozen signature, no manager
+/// handle); curve evaluation is `anim_tree`'s, identical to a
+/// manager tick, and the arm site mirrors the flight onto the
+/// manager for lifecycle tracking (see `consume_pending_maximize`).
 #[must_use]
 pub fn maximize_progress(
     client: &crate::view::ClientEntry,
     settings: &crate::settings::Settings,
+    now: std::time::Instant,
 ) -> Option<(f64, smithay::utils::Rectangle<i32, Logical>)> {
     let anim = client.maximize_anim.as_ref()?;
     let ms = settings.effects.maximize_ms;
     if ms == 0 || client.noanimation || client.game_mode_active() {
         return None;
     }
-    let t = anim.started.elapsed().as_millis() as f64 / ms as f64;
-    if t >= 1.0 {
+    let elapsed = now.checked_duration_since(anim.started).unwrap_or_default();
+    if elapsed.as_millis() >= u128::from(ms) {
         return None;
     }
-    let e = crate::workspace::bezier(settings.effects.maximize_curve, t).clamp(0.0, 1.0);
-    let lerp = |a: i32, b: i32| (f64::from(a) + f64::from(b - a) * e).round() as i32;
-    let (old, new) = (anim.old_content, anim.new_content);
-    Some((
-        e,
-        smithay::utils::Rectangle::new(
-            (lerp(old.loc.x, new.loc.x), lerp(old.loc.y, new.loc.y)).into(),
-            (
-                lerp(old.loc.x + old.size.w, new.loc.x + new.size.w)
-                    - lerp(old.loc.x, new.loc.x),
-                lerp(old.loc.y + old.size.h, new.loc.y + new.size.h)
-                    - lerp(old.loc.y, new.loc.y),
-            )
-                .into(),
-        ),
-    ))
+    let e = f64::from(eased_progress_at(
+        settings.effects.maximize_curve,
+        elapsed,
+        ms,
+    ));
+    Some((e, maximize_rect_at(anim.old_content, anim.new_content, e)))
 }
 
 #[must_use]
@@ -7112,14 +7767,32 @@ impl Kitwm {
                     Err(err) => tracing::warn!(?err, "wlr dmabuf capture_into failed"),
                 }
             }
-            // Fire-and-forget: the submission is ordered on the graphics
-            // queue after the scene draws and before present, and the
-            // completion retains every destination until the copy
-            // retires. Dropping the sync point without waiting is the
-            // point: signaling `ready` must not stall the present.
+            // The copy is ordered on the graphics queue, but the
+            // consumer (portal/OBS) reads the dmabuf on its own queue
+            // the moment `ready` arrives: signaling before the fence
+            // lands races the copy and yields black pool buffers.
+            // Wait (bounded) for the batch fence before reporting
+            // success; a timeout fails honestly instead of lying.
             match frame.finish() {
-                Ok(_sync) => {
-                    Batch::Submitted(recorded)
+                Ok(sync) => {
+                    let deadline = std::time::Instant::now()
+                        + std::time::Duration::from_millis(100);
+                    let reached = loop {
+                        if sync.is_reached() {
+                            break true;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break false;
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    };
+                    tracing::debug!(reached, "dmabuf capture batch sync");
+                    if reached {
+                        Batch::Submitted(recorded)
+                    } else {
+                        tracing::warn!("dmabuf capture batch fence not reached in 100ms");
+                        Batch::Failed
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(?err, "dmabuf capture batch finish failed");
@@ -7798,6 +8471,11 @@ impl crate::handlers::hyprland::HyprlandHandler for Kitwm {
                                 client.maximized = value;
                             } else {
                                 client.fullscreen = value;
+                                client.fs_since = if value {
+                                    Some(std::time::Instant::now())
+                                } else {
+                                    None
+                                };
                             }
                         }
                     }
@@ -7912,17 +8590,40 @@ impl crate::handlers::ext_workspace::ExtWorkspaceHandler for Kitwm {
     fn ext_workspace_activate(&mut self, key: &crate::handlers::ext_workspace::WorkspaceKey) {
         use crate::handlers::ext_workspace::WorkspaceKey;
         match key {
-            WorkspaceKey::Tag(index) => self.switch_tag(index.saturating_sub(1)),
+            WorkspaceKey::Tag(index) => {
+                if *index >= 1 {
+                    self.switch_tag(index - 1);
+                }
+            }
             WorkspaceKey::Special(name) => self.toggle_special(name),
         }
     }
 
     fn ext_workspace_deactivate(&mut self) {
-        if let Some(view) = self.views.first_mut() {
-            if view.active_special.is_some() {
+        let had_special = self
+            .views
+            .first()
+            .is_some_and(|view| view.active_special.is_some());
+        if had_special {
+            let outcome = self.workspaces.hide_special();
+            let restore_id = match outcome {
+                crate::workspaces::SwitchOutcome::SpecialHidden { focus_restore, .. } => {
+                    focus_restore
+                }
+                _ => None,
+            };
+            if let Some(view) = self.views.first_mut() {
                 view.active_special = None;
-                self.arrange_views();
             }
+            self.arrange_views();
+            let next = restore_id
+                .and_then(|cid| self.window_for_client_id(cid))
+                .or_else(|| {
+                    self.views.first().and_then(|view| {
+                        view.visible().last().map(|client| client.window.clone())
+                    })
+                });
+            self.focus_window_inner(next, false);
         }
     }
 
@@ -8194,6 +8895,7 @@ impl Kitwm {
                     return;
                 }
                 let progress = (toward / *extent).clamp(0.0, 1.0);
+                self.workspaces.update_swipe(f64::from(progress));
                 if let Some(transition) = self.workspace_transition.as_mut() {
                     let back = std::time::Duration::from_millis((progress * 1000.0) as u64);
                     transition.started = std::time::Instant::now() - back;
@@ -8243,7 +8945,13 @@ impl Kitwm {
                 let signed = if horizontal { ax } else { ay };
                 let toward = if forward { -signed } else { signed };
                 let progress = (toward / extent).clamp(0.0, 1.0);
-                if !cancelled && (progress >= 0.35 || toward >= 150.0) {
+                self.workspaces.update_swipe(f64::from(progress));
+                let committed = matches!(
+                    self.workspaces
+                        .end_swipe(crate::workspaces::SWIPE_COMMIT_THRESHOLD),
+                    Some(crate::workspaces::SwipeOutcome::Committed(_))
+                );
+                if !cancelled && (committed || toward >= 150.0) {
                     // Settle quickly into the target workspace.
                     if let Some(transition) = self.workspace_transition.as_mut() {
                         transition.started =
@@ -8367,6 +9075,12 @@ impl Kitwm {
             },
             false,
         );
+        if let (Some(from), Some(to)) = (
+            crate::workspaces::WorkspaceId::numbered(current as u32 + 1),
+            crate::workspaces::WorkspaceId::numbered(target + 1),
+        ) {
+            self.workspaces.begin_swipe(&from, &to);
+        }
         true
     }
 
@@ -8383,5 +9097,77 @@ impl Kitwm {
             .first()
             .and_then(|view| view.visible().last().map(|client| client.window.clone()));
         self.focus_window_inner(next, false);
+    }
+}
+
+#[cfg(test)]
+mod anim_helper_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> smithay::utils::Rectangle<i32, Logical> {
+        smithay::utils::Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn rect_geom_round_trip() {
+        let r = rect(10, 20, 300, 200);
+        assert_eq!(geom_to_rect(rect_to_geom(r)), r);
+    }
+
+    #[test]
+    fn geom_to_rect_clamps_negative_size() {
+        let geom = crate::anim_tree::WindowGeom::new(
+            crate::anim_tree::Vec2::new(50.0, 50.0),
+            crate::anim_tree::Vec2::new(-10.0, -5.0),
+            1.0,
+        );
+        let r = geom_to_rect(geom);
+        assert_eq!((r.loc.x, r.loc.y), (50, 50));
+        assert_eq!((r.size.w, r.size.h), (1, 1));
+    }
+
+    #[test]
+    fn eased_progress_overshoots_and_alpha_clamps() {
+        // md3_expressive: y2 = 1.12, mid-flight progress exceeds 1.
+        let curve = [0.05, 0.9, 0.1, 1.12];
+        let mut max = f32::MIN;
+        for step in 0..=200 {
+            let e = eased_progress_at(curve, Duration::from_millis(step * 280 / 200), 280);
+            max = max.max(e);
+        }
+        assert!(max > 1.01, "expected overshoot, max={max}");
+        // Alpha path clamps overshoot (fade_in_alpha on default style).
+        let style = crate::anim_tree::AnimStyle::default();
+        assert_eq!(crate::anim_tree::fade_in_alpha(&style, max), 1.0);
+        assert_eq!(crate::anim_tree::fade_in_alpha(&style, 0.0), 0.0);
+        assert_eq!(eased_progress_at(curve, Duration::ZERO, 280), 0.0);
+        assert_eq!(
+            eased_progress_at(curve, Duration::from_millis(280), 280),
+            1.0
+        );
+    }
+
+    #[test]
+    fn open_scale_endpoints_overshoot_and_floor() {
+        assert!((open_scale_at(0.85, 0.0) - 0.85).abs() < 1e-6);
+        assert!((open_scale_at(0.85, 1.0) - 1.0).abs() < 1e-6);
+        assert!(open_scale_at(0.85, 1.12) > 1.0);
+        assert_eq!(open_scale_at(0.85, -10.0), 0.05);
+    }
+
+    #[test]
+    fn maximize_rect_overshoots_goal_but_stays_positive() {
+        let old = rect(0, 0, 100, 100);
+        let new = rect(200, 200, 300, 300);
+        let r = maximize_rect_at(old, new, 1.1);
+        assert_eq!((r.loc.x, r.loc.y), (220, 220));
+        assert_eq!((r.size.w, r.size.h), (320, 320));
+        assert_eq!(maximize_rect_at(old, new, 0.0), old);
+        assert_eq!(maximize_rect_at(old, new, 1.0), new);
+        // Shrinking rect with wild overshoot: edges cross, size
+        // clamps to 1px instead of going negative.
+        let shrunk = maximize_rect_at(new, old, 2.0);
+        assert_eq!((shrunk.size.w, shrunk.size.h), (1, 1));
     }
 }

@@ -3675,6 +3675,47 @@ impl NativeFrame<'_> {
         Ok(())
     }
 
+    /// Public shadow draw for downstream compositors (kitwm's GPU
+    /// drop shadows). Thin forwarding wrapper over `draw_shadow`:
+    /// `dst` is the shadow canvas, `damage` is in dst-local coords,
+    /// and the push constants carry geometry/hole/blur in dst-local
+    /// physical pixels (see `ShadowPushConstants`).
+    pub fn draw_shadow_direct(
+        &mut self,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        pc: super::pipeline::ShadowPushConstants,
+    ) -> Result<(), NativeError> {
+        self.draw_shadow(dst, damage, pc)
+    }
+
+    /// Public border draw for downstream compositors (kitwm's GPU
+    /// borders). See `draw_shadow_direct` for the coordinate contract.
+    pub fn draw_border_direct(
+        &mut self,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        pc: super::pipeline::BorderPushConstants,
+    ) -> Result<(), NativeError> {
+        self.draw_border(dst, damage, pc)
+    }
+
+    /// Public mesh-texture draw for downstream compositors (kitwm's
+    /// genie warp). Thin forwarding wrapper over the crate-internal
+    /// `draw_mesh`: vertices are normalized dst-space positions with
+    /// per-vertex UVs, `damage` is in dst-local coordinates.
+    pub fn draw_mesh_texture(
+        &mut self,
+        texture: &VulkanTexture,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        vertices: Vec<MeshGpuVertex>,
+        tex_scale: [f32; 2],
+        alpha: f32,
+    ) -> Result<(), NativeError> {
+        self.draw_mesh(texture, dst, damage, vertices, tex_scale, alpha)
+    }
+
     fn output_transform(&self) -> Transform {
         // Smithay's renderer projection and transform_rect_in agree, but its
         // transform_point_in swaps the two reflected quarter-turns. Correct

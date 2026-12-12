@@ -1184,18 +1184,47 @@ impl Settings {
         self.autostart.truncate(256);
     }
 
-    /// Finds the first rule matching a window's app id and title.
+    /// Collects every rule matching a window's app id and title, in
+    /// order (Hyprland accumulate-all semantics): later rules override
+    /// earlier ones field by field, so no rule is ever dead.
     #[must_use]
-    pub fn rule_for(&self, app_id: &str, title: &str) -> Option<&RuleConfig> {
-        self.rules.iter().find(|rule| {
-            rule.app_id
+    pub fn rule_for(&self, app_id: &str, title: &str) -> Option<RuleConfig> {
+        let mut merged: Option<RuleConfig> = None;
+        for rule in &self.rules {
+            let matches = rule
+                .app_id
                 .as_ref()
                 .is_none_or(|wanted| wanted.eq_ignore_ascii_case(app_id))
                 && rule
                     .title
                     .as_ref()
-                    .is_none_or(|wanted| wanted.eq_ignore_ascii_case(title))
-        })
+                    .is_none_or(|wanted| wanted.eq_ignore_ascii_case(title));
+            if !matches {
+                continue;
+            }
+            let slot = merged.get_or_insert_with(RuleConfig::default);
+            if rule.floating.is_some() {
+                slot.floating = rule.floating;
+            }
+            if rule.titlebar.is_some() {
+                slot.titlebar = rule.titlebar;
+            }
+            if rule.workspace.is_some() {
+                slot.workspace = rule.workspace;
+            }
+            if rule.fullscreen.is_some() {
+                slot.fullscreen = rule.fullscreen;
+            }
+            if rule.maximized.is_some() {
+                slot.maximized = rule.maximized;
+            }
+            if rule.game_mode.is_some() {
+                slot.game_mode = rule.game_mode;
+            }
+            slot.app_id = slot.app_id.clone().or_else(|| rule.app_id.clone());
+            slot.title = slot.title.clone().or_else(|| rule.title.clone());
+        }
+        merged
     }
 }
 

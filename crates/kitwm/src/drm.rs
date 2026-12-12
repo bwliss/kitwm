@@ -131,125 +131,6 @@ fn wait_busy<T>(
     }
 }
 
-fn capture_scene(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    state: &mut Kitwm,
-    output: &Output,
-    wallpaper: Option<&MemoryRenderBuffer>,
-    format: Fourcc,
-    size: Size<i32, Buffer>,
-    width: u32,
-    height: u32,
-) -> anyhow::Result<copland::vulkan::VulkanTexture> {
-    let space_elements = smithay::desktop::space::space_render_elements::<_, Window, _>(
-        renderer,
-        [&state.space],
-        output,
-        1.0,
-    )
-    .map_err(|err| anyhow::anyhow!("output has no mode: {err:?}"))?;
-    let capture_scale = output.current_scale().fractional_scale();
-    let chrome = crate::scene::Chrome::build(renderer, state, capture_scale);
-    let shadows = crate::scene::Chrome::build_shadows(renderer, state, capture_scale);
-    // Back-to-front, matching the live draw order: wallpaper, shadows,
-    // windows, chrome. (The old order painted the wallpaper last, over
-    // everything, in workspace-switch fade snapshots.)
-    let mut elements: Vec<
-        crate::scene::KitRenderElements<
-            '_,
-            copland::vulkan::NativeRenderer,
-            <Window as smithay::backend::renderer::element::AsRenderElements<
-                copland::vulkan::NativeRenderer,
-            >>::RenderElement,
-        >,
-    > = Vec::new();
-    if let Some(buffer) = wallpaper {
-        if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(
-            renderer,
-            smithay::utils::Point::<f64, smithay::utils::Physical>::from((0.0, 0.0)),
-            buffer,
-            None,
-            None,
-            Some(smithay::utils::Size::<i32, smithay::utils::Logical>::from(
-                (
-                    (width as f64 / capture_scale).round() as i32,
-                    (height as f64 / capture_scale).round() as i32,
-                ),
-            )),
-            Kind::Unspecified,
-        ) {
-            elements.push(crate::scene::KitRenderElements::Wallpaper(element));
-        }
-    }
-    if !shadows.is_empty() {
-        elements.push(crate::scene::KitRenderElements::Shadows(&shadows));
-    }
-    elements.extend(
-        space_elements
-            .into_iter()
-            .map(crate::scene::KitRenderElements::Space),
-    );
-    if !chrome.is_empty() {
-        elements.push(crate::scene::KitRenderElements::Chrome(&chrome));
-    }
-    if let Err(err) = renderer.wait_for_uploads() {
-        tracing::trace!(?err, "texture uploads pending; continuing frame");
-    }
-    let mut texture = renderer
-        .create_buffer(format, size)
-        .context("allocating the workspace fade capture")?;
-    let mut framebuffer = renderer.bind(&mut texture)?;
-    let mut tracker = smithay::backend::renderer::damage::OutputDamageTracker::from_output(output);
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
-    let result = loop {
-        match tracker.render_output(
-            renderer,
-            &mut framebuffer,
-            0,
-            &elements,
-            [0.055, 0.055, 0.065, 1.0],
-        ) {
-            Ok(result) => break result,
-            Err(err)
-                if std::time::Instant::now() < deadline
-                    && (format!("{err:?}").contains("pending")
-                        || format!("{err:?}").contains("Busy")) =>
-            {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            Err(err) => return Err(anyhow::anyhow!("capturing the old scene failed: {err:?}")),
-        }
-    };
-    Ok(texture)
-}
-
-fn load_wallpaper_texture(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    path: &std::path::Path,
-) -> Option<VulkanTexture> {
-    let image = image::open(path).ok()?.to_rgba8();
-    let size: Size<i32, Buffer> = (image.width() as i32, image.height() as i32).into();
-    renderer
-        .import_memory(&image.into_raw(), Fourcc::Abgr8888, size, false)
-        .ok()
-}
-
-fn load_wallpaper_buffer(path: &std::path::Path) -> Option<MemoryRenderBuffer> {
-    let image = image::open(path).ok()?.to_rgba8();
-    let size: Size<i32, Buffer> = (image.width() as i32, image.height() as i32).into();
-    let pixels = image.into_raw();
-    let buffer = MemoryRenderBuffer::from_slice(
-        &pixels,
-        Fourcc::Abgr8888,
-        size,
-        1,
-        smithay::utils::Transform::Normal,
-        None,
-    );
-    tracing::info!(path = %path.display(), width = size.w, height = size.h, "loaded wallpaper");
-    Some(buffer)
-}
-
 fn write_ppm(
     dir: &std::path::Path,
     index: u64,
@@ -582,8 +463,28 @@ fn wait_target_idle(
         .render(&mut fb, size, Transform::Normal)
         .context("rendering present sync frame")?;
     let sync = frame.finish().context("finishing present sync frame")?;
-    sync.wait()
-        .map_err(|_| anyhow::anyhow!("present fence wait interrupted"))?;
+    // Bounded poll instead of an unbounded fence wait: a wedged queue
+    // used to freeze input dispatch until it drained. Timeout is an
+    // error so the caller falls back to the readback present.
+    // KIT_PRESENT_SYNC_WAIT_MS=0 restores the old blocking wait.
+    let budget_ms: u64 = std::env::var("KIT_PRESENT_SYNC_WAIT_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(100);
+    if budget_ms == 0 {
+        sync.wait()
+            .map_err(|_| anyhow::anyhow!("present fence wait interrupted"))?;
+        return Ok(());
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(budget_ms);
+    while !sync.is_reached() {
+        if std::time::Instant::now() >= deadline {
+            return Err(anyhow::anyhow!(
+                "present fence not reached within {budget_ms}ms"
+            ));
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
     Ok(())
 }
 
@@ -750,12 +651,6 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
     state.genie_enabled = true;
     state.fade_capture_available = true;
     state.maximize_capture_available = true;
-    // Compile the genie shader up front; the worker finishes it during the
-    // first frames, long before a window is minimized.
-    let _ = renderer.animation_program(
-        copland::vulkan::ProgramType::Open,
-        crate::genie::GENIE_FRAGMENT,
-    );
     let _ = renderer.animation_program(
         copland::vulkan::ProgramType::Open,
         crate::scene::LAYER_MASK_FRAGMENT,
@@ -806,7 +701,6 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
     let mut libinput_devices: Vec<(smithay::reexports::input::Device, bool)> = Vec::new();
     let mut applied_accel: Option<(bool, f64, f64)> = None;
     let cursor_only_enabled = std::env::var_os("KIT_CURSOR_ONLY").is_some();
-    let env_wallpaper = std::env::var("KIT_WALLPAPER").ok();
     let mut added = 0usize;
     if let Ok(entries) = std::fs::read_dir("/dev/input") {
         let mut paths: Vec<_> = entries
@@ -900,10 +794,10 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
     let mut frame_number = 0u64;
     let mut last_idle_frame_send: Option<std::time::Instant> = None;
     let mut last_flip_at: Option<std::time::Instant> = None;
-    let mut wallpaper_path: Option<String> = None;
-    let mut wallpaper: Option<MemoryRenderBuffer> = None;
-    let mut blurred_wallpaper: Option<VulkanTexture> = None;
-    let mut blur_key: Option<(String, u8, f64, bool, u32, bool)> = None;
+    // Sharp snapshot of the target after the below-window bands;
+    // xray blur samples it (shell wallpaper stack), never a
+    // compositor-side builtin wallpaper.
+    let mut xray_snapshot: Option<VulkanTexture> = None;
     let mut blur = NativeBlur::default();
     if let Some(dir) = &capture_dir {
         std::fs::create_dir_all(dir).ok();
@@ -922,6 +816,9 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
     // of serialising after it, and input dispatch resumes as soon as
     // the flip is queued.
     let mut flip_pending = false;
+    // Consecutive GBM present failures; zero-copy is disabled for the
+    // session only after repeated failures, not on the first one.
+    let mut gbm_failures = 0u32;
     loop {
         state.flush_window_sizes(false);
         event_loop
@@ -1023,6 +920,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 }
             }
             state.tick_move_animations();
+            let _ = state.anim.tick_all(std::time::Instant::now());
             state.space.refresh();
             state.popups.cleanup();
             if !state.frame_needed() {
@@ -1104,74 +1002,10 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             }
             let mut phase_tp = std::time::Instant::now();
             if !did_cursor_only {
-            let wanted_wallpaper = state
-                .settings
-                .appearance
-                .wallpaper
-                .as_deref()
-                .or(env_wallpaper.as_deref());
-            if wanted_wallpaper != wallpaper_path.as_deref() {
-                wallpaper_path = wanted_wallpaper.map(str::to_owned);
-                wallpaper = wallpaper_path
-                    .as_ref()
-                    .and_then(|path| load_wallpaper_buffer(std::path::Path::new(path)));
-                blurred_wallpaper = None;
-                blur_key = None;
-                // Cached window backdrops captured the old wallpaper.
-                state.bump_backdrop_version();
-            }
             let blur_xray = state.settings.effects.blur_xray;
             let layer_blur = state.settings.effects.blur_layers;
             let layer_xray = state.settings.effects.blur_layer_xray;
-            let blur_wanted = ((state.settings.effects.blur_enabled && blur_xray)
-                || (layer_blur && layer_xray))
-                && wallpaper.is_some();
-            if blur_wanted {
-                let key = (
-                    wallpaper_path.clone().unwrap_or_default(),
-                    state.settings.effects.blur_passes,
-                    state.settings.effects.blur_radius,
-                    state.settings.effects.blur_downsample,
-                    state.settings.effects.blur_noise.to_bits(),
-                    state.settings.effects.blur_noise_mono,
-                );
-                if blur_key.as_ref() != Some(&key) {
-                    if let Some(path) = wallpaper_path.as_deref() {
-                        if let Some(texture) =
-                            load_wallpaper_texture(&mut renderer, std::path::Path::new(path))
-                        {
-                            let options = BlurOptions {
-                                passes: state.settings.effects.blur_passes,
-                                offset: state.settings.effects.blur_radius,
-                                downsample: state.settings.effects.blur_downsample,
-                                noise: state.settings.effects.blur_noise,
-                                noise_mono: state.settings.effects.blur_noise_mono,
-                            };
-                            match blur.render(&mut renderer, &texture, options) {
-                                Ok((output, sync)) => {
-                                    let _ = wait_busy("waiting for the backdrop blur", || {
-                                        renderer.wait(&sync)
-                                    });
-                                    blurred_wallpaper = Some(output);
-                                    blur_key = Some(key);
-                                }
-                                Err(NativeError::Busy(_)) => {
-                                    // Format pipelines finish warming on the
-                                    // preparation worker; retry next frame and
-                                    // keep drawing the unblurred wallpaper.
-                                    blurred_wallpaper = None;
-                                    blur_key = None;
-                                }
-                                Err(err) => {
-                                    tracing::warn!(?err, "backdrop blur failed");
-                                    blurred_wallpaper = None;
-                                    blur_key = Some(key);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            crate::scene::compute_frame_damage(state, &mut renderer, scale);
             let mut elements: Vec<
                 crate::scene::KitRenderElements<
                     '_,
@@ -1185,61 +1019,96 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             // surfaces own the desktop background (no compositor
             // wallpaper). Windows, decorations and titlebars are
             // drawn by the manual passes below, which can set
-            // per-window rounded-corner radii. The loaded wallpaper
-            // texture remains only as the xray blur source above.
+            // per-window rounded-corner radii. Xray blur sources a
+            // snapshot of this target taken after the bands below
+            // its consumer (see xray_snapshot below).
             if let Err(err) = renderer.wait_for_uploads() {
                 tracing::trace!(?err, "texture uploads pending; continuing frame");
             }
+            let damage_size: Size<i32, smithay::utils::Physical> =
+                (target.width as i32, target.height as i32).into();
             {
                 let mut framebuffer = renderer
                     .bind(&mut target)
                     .context("binding Vulkan target")?;
-                // Full redraw each frame: the cursor is composited afterwards, so
-                // partial damage would leave trails behind it.
-                let deadline = std::time::Instant::now() + Duration::from_millis(500);
-                let result = loop {
-                    match damage.render_output(
-                        &mut renderer,
-                        &mut framebuffer,
-                        0,
-                        &elements,
-                        [0.055, 0.055, 0.065, 1.0],
-                    ) {
-                        Ok(result) => break result,
-                        Err(err)
-                            if std::time::Instant::now() < deadline
-                                && (format!("{err:?}").contains("pending")
-                                    || format!("{err:?}").contains("Busy")) =>
-                        {
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(err) => return Err(anyhow::anyhow!("output render failed: {err:?}")),
+                match &state.frame_damage {
+                    Some(rects) => {
+                        use smithay::backend::renderer::Frame as _;
+                        use smithay::utils::Physical;
+                        // Damage-limited clear: retained pixels
+                        // outside the union stay on screen; passes
+                        // below redraw only damaged entries.
+                        let size = damage_size;
+                        let mut frame = renderer
+                            .render(&mut framebuffer, size, Transform::Normal)
+                            .context("rendering damage clear frame")?;
+                        frame
+                            .clear([0.055, 0.055, 0.065, 1.0].into(), rects)
+                            .context("clearing damaged region")?;
+                        let _sync = frame.finish().context("submitting damage clear")?;
                     }
-                };
+                    None => {
+                        // Full redraw each frame: the cursor is composited afterwards, so
+                        // partial damage would leave trails behind it.
+                        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                        let result = loop {
+                            match damage.render_output(
+                                &mut renderer,
+                                &mut framebuffer,
+                                0,
+                                &elements,
+                                [0.055, 0.055, 0.065, 1.0],
+                            ) {
+                                Ok(result) => break result,
+                                Err(err)
+                                    if std::time::Instant::now() < deadline
+                                        && (format!("{err:?}").contains("pending")
+                                            || format!("{err:?}").contains("Busy")) =>
+                                {
+                                    std::thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(err) => {
+                                    return Err(anyhow::anyhow!("output render failed: {err:?}"))
+                                }
+                            }
+                        };
+                        let _ = result;
+                    }
+                }
             }
-            for band in [
+            crate::scene::draw_layers(
+                &mut renderer,
+                &mut target,
+                state,
+                &output,
                 smithay::wayland::shell::wlr_layer::Layer::Background,
+                None,
+                &mut blur,
+            )?;
+            if layer_blur && layer_xray {
+                crate::scene::snapshot_xray_source(&mut renderer, &mut target, &mut xray_snapshot);
+            }
+            crate::scene::draw_layers(
+                &mut renderer,
+                &mut target,
+                state,
+                &output,
                 smithay::wayland::shell::wlr_layer::Layer::Bottom,
-            ] {
-                crate::scene::draw_layers(
-                    &mut renderer,
-                    &mut target,
-                    state,
-                    &output,
-                    band,
-                    if layer_blur && layer_xray {
-                        blurred_wallpaper.as_ref()
-                    } else {
-                        None
-                    },
-                    &mut blur,
-                )?;
+                if layer_blur && layer_xray {
+                    xray_snapshot.as_mut()
+                } else {
+                    None
+                },
+                &mut blur,
+            )?;
+            if blur_xray || (layer_blur && layer_xray) {
+                crate::scene::snapshot_xray_source(&mut renderer, &mut target, &mut xray_snapshot);
             }
             ph_layers_lo = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
             if state.settings.effects.blur_enabled {
                 let wallpaper_source = if blur_xray {
-                    blurred_wallpaper.as_ref()
+                    xray_snapshot.as_mut()
                 } else {
                     None
                 };
@@ -1259,6 +1128,18 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             // Input-method popups belong to their window's stack
             // position (below Top/Overlay layers), like xdg popups.
             crate::scene::draw_im_popups(&mut renderer, &mut target, state, scale)?;
+            // Genie flights and closing ghosts are windows: draw
+            // them in the window plane (below Top/Overlay), not
+            // above every layer.
+            crate::genie::draw(&mut renderer, &mut target, state, scale, &mut blur)?;
+            crate::scene::draw_closing(
+                &mut renderer,
+                &mut target,
+                state,
+                scale,
+                &mut blur,
+                clean_scene.as_ref(),
+            )?;
             for band in [
                 smithay::wayland::shell::wlr_layer::Layer::Top,
                 smithay::wayland::shell::wlr_layer::Layer::Overlay,
@@ -1270,7 +1151,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                     &output,
                     band,
                     if layer_blur && layer_xray {
-                        blurred_wallpaper.as_ref()
+                        xray_snapshot.as_mut()
                     } else {
                         None
                     },
@@ -1281,15 +1162,6 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             phase_tp = std::time::Instant::now();
             crate::scene::draw_maximize(&mut renderer, &mut target, state, scale)?;
             crate::scene::draw_chrome(&mut renderer, &mut target, state, scale)?;
-            crate::genie::draw(&mut renderer, &mut target, state, scale, &mut blur)?;
-            crate::scene::draw_closing(
-                &mut renderer,
-                &mut target,
-                state,
-                scale,
-                &mut blur,
-                clean_scene.as_ref(),
-            )?;
             crate::scene::draw_overview(&mut renderer, &mut target, state, scale)?;
             crate::scene::draw_switcher(&mut renderer, &mut target, state, scale)?;
             crate::workspace::draw_fade(&mut renderer, &mut target, state, scale)?;
@@ -1312,7 +1184,16 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
         let mut gbm_failed = false;
         let mut presented_via_gbm = false;
         if let Some(gbm) = &gbm_present {
-            match wait_target_idle(&mut renderer, &mut target) {
+            // KIT_GBM_WAIT_IDLE=0 is a probing escape hatch only: flip
+            // without draining the GPU queue. Risk: the kernel can scan
+            // out a half-written buffer. Never enable blind.
+            let wait_idle =
+                std::env::var_os("KIT_GBM_WAIT_IDLE").is_none_or(|value| value != "0");
+            match if wait_idle {
+                wait_target_idle(&mut renderer, &mut target)
+            } else {
+                Ok(())
+            } {
                 Ok(()) => {
                     if flip_pending {
                         if let Err(err) = wait_flip(&card) {
@@ -1340,6 +1221,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                         Ok(()) => {
                             flip_pending = true;
                             current = next;
+                            gbm_failures = 0;
                             presented_via_gbm = true;
                         }
                         Err(err) => {
@@ -1355,13 +1237,16 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             }
         }
         if gbm_failed {
-            // Fall back permanently for this session. The scene for
-            // this frame lives in the GBM texture still bound to
-            // `target`, so the readback path below presents it
-            // correctly; later frames keep drawing into that texture
-            // and reading back from it.
-            tracing::warn!("GBM zero-copy disabled for this session");
-            gbm_present = None;
+            // Fall back for this frame. The scene for this frame
+            // lives in the GBM texture still bound to `target`, so
+            // the readback path below presents it correctly. Only a
+            // run of consecutive failures disables GBM for the
+            // session: one fence interrupt or EBUSY is transient.
+            gbm_failures += 1;
+            if gbm_failures >= 5 {
+                tracing::warn!("GBM zero-copy disabled for this session");
+                gbm_present = None;
+            }
         }
         if !presented_via_gbm {
         let pitch = buffers[next].pitch() as usize;
@@ -1398,24 +1283,40 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
         // overlapped it. Input dispatch resumes immediately after the
         // flip is queued instead of after the vblank it lands on.
         let flip_wait_start = std::time::Instant::now();
-        if flip_pending {
-            wait_flip(&card).context("waiting for previous page flip")?;
-        }
-        let mut flip_result =
-            card.page_flip(crtc_handle, framebuffers[next], PageFlipFlags::EVENT, None);
-        if let Err(err) = &flip_result {
-            if err.raw_os_error() == Some(libc::EBUSY) {
-                // A flip is still in flight (e.g. its event was lost
-                // to the wait timeout above): wait for it and retry
-                // once instead of killing the session.
+        // A failed flip must never kill the session: log it, skip
+        // this frame's present, and let the next frame retry.
+        let flip_outcome = (|| -> anyhow::Result<()> {
+            if flip_pending {
                 wait_flip(&card).context("waiting for previous page flip")?;
-                flip_result =
-                    card.page_flip(crtc_handle, framebuffers[next], PageFlipFlags::EVENT, None);
+            }
+            let mut flip_result =
+                card.page_flip(crtc_handle, framebuffers[next], PageFlipFlags::EVENT, None);
+            if let Err(err) = &flip_result {
+                if err.raw_os_error() == Some(libc::EBUSY) {
+                    // A flip is still in flight (e.g. its event was lost
+                    // to the wait timeout above): wait for it and retry
+                    // once instead of killing the session.
+                    wait_flip(&card).context("waiting for previous page flip")?;
+                    flip_result = card.page_flip(
+                        crtc_handle,
+                        framebuffers[next],
+                        PageFlipFlags::EVENT,
+                        None,
+                    );
+                }
+            }
+            flip_result.context("queueing page flip")?;
+            Ok(())
+        })();
+        match flip_outcome {
+            Ok(()) => {
+                flip_pending = true;
+                current = next;
+            }
+            Err(err) => {
+                tracing::warn!(?err, "readback page flip failed; skipping this frame");
             }
         }
-        flip_result.context("queueing page flip")?;
-        flip_pending = true;
-        current = next;
         } // !presented_via_gbm
         if frame_start.elapsed() > Duration::from_millis(50) {
             tracing::warn!(

@@ -597,10 +597,15 @@ def gesturebind(
 
 
 def rule(**values: Any) -> None:
-    """Adds a window rule. First match wins.
+    """Adds a window rule. All matching rules accumulate in order;
+    later rules override earlier ones field by field.
 
     Supported keys: ``app_id``, ``title``, ``floating``, ``titlebar``,
-    ``workspace`` and ``fullscreen``.
+    ``workspace``, ``fullscreen``, ``maximized`` and ``game_mode``.
+    Matchers combine: setting both ``app_id`` and ``title`` requires
+    both to match (case-insensitive). For example,
+    ``rule(title="Picture-in-Picture", titlebar=False)`` hides the
+    titlebar for that window, live on reload and on title change.
     """
     _CONFIG.setdefault("rules", []).append(values)
 

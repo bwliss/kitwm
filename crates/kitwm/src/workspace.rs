@@ -150,29 +150,14 @@ impl Transition {
 /// Evaluates a CSS cubic-bezier with fixed endpoints `(0,0)` and `(1,1)`.
 #[must_use]
 pub fn bezier(curve: [f64; 4], x: f64) -> f64 {
-    let [x1, y1, x2, y2] = curve;
-    if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()) {
-        return x.clamp(0.0, 1.0);
-    }
-    let x = x.clamp(0.0, 1.0);
-    let mut low = 0.0;
-    let mut high = 1.0;
-    let mut t = x;
-    for _ in 0..24 {
-        t = (low + high) * 0.5;
-        let sample = cubic(t, x1, x2);
-        if sample < x {
-            low = t;
-        } else {
-            high = t;
-        }
-    }
-    cubic(t, y1, y2)
-}
-
-fn cubic(t: f64, c1: f64, c2: f64) -> f64 {
-    let mt = 1.0 - t;
-    3.0 * mt * mt * t * c1 + 3.0 * mt * t * t * c2 + t * t * t
+    // Delegate to the animation tree's Newton/bisection solver:
+    // the old bisection assumed monotonic x(t), which breaks for
+    // curves with control points outside [0, 1] (Hyprland admits
+    // coords in [-1, 2]).
+    crate::anim_tree::bezier_y(
+        [curve[0] as f32, curve[1] as f32, curve[2] as f32, curve[3] as f32],
+        x as f32,
+    ) as f64
 }
 
 fn union_rect(

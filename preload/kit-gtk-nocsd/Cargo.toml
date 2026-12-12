@@ -1,0 +1,16 @@
+[package]
+name = "kit-gtk-nocsd"
+version = "0.1.0"
+edition = "2021"
+description = "LD_PRELOAD shim keeping GTK windows in server-side decoration mode under Kit"
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib"]
+
+# Standalone crate: built on its own, not part of the kitwm workspace.
+[workspace]
+
+[profile.release]
+opt-level = 2
+strip = true

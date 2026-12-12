@@ -158,6 +158,7 @@ struct BorderSig {
 #[derive(Clone, PartialEq)]
 struct ShadowSig {
     content: smithay::utils::Size<i32, smithay::utils::Logical>,
+    margins: (i32, i32, i32, i32),
     focused: bool,
     maximized: bool,
     fullscreen: bool,
@@ -255,6 +256,7 @@ pub(crate) fn settings_fingerprint(settings: &crate::settings::Settings) -> u64 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     format!("{:?}", settings.appearance).hash(&mut hasher);
     settings.titlebar.radius.hash(&mut hasher);
+    settings.titlebar.bottom_radius.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -581,7 +583,9 @@ fn refresh_window_chrome(state: &mut Kitwm) {
                 // outer silhouette incl. the bar; painting the bar's
                 // own shadow too would double-darken the top edge.
                 let mut bar_style = style.clone();
-                if crate::decor::effective(settings, client, is_focused).shadow_enabled {
+                if settings.titlebar.attached
+                    && crate::decor::effective(settings, client, is_focused).shadow_enabled
+                {
                     bar_style.shadow = false;
                 }
                 let updated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -697,6 +701,7 @@ fn refresh_shadows_gated(
             );
             let sig = ShadowSig {
                 content: content_size,
+                margins: visible_margins(&client.window, content_size),
                 focused: is_focused,
                 maximized: client.maximized,
                 fullscreen: client.fullscreen,
@@ -771,6 +776,7 @@ where
 {
     /// Builds the titlebar element list for every visible client.
     pub fn build(renderer: &mut R, state: &mut Kitwm, scale: f64) -> Self {
+        let now = std::time::Instant::now();
         refresh_window_chrome(state);
         let old_workspace = state
             .workspace_transition
@@ -792,10 +798,16 @@ where
                 let Some(frame) = client.frame.as_ref() else {
                     continue;
                 };
+                if damage_disjoint(state, inflate_phys(phys_rect(frame.outer(), scale), 128)) {
+                    continue;
+                }
                 let Some(bar) = frame.bar else {
                     continue;
                 };
-                let chrome_alpha = crate::state::open_animation_alpha(client, &state.settings)
+                let chrome_alpha = crate::state::open_animation_alpha(client, &state.settings, now)
+                    * client.fs_since.map_or(1.0, |since| {
+                        leaf_fade_factor(state, crate::anim_tree::Leaf::FadeIn, since, now)
+                    })
                     * transition_alpha(state.workspace_transition.as_ref(), client.tags);
                 let location = client.titlebar.texture_location(bar.loc);
                 let size = client.titlebar.texture_size();
@@ -848,10 +860,16 @@ where
                 let Some(frame) = client.frame.as_ref() else {
                     continue;
                 };
+                if damage_disjoint(state, inflate_phys(phys_rect(frame.outer(), scale), 128)) {
+                    continue;
+                }
                 let Some(border) = client.border.as_ref() else {
                     continue;
                 };
-                let chrome_alpha = crate::state::open_animation_alpha(client, &state.settings)
+                let chrome_alpha = crate::state::open_animation_alpha(client, &state.settings, now)
+                    * client.fs_since.map_or(1.0, |since| {
+                        leaf_fade_factor(state, crate::anim_tree::Leaf::FadeIn, since, now)
+                    })
                     * transition_alpha(state.workspace_transition.as_ref(), client.tags);
                 let location = frame.content.loc + border.offset;
                 let phys_loc: Point<i32, Physical> = location.to_physical_precise_round(scale);
@@ -931,6 +949,7 @@ where
     /// Shadows are placed in their own scene band behind windows but in front
     /// of the wallpaper.
     pub fn build_shadows(renderer: &mut R, state: &mut Kitwm, scale: f64) -> Self {
+        let now = std::time::Instant::now();
         let settings = state.settings.clone();
         let focused = state.focused.clone();
         let old_workspace = state
@@ -960,10 +979,16 @@ where
                 let Some(frame) = client.frame.as_ref() else {
                     continue;
                 };
+                if damage_disjoint(state, inflate_phys(phys_rect(frame.outer(), scale), 128)) {
+                    continue;
+                }
                 let Some(shadow) = client.shadow.as_ref() else {
                     continue;
                 };
-                let chrome_alpha = crate::state::open_animation_alpha(client, &state.settings)
+                let chrome_alpha = crate::state::open_animation_alpha(client, &state.settings, now)
+                    * client.fs_since.map_or(1.0, |since| {
+                        leaf_fade_factor(state, crate::anim_tree::Leaf::FadeIn, since, now)
+                    })
                     * transition_alpha(state.workspace_transition.as_ref(), client.tags);
                 let location = frame.content.loc + shadow.offset;
                 let phys_loc: Point<i32, Physical> = location.to_physical_precise_round(scale);
@@ -1233,6 +1258,8 @@ struct WindowDraw {
         >>::RenderElement,
     >,
     shadow: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
+    gpu_shadow: Option<(crate::decor::GpuShadowSpec, Rectangle<i32, Physical>)>,
+    gpu_border: Option<(crate::decor::GpuBorderSpec, Rectangle<i32, Physical>)>,
     radii: [f32; 4],
     content_alpha: f32,
     content_phys: Rectangle<i32, Physical>,
@@ -1553,6 +1580,51 @@ fn window_elements(
     (content, popups)
 }
 
+/// Eased fade-in factor for a leaf channel started at `since`
+/// (layer fade-in, fullscreen fade): 1.0 when the leaf is
+/// instant/disabled or the channel has completed.
+fn leaf_fade_factor(
+    state: &Kitwm,
+    leaf: crate::anim_tree::Leaf,
+    since: std::time::Instant,
+    now: std::time::Instant,
+) -> f32 {
+    let config = state.anim.config_for(leaf);
+    if config.is_instant() {
+        return 1.0;
+    }
+    let elapsed = now.checked_duration_since(since).unwrap_or_default();
+    if elapsed >= config.duration() {
+        return 1.0;
+    }
+    let eased = config.curve.eval_progress(elapsed, config.duration());
+    crate::anim_tree::fade_in_alpha(&config.style, eased).clamp(0.0, 1.0)
+}
+
+/// Manager WindowsMove goal rect for a client (edge-lerp rounding
+/// mirrors `state::geom_to_rect`), for natural-size checks that used
+/// to read the deleted `MoveAnim.to`.
+fn move_goal_rect(
+    state: &Kitwm,
+    client: &crate::view::ClientEntry,
+) -> Option<smithay::utils::Rectangle<i32, smithay::utils::Logical>> {
+    let geom = state
+        .anim
+        .get(crate::anim_tree::AnimKey::new(
+            client.id,
+            crate::anim_tree::Leaf::WindowsMove,
+        ))?
+        .goal();
+    let x0 = geom.pos.x.round() as i32;
+    let x1 = (geom.pos.x + geom.size.x).round() as i32;
+    let y0 = geom.pos.y.round() as i32;
+    let y1 = (geom.pos.y + geom.size.y).round() as i32;
+    Some(Rectangle::new(
+        (x0, y0).into(),
+        ((x1 - x0).max(1), (y1 - y0).max(1)).into(),
+    ))
+}
+
 fn phys_rect(
     rect: Rectangle<i32, smithay::utils::Logical>,
     scale: f64,
@@ -1596,12 +1668,338 @@ pub(crate) fn transform_rect(
 /// window set the renderer's corner radius before its surface trees are drawn.
 /// Popups and subsurfaces are drawn with the same radius; for ordinary
 /// single-surface clients this is exactly the window corner.
+
+/// Inflates a physical rect by `px` on every side (min size 1).
+fn inflate_phys(rect: Rectangle<i32, Physical>, px: i32) -> Rectangle<i32, Physical> {
+    Rectangle::new(
+        (rect.loc.x - px, rect.loc.y - px).into(),
+        ((rect.size.w + 2 * px).max(1), (rect.size.h + 2 * px).max(1)).into(),
+    )
+}
+
+/// Bounding union of two physical rects.
+fn rect_union_phys(
+    a: Rectangle<i32, Physical>,
+    b: Rectangle<i32, Physical>,
+) -> Rectangle<i32, Physical> {
+    let x0 = a.loc.x.min(b.loc.x);
+    let y0 = a.loc.y.min(b.loc.y);
+    let x1 = (a.loc.x + a.size.w).max(b.loc.x + b.size.w);
+    let y1 = (a.loc.y + a.size.h).max(b.loc.y + b.size.h);
+    Rectangle::new((x0, y0).into(), ((x1 - x0).max(1), (y1 - y0).max(1)).into())
+}
+
+/// True when `rect` (already inflated by the caller to cover
+/// shadow/AA spill) misses the current present's damage union.
+/// `frame_damage == None` means full redraw: never disjoint.
+fn damage_disjoint(state: &Kitwm, rect: Rectangle<i32, Physical>) -> bool {
+    match &state.frame_damage {
+        None => false,
+        Some(rects) => rects
+            .iter()
+            .all(|dmg| dmg.intersection(rect).is_none()),
+    }
+}
+
+fn geom_to_rect_logical(
+    geom: crate::anim_tree::WindowGeom,
+) -> Rectangle<i32, smithay::utils::Logical> {
+    let x0 = geom.pos.x.round() as i32;
+    let x1 = (geom.pos.x + geom.size.x).round() as i32;
+    let y0 = geom.pos.y.round() as i32;
+    let y1 = (geom.pos.y + geom.size.y).round() as i32;
+    Rectangle::new(
+        (x0, y0).into(),
+        ((x1 - x0).max(1), (y1 - y0).max(1)).into(),
+    )
+}
+
+/// Logical rect a client's shadow decoration covers (content loc +
+/// decoration offset, decoration size), when present.
+fn shadow_rect_logical(
+    client: &crate::view::ClientEntry,
+    frame: &crate::view::WindowFrame,
+) -> Option<Rectangle<i32, smithay::utils::Logical>> {
+    client.shadow.as_ref().map(|d| {
+        Rectangle::new(
+            frame.content.loc + d.offset,
+            smithay::utils::Size::<i32, smithay::utils::Logical>::from((d.size.w, d.size.h)),
+        )
+    })
+}
+
+/// Computes this present's damage union and stores it in
+/// `state.frame_damage` (`None` = full redraw). Called by backends
+/// once per present before any draw; passes clear only damaged
+/// rects and scene draw paths skip entries disjoint from the union
+/// (the retained target keeps their previous pixels). Sources:
+/// per-client snapshot diffs (frame rects, buffer geometry, element
+/// commit counters, title/hover), in-flight animations, layer
+/// surface diffs (plus windows overlapped by changed layers, whose
+/// backdrop patches depend on them), and full-damage conditions
+/// (transitions, genie, overview, config reload, ...).
+pub fn compute_frame_damage(
+    state: &mut Kitwm,
+    renderer: &mut copland::vulkan::NativeRenderer,
+    scale: f64,
+) {
+    use smithay::backend::renderer::element::AsRenderElements as _;
+    use smithay::backend::renderer::element::Element as _;
+    use smithay::reexports::wayland_server::Resource as _;
+    use std::hash::{Hash as _, Hasher as _};
+    let now = std::time::Instant::now();
+    let closing_any = state
+        .views
+        .iter()
+        .flat_map(|v| v.clients.iter())
+        .any(|c| c.closing_since.is_some());
+    let full = state.damage_full_next
+        || state.workspace_transition.is_some()
+        || state.pending_workspace_switch.is_some()
+        || state.overview.is_some()
+        || state.switcher.is_some()
+        || state.genie.is_some()
+        || state.titlebar_drag.is_some()
+        || state.edge_resize_active
+        || state.pending_maximize.is_some()
+        || closing_any;
+    state.damage_full_next = false;
+
+    // Current snapshots.
+    let mut curr: std::collections::HashMap<u64, crate::state::DamageSnap> =
+        std::collections::HashMap::new();
+    for view in &state.views {
+        for client in &view.clients {
+            let Some(frame) = client.frame.as_ref() else {
+                continue;
+            };
+            let loc = state
+                .space
+                .element_location(&client.window)
+                .map_or((0, 0).into(), |l| l.to_physical_precise_round(scale));
+            let (elements, popups) = window_elements(renderer, &client.window, loc, scale);
+            let commits: Vec<smithay::backend::renderer::utils::CommitCounter> = elements
+                .iter()
+                .chain(popups.iter())
+                .map(|e| e.current_commit())
+                .collect();
+            let (title, app_id) = crate::state::window_title(&client.window);
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            title.hash(&mut hasher);
+            app_id.hash(&mut hasher);
+            curr.insert(
+                client.id,
+                crate::state::DamageSnap {
+                    outer: frame.outer(),
+                    content: frame.content,
+                    buffer: client.window.geometry().size,
+                    commits,
+                    title_hash: hasher.finish(),
+                    hover: client.titlebar.hover.map(|h| h as i64).unwrap_or(-1),
+                    shadow_rect: shadow_rect_logical(client, frame),
+                },
+            );
+        }
+    }
+
+    let mut rects: Vec<Rectangle<i32, Physical>> = Vec::new();
+    if !full {
+        let open_ms = state.settings.effects.open_ms;
+        let fade_dur = state
+            .anim
+            .config_for(crate::anim_tree::Leaf::FadeIn)
+            .duration();
+        for (id, snap) in &curr {
+            let client = state
+                .views
+                .iter()
+                .flat_map(|v| v.clients.iter())
+                .find(|c| c.id == *id);
+            let Some(client) = client else { continue };
+            let move_var = state
+                .anim
+                .get(crate::anim_tree::AnimKey::new(
+                    *id,
+                    crate::anim_tree::Leaf::WindowsMove,
+                ))
+                .map(|v| (v.current(), v.goal()));
+            let open_recent = open_ms > 0
+                && client
+                    .first_presented_at
+                    .or(client.opened_at)
+                    .is_some_and(|t| {
+                        now.checked_duration_since(t).unwrap_or_default().as_millis()
+                            < u128::from(open_ms)
+                    });
+            let fs_recent = client.fs_since.is_some_and(|t| {
+                now.checked_duration_since(t).unwrap_or_default() < fade_dur
+            });
+            let animating = move_var.is_some()
+                || client.maximize_anim.is_some()
+                || client.fs_bar.is_some()
+                || client.titlebar.hover_animating()
+                || open_recent
+                || fs_recent;
+            let prev = state.damage_snap.get(id);
+            let changed = prev.is_none_or(|prev| prev != snap) || animating;
+            if changed {
+                rects.push(inflate_phys(phys_rect(snap.outer, scale), 8));
+                if let Some(prev) = prev {
+                    rects.push(inflate_phys(phys_rect(prev.outer, scale), 8));
+                    if let Some(sh) = prev.shadow_rect {
+                        rects.push(inflate_phys(phys_rect(sh, scale), 8));
+                    }
+                }
+                if let Some(sh) = snap.shadow_rect {
+                    rects.push(inflate_phys(phys_rect(sh, scale), 8));
+                }
+                if let Some((from, goal)) = move_var {
+                    rects.push(inflate_phys(
+                        phys_rect(geom_to_rect_logical(from), scale),
+                        8,
+                    ));
+                    rects.push(inflate_phys(
+                        phys_rect(geom_to_rect_logical(goal), scale),
+                        8,
+                    ));
+                }
+            }
+        }
+        // Disappeared clients: their previous rects must repaint.
+        for (id, prev) in &state.damage_snap {
+            if !curr.contains_key(id) {
+                rects.push(inflate_phys(phys_rect(prev.outer, scale), 96));
+                if let Some(sh) = prev.shadow_rect {
+                    rects.push(inflate_phys(phys_rect(sh, scale), 8));
+                }
+            }
+        }
+        // Layers.
+        let mut curr_layers: std::collections::HashMap<
+            smithay::reexports::wayland_server::backend::ObjectId,
+            crate::state::LayerDamageSnap,
+        > = std::collections::HashMap::new();
+        let layer_fade_dur = state
+            .anim
+            .config_for(crate::anim_tree::Leaf::FadeLayersIn)
+            .duration();
+        for output in state.space.outputs() {
+            let map = smithay::desktop::layer_map_for_output(&output);
+            for layer in map.layers() {
+                let Some(geo) = map.layer_geometry(layer) else {
+                    continue;
+                };
+                let id = layer.wl_surface().id();
+                let elements = layer
+                    .render_elements::<
+                        smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+                            copland::vulkan::NativeRenderer,
+                        >,
+                    >(
+                        renderer,
+                        geo.loc.to_physical_precise_round(scale),
+                        smithay::utils::Scale::from(scale),
+                        1.0,
+                    );
+                let commits = elements.iter().map(|e| e.current_commit()).collect();
+                let snap = crate::state::LayerDamageSnap { rect: geo, commits };
+                curr_layers.insert(id.clone(), snap.clone());
+                let fading = state.layer_seen_at.get(&id).is_some_and(|t| {
+                    now.checked_duration_since(*t).unwrap_or_default() < layer_fade_dur
+                });
+                let prev = state.layer_damage_snap.get(&id);
+                if prev.is_none_or(|prev| prev != &snap) || fading {
+                    rects.push(inflate_phys(phys_rect(geo, scale), 4));
+                    if let Some(prev) = prev {
+                        rects.push(inflate_phys(phys_rect(prev.rect, scale), 4));
+                    }
+                    // Windows overlapping a changed layer recapture
+                    // their backdrop patches over the new layer.
+                    let zone = phys_rect(geo, scale);
+                    let prev_zone = prev.map(|prev| phys_rect(prev.rect, scale));
+                    for csnap in curr.values() {
+                        let outer = phys_rect(csnap.outer, scale);
+                        if outer.intersection(zone).is_some()
+                            || prev_zone.is_some_and(|z| outer.intersection(z).is_some())
+                        {
+                            rects.push(inflate_phys(outer, 8));
+                        }
+                    }
+                }
+            }
+        }
+        for (id, prev) in &state.layer_damage_snap {
+            if !curr_layers.contains_key(id) {
+                rects.push(inflate_phys(phys_rect(prev.rect, scale), 4));
+            }
+        }
+        state.layer_damage_snap = curr_layers;
+    } else {
+        // Full redraw: still refresh layer snapshots for next diff.
+        for output in state.space.outputs() {
+            let map = smithay::desktop::layer_map_for_output(&output);
+            for layer in map.layers() {
+                let Some(geo) = map.layer_geometry(layer) else {
+                    continue;
+                };
+                let elements = layer
+                    .render_elements::<
+                        smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+                            copland::vulkan::NativeRenderer,
+                        >,
+                    >(
+                        renderer,
+                        geo.loc.to_physical_precise_round(scale),
+                        smithay::utils::Scale::from(scale),
+                        1.0,
+                    );
+                let commits = elements.iter().map(|e| e.current_commit()).collect();
+                state
+                    .layer_damage_snap
+                    .insert(layer.wl_surface().id(), crate::state::LayerDamageSnap { rect: geo, commits });
+            }
+        }
+    }
+    state.damage_snap = curr;
+
+    state.frame_damage = if full {
+        None
+    } else {
+        // Cap: a union covering most of the output is a full redraw
+        // anyway; avoid clear-with-many-rects overhead.
+        let output_area: i64 = state
+            .space
+            .outputs()
+            .next()
+            .and_then(|o| state.space.output_geometry(&o))
+            .map_or(0, |g| i64::from(g.size.w) * i64::from(g.size.h));
+        let (mut bx0, mut by0, mut bx1, mut by1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for r in &rects {
+            bx0 = bx0.min(r.loc.x);
+            by0 = by0.min(r.loc.y);
+            bx1 = bx1.max(r.loc.x + r.size.w);
+            by1 = by1.max(r.loc.y + r.size.h);
+        }
+        let area = if rects.is_empty() {
+            0
+        } else {
+            i64::from((bx1 - bx0).max(0)) * i64::from((by1 - by0).max(0))
+        };
+        if output_area > 0 && area * 100 > output_area * 85 {
+            None
+        } else {
+            Some(rects)
+        }
+    };
+}
+
 pub fn draw_windows(
     renderer: &mut copland::vulkan::NativeRenderer,
     target: &mut copland::vulkan::VulkanTexture,
     state: &mut Kitwm,
     scale: f64,
 ) -> anyhow::Result<()> {
+    let now = std::time::Instant::now();
     use smithay::backend::renderer::element::AsRenderElements as _;
 
     let focused = state.focused.clone();
@@ -1637,6 +2035,9 @@ pub fn draw_windows(
         radii: [f32; 4],
         content_alpha: f32,
         shadow: Option<crate::decor::Decoration>,
+        gpu_shadow: Option<crate::decor::GpuShadowSpec>,
+        gpu_border: Option<crate::decor::GpuBorderSpec>,
+        outer_goal: Rectangle<i32, smithay::utils::Logical>,
         content: Rectangle<i32, smithay::utils::Logical>,
         visual: Option<Rectangle<i32, smithay::utils::Logical>>,
         /// Physical size of the committed surface geometry (the buffer's
@@ -1677,32 +2078,33 @@ pub fn draw_windows(
             continue;
         }
         let is_focused = focused.as_ref() == Some(window);
+        if let Some(frame) = client.frame.as_ref() {
+            let mut rect = phys_rect(frame.outer(), scale);
+            if let Some(sh) = shadow_rect_logical(client, frame) {
+                rect = rect_union_phys(rect, phys_rect(sh, scale));
+            }
+            if damage_disjoint(state, inflate_phys(rect, 8)) {
+                continue;
+            }
+        }
         let (eff_radius, eff_opacity, _eff_game) =
             crate::decor::effective_light(settings, client);
-        let mut radii = [eff_radius.max(0) as f32; 4];
-        // An attached titlebar squares the content's top corners so there is
-        // no rounded gap between the bar and the client surface. Bottom
-        // corners stay rounded.
-        if client.titlebar_visible
+        let attached_bar = client.titlebar_visible
             && client
                 .frame
                 .as_ref()
                 .is_some_and(|frame| frame.bar.is_some())
-            && settings.titlebar.attached
-        {
-            radii[0] = settings.titlebar.bottom_radius.max(0) as f32;
-            radii[1] = settings.titlebar.bottom_radius.max(0) as f32;
-        }
+            && settings.titlebar.attached;
         let content_alpha = if is_focused {
             settings.appearance.active_opacity
         } else {
             settings.appearance.inactive_opacity
         } * eff_opacity
             * transition_alpha(state.workspace_transition.as_ref(), client.tags);
-        let max_visual = crate::state::maximize_progress(client, settings)
+        let max_visual = crate::state::maximize_progress(client, settings, now)
             .map(|(_, rect)| rect);
         let visual = max_visual.or_else(|| {
-                let scale_factor = crate::state::open_animation_scale(client, settings);
+                let scale_factor = crate::state::open_animation_scale(client, settings, now);
                 (scale_factor < 0.999).then(|| {
                     let content = client
                         .frame
@@ -1731,15 +2133,52 @@ pub fn draw_windows(
                     scale,
                 )
                 .size)
-            || client.move_anim.as_ref().is_some_and(|anim| {
-                buffer_geo == phys_rect(anim.to, scale).size
-            });
+            || move_goal_rect(state, client)
+                .is_some_and(|goal| buffer_geo == phys_rect(goal, scale).size);
+        let goal_content = client
+            .frame
+            .as_ref()
+            .map_or(Rectangle::from_size((1, 1).into()), |frame| frame.content);
+        let goal_outer = client
+            .frame
+            .as_ref()
+            .map_or(goal_content, |frame| frame.outer());
+        let gpu_shadow = crate::decor::gpu_shadow_spec(settings, client, is_focused);
+        let gpu_border = crate::decor::gpu_border_spec(settings, client, is_focused);
+        let plan = crate::window_frame::plan_window_frame(&crate::window_frame::FrameInput {
+            goal_outer,
+            goal_content,
+            current_outer: None,
+            current_content: visual,
+            popin: None,
+            buffer_size: buffer_geo,
+            content_insets: visible_margins(window, goal_content.size),
+            outer_margins: (0, 0, 0, 0),
+            scale,
+            outer_radii: [eff_radius.max(0) as f32; 4],
+            titlebar_radius: settings.titlebar.radius.max(0) as f32,
+            titlebar_bottom_radius: settings.titlebar.bottom_radius.max(0) as f32,
+            alpha: content_alpha
+                * crate::state::open_animation_alpha(client, settings, now)
+                * client.fs_since.map_or(1.0, |since| {
+                    leaf_fade_factor(state, crate::anim_tree::Leaf::FadeIn, since, now)
+                }),
+            stretch_allowed: true,
+            natural_visual,
+            titlebar_present: attached_bar,
+            titlebar_attached: settings.titlebar.attached,
+            border_present: client.border.is_some(),
+            border_includes_titlebar: settings.appearance.border_include_titlebar,
+            shadow_present: client.shadow.is_some(),
+        });
         data.push(Data {
             window: window.clone(),
             location,
-            radii,
-            content_alpha: (content_alpha * crate::state::open_animation_alpha(client, settings))
-                .clamp(0.0, 1.0),
+            gpu_shadow,
+            gpu_border,
+            outer_goal: goal_outer,
+            radii: plan.content_radii,
+            content_alpha: plan.alpha,
             maximize_anim: client.maximize_anim.is_some(),
             shadow: {
                 let _ = visual;
@@ -1822,16 +2261,29 @@ pub fn draw_windows(
                 scale,
             )
         });
-        let border = entry.border.as_ref().and_then(|border| {
-            border_element(renderer, entry.visual.unwrap_or(entry.content), border, scale)
-        });
+        let border = if entry.gpu_border.is_some() {
+            None
+        } else {
+            entry
+                .border
+                .as_ref()
+                .and_then(|border| border_element(renderer, entry.visual.unwrap_or(entry.content), border, scale))
+        };
         // Offsets are relative to the content rectangle; `from_buffer` takes an
         // absolute position, so add the location here.
-        let shadow = entry.shadow.as_ref().and_then(|decoration| {
+        let shadow = if entry.gpu_shadow.is_some() {
+            None
+        } else {
+            entry.shadow.as_ref().and_then(|decoration| {
             MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 {
-                    let p: Point<i32, Physical> = (entry.location
+                    // decoration.offset is relative to the CONTENT
+                    // rect top-left; entry.location is the surface
+                    // origin (content loc minus the client inset),
+                    // so adding offset there shifted the whole
+                    // shadow by -inset (top-left, smaller-looking).
+                    let p: Point<i32, Physical> = (entry.content.loc
                         + smithay::utils::Point::<i32, smithay::utils::Logical>::from((
                             decoration.offset.x,
                             decoration.offset.y,
@@ -1849,7 +2301,8 @@ pub fn draw_windows(
                 Kind::Unspecified,
             )
             .ok()
-        });
+            })
+        };
         let content_phys = phys_rect(entry.content, scale);
         // Resize transition: the committed buffer still has the previous
         // geometry size while the frame already has the new one. Map the
@@ -1879,9 +2332,45 @@ pub fn draw_windows(
             }
             None => None,
         };
+        let gpu_shadow = entry.gpu_shadow.as_ref().map(|spec| {
+            let sil = if spec.attached {
+                phys_rect(
+                    transform_rect(
+                        entry.outer_goal,
+                        entry.content,
+                        entry.visual.unwrap_or(entry.content),
+                    ),
+                    scale,
+                )
+            } else {
+                entry
+                    .visual
+                    .map_or(content_phys, |visual| phys_rect(visual, scale))
+            };
+            (spec.clone(), sil)
+        });
+        let gpu_border = entry.gpu_border.as_ref().map(|spec| {
+            let dst = if spec.include_titlebar {
+                phys_rect(
+                    transform_rect(
+                        entry.outer_goal,
+                        entry.content,
+                        entry.visual.unwrap_or(entry.content),
+                    ),
+                    scale,
+                )
+            } else {
+                entry
+                    .visual
+                    .map_or(content_phys, |visual| phys_rect(visual, scale))
+            };
+            (spec.clone(), dst)
+        });
         draws.push(WindowDraw {
             elements,
             shadow,
+            gpu_shadow,
+            gpu_border,
             margins: visible_margins(&entry.window, entry.content.size),
             natural_visual: entry.natural_visual,
             radii: entry.radii,
@@ -1914,8 +2403,13 @@ pub fn draw_windows(
         }
     };
     for draw in &draws {
+        if draw.content_alpha <= 0.001 {
+            continue;
+        }
         frame.set_content_alpha(draw.content_alpha);
-        if let Some(shadow) = &draw.shadow {
+        if let Some((spec, sil)) = &draw.gpu_shadow {
+            draw_gpu_shadow(&mut frame, spec, *sil, scale, draw.content_alpha)?;
+        } else if let Some(shadow) = &draw.shadow {
             draw_element_scaled(&mut frame, shadow, &full, scale, None, draw.transform)?;
         }
         let clip_rect = {
@@ -1960,7 +2454,9 @@ pub fn draw_windows(
         if let Some(titlebar) = &draw.titlebar {
             draw_element(&mut frame, titlebar, &full, scale, None)?;
         }
-        if let Some(border) = &draw.border {
+        if let Some((spec, dst)) = &draw.gpu_border {
+            draw_gpu_border(&mut frame, spec, *dst, scale, draw.content_alpha)?;
+        } else if let Some(border) = &draw.border {
             draw_element(&mut frame, border, &full, scale, None)?;
         }
         // Popups render last within the window: above its own chrome.
@@ -2291,22 +2787,153 @@ fn wait_sync(
     }
 }
 
+/// Copies the full current target into a reusable snapshot texture
+/// (created/resized on demand) and returns it mutably. Xray blur
+/// samples this snapshot: callers snapshot after the bands below
+/// the consumer (Background for Bottom layers, Background+Bottom
+/// for windows/Top) so the shell's wallpaper layer — the lowest
+/// real content in the stack — is the blur source, never windows
+/// above it and never a compositor-side builtin wallpaper.
+pub fn snapshot_xray_source<'a>(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    slot: &'a mut Option<copland::vulkan::VulkanTexture>,
+) -> Option<&'a mut copland::vulkan::VulkanTexture> {
+    let size: smithay::utils::Size<i32, Buffer> =
+        (target.width as i32, target.height as i32).into();
+    let needs_new = slot
+        .as_ref()
+        .is_none_or(|tex| tex.width != target.width || tex.height != target.height);
+    if needs_new {
+        let format = target.format().unwrap_or(Fourcc::Abgr8888);
+        *slot = renderer.create_exact_frame_target(format, size).ok();
+    }
+    let dst = slot.as_ref()?;
+    capture_target_region_deadline(
+        renderer,
+        target,
+        dst,
+        (0, 0).into(),
+        std::time::Duration::from_millis(50),
+    )
+    .ok()?;
+    slot.as_mut()
+}
+
+
+/// GPU drop shadow via the vendored analytic shadow shader: canvas
+/// rect expanded by the blur support, silhouette + hole (single
+/// rect; GPU path is only taken when client margins are zero so
+/// the hole is exact) in dst-local physical pixels.
+fn draw_gpu_shadow(
+    frame: &mut copland::vulkan::NativeFrame<'_>,
+    spec: &crate::decor::GpuShadowSpec,
+    sil: Rectangle<i32, Physical>,
+    scale: f64,
+    alpha: f32,
+) -> Result<(), copland::vulkan::NativeError> {
+    let s = scale as f32;
+    let sigma = (spec.blur * s).max(0.0);
+    let ox = spec.offset_x * s;
+    let oy = spec.offset_y * s;
+    let support = (4.0 * sigma).ceil() as i32 + 2;
+    let left = support + (-ox).max(0.0).ceil() as i32;
+    let right = support + ox.max(0.0).ceil() as i32;
+    let top = support + (-oy).max(0.0).ceil() as i32;
+    let bottom = support + oy.max(0.0).ceil() as i32;
+    let canvas = Rectangle::new(
+        (sil.loc.x - left, sil.loc.y - top).into(),
+        (
+            (sil.size.w + left + right).max(1),
+            (sil.size.h + top + bottom).max(1),
+        )
+            .into(),
+    );
+    let mut pc = copland::vulkan::ShadowPushConstants {
+        matrix: [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ],
+        color: [0.0; 4],
+        corner_radius: [0.0; 4],
+        window_radius: [0.0; 4],
+        coords_bounds: [0.0; 4],
+        geometry: [0.0; 4],
+        window_geometry: [0.0; 4],
+        params: [0.0; 4],
+    };
+    pc.color = [spec.color[0], spec.color[1], spec.color[2], 1.0];
+    pc.corner_radius = spec.radii.map(|r| r * s);
+    pc.window_radius = spec.radii.map(|r| r * s);
+    pc.coords_bounds = [0.0, 0.0, canvas.size.w as f32, canvas.size.h as f32];
+    pc.geometry = [
+        left as f32 + ox,
+        top as f32 + oy,
+        sil.size.w as f32,
+        sil.size.h as f32,
+    ];
+    pc.window_geometry = pc.geometry;
+    pc.params = [sigma, 1.0, spec.opacity * alpha, 0.0];
+    frame.draw_shadow_direct(canvas, &[Rectangle::from_size(canvas.size)], pc)
+}
+
+/// GPU border via the vendored gradient/rounding shader. Gradient
+/// position is matched to the CPU raster (`decor::gradient_color`):
+/// shader rotation by `angle` makes the sample's x-axis the CPU
+/// gradient direction, and offset/vector normalize it identically.
+fn draw_gpu_border(
+    frame: &mut copland::vulkan::NativeFrame<'_>,
+    spec: &crate::decor::GpuBorderSpec,
+    dst: Rectangle<i32, Physical>,
+    scale: f64,
+    alpha: f32,
+) -> Result<(), copland::vulkan::NativeError> {
+    let s = scale as f32;
+    let geo_w = dst.size.w as f32;
+    let geo_h = dst.size.h as f32;
+    let angle_rad = spec.angle.to_radians();
+    let extent = (geo_w * 0.5 * angle_rad.cos().abs() + geo_h * 0.5 * angle_rad.sin().abs())
+        .max(0.0001);
+    let mut pc = copland::vulkan::BorderPushConstants::default();
+    pc.color_from = [spec.color_from[0], spec.color_from[1], spec.color_from[2], 1.0];
+    pc.color_to = [spec.color_to[0], spec.color_to[1], spec.color_to[2], 1.0];
+    pc.outer_radius = spec.radii.map(|r| r * s);
+    pc.geo_size = [geo_w, geo_h];
+    pc.grad_offset = [extent - geo_w * 0.5, 0.0];
+    pc.grad_vec = [2.0 * extent, 0.0];
+    pc.colorspace = 0.0;
+    pc.hue_interpolation = 0.0;
+    pc.grad_width = geo_w;
+    pc.border_width = spec.width * s;
+    pc.alpha = spec.opacity * alpha;
+    pc.scale = 1.0;
+    pc.rotation_angle = spec.angle;
+    pc.rounding_power = 2.0;
+    // Vertex shader interpolates uv from geo_bounds; frag multiplies
+    // uv by geo_size, so bounds must be normalized (not pixels).
+    pc.geo_bounds = [0.0, 0.0, 1.0, 1.0];
+    frame.draw_border_direct(dst, &[Rectangle::from_size(dst.size)], pc)
+}
+
 /// Draws windows with a blurred backdrop captured *before* each window.
 ///
-/// `wallpaper_blur` selects xray mode: the source is the blurred shell
-/// wallpaper and no per-window capture happens. Otherwise the current target
-/// region behind the window is captured and blurred, so the blur contains the
-/// wallpaper and every window below the current one, never the window itself.
+/// `wallpaper_blur` selects xray mode: patches are region-copied and
+/// blurred from the sharp snapshot taken after the below-window
+/// bands (the shell wallpaper layer stack), so windows never leak
+/// into another window's frost. Otherwise the current target region
+/// behind the window is captured and blurred, so the blur contains
+/// the wallpaper and every window below the current one, never the
+/// window itself.
 /// The blurred patch is clipped to the window outer rectangle, titlebar
 /// included, and drawn behind the client surface.
 pub fn draw_windows_local_blur(
     renderer: &mut copland::vulkan::NativeRenderer,
     target: &mut copland::vulkan::VulkanTexture,
     state: &mut Kitwm,
-    wallpaper_blur: Option<&copland::vulkan::VulkanTexture>,
+    mut wallpaper_blur: Option<&mut copland::vulkan::VulkanTexture>,
     blur: &mut copland::vulkan::NativeBlur,
     scale: f64,
 ) -> anyhow::Result<()> {
+    let now = std::time::Instant::now();
     use smithay::backend::renderer::element::AsRenderElements as _;
 
     struct Entry {
@@ -2316,6 +2943,8 @@ pub fn draw_windows_local_blur(
             >>::RenderElement,
         >,
         shadow: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
+        gpu_shadow: Option<crate::decor::GpuShadowSpec>,
+        gpu_border: Option<crate::decor::GpuBorderSpec>,
         outer: Rectangle<i32, smithay::utils::Logical>,
         margins: (i32, i32, i32, i32),
         outer_phys: Rectangle<i32, Physical>,
@@ -2391,29 +3020,35 @@ pub fn draw_windows_local_blur(
         let Some(frame) = client.frame.as_ref() else {
             continue;
         };
+        {
+            let mut rect = phys_rect(frame.outer(), scale);
+            if let Some(sh) = shadow_rect_logical(client, frame) {
+                rect = rect_union_phys(rect, phys_rect(sh, scale));
+            }
+            if damage_disjoint(state, inflate_phys(rect, 8)) {
+                continue;
+            }
+        }
         let is_focused = focused.as_ref() == Some(window);
         let (eff_radius, eff_opacity, eff_game) =
             crate::decor::effective_light(settings, client);
-        let mut content_radii = [eff_radius.max(0) as f32; 4];
-        let mut outer_radii = [eff_radius.max(0) as f32; 4];
-        if client.titlebar_visible && frame.bar.is_some() && settings.titlebar.attached {
-            content_radii[0] = settings.titlebar.bottom_radius.max(0) as f32;
-            content_radii[1] = settings.titlebar.bottom_radius.max(0) as f32;
-            outer_radii[0] = settings.titlebar.radius.max(0) as f32;
-            outer_radii[1] = settings.titlebar.radius.max(0) as f32;
-        }
+        let attached_bar =
+            client.titlebar_visible && frame.bar.is_some() && settings.titlebar.attached;
         let alpha = (if is_focused {
             settings.appearance.active_opacity
         } else {
             settings.appearance.inactive_opacity
         } * eff_opacity
-            * crate::state::open_animation_alpha(client, settings)
+            * crate::state::open_animation_alpha(client, settings, now)
+            * client.fs_since.map_or(1.0, |since| {
+                leaf_fade_factor(state, crate::anim_tree::Leaf::FadeIn, since, now)
+            })
             * transition_alpha(state.workspace_transition.as_ref(), client.tags))
         .clamp(0.0, 1.0);
-        let max_visual = crate::state::maximize_progress(client, settings)
+        let max_visual = crate::state::maximize_progress(client, settings, now)
             .map(|(_, rect)| rect);
         let visual = max_visual.or_else(|| {
-                let scale_factor = crate::state::open_animation_scale(client, settings);
+                let scale_factor = crate::state::open_animation_scale(client, settings, now);
                 (scale_factor < 0.999)
                     .then(|| scaled_center_outer(frame.content, frame.outer(), scale_factor))
             });
@@ -2423,8 +3058,12 @@ pub fn draw_windows_local_blur(
         if elements_started.elapsed() > std::time::Duration::from_millis(50) {
             tracing::warn!(elapsed = ?elements_started.elapsed(), "slow render_elements");
         }
-        let shadow = client.shadow.as_ref()
-        .and_then(|shadow| {
+        let gpu_shadow = crate::decor::gpu_shadow_spec(settings, client, is_focused);
+        let gpu_border = crate::decor::gpu_border_spec(settings, client, is_focused);
+        let shadow = if gpu_shadow.is_some() {
+            None
+        } else {
+            client.shadow.as_ref().and_then(|shadow| {
             MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
                 {
@@ -2446,7 +3085,8 @@ pub fn draw_windows_local_blur(
                 Kind::Unspecified,
             )
             .ok()
-        });
+            })
+        };
         let titlebar = client.frame.as_ref().and_then(|frame| {
             let (loc, size) = match frame.bar {
                 Some(bar) => match visual {
@@ -2496,9 +3136,14 @@ pub fn draw_windows_local_blur(
                 scale,
             )
         });
-        let border = client.border.as_ref().and_then(|border| {
-            border_element(renderer, visual.unwrap_or(frame.content), border, scale)
-        });
+        let border = if gpu_border.is_some() {
+            None
+        } else {
+            client
+                .border
+                .as_ref()
+                .and_then(|border| border_element(renderer, visual.unwrap_or(frame.content), border, scale))
+        };
         let outer = visual.map_or_else(
             || frame.outer(),
             |visual| transform_rect(frame.outer(), frame.content, visual),
@@ -2531,11 +3176,13 @@ pub fn draw_windows_local_blur(
         let content_phys = phys_rect(frame.content, scale);
         let visual_phys = visual.map(|rect| phys_rect(rect, scale));
         let mut natural_visual = false;
+        let mut plan_buffer_geo = content_phys.size;
         let content_transform = {
             let g = window.geometry();
             let a: Point<i32, Physical> = g.loc.to_physical_precise_round(scale);
             let b: Point<i32, Physical> = (g.loc + g.size).to_physical_precise_round(scale);
             let buffer_geo = Size::from(((b.x - a.x).max(1), (b.y - a.y).max(1)));
+            plan_buffer_geo = buffer_geo;
             let src_rect = if buffer_geo != content_phys.size
                 && buffer_geo.w > 0
                 && buffer_geo.h > 0
@@ -2547,10 +3194,8 @@ pub fn draw_windows_local_blur(
                 content_phys
             };
             natural_visual = (max_visual.is_some() && buffer_geo == content_phys.size)
-                || client
-                    .move_anim
-                    .as_ref()
-                    .is_some_and(|anim| buffer_geo == phys_rect(anim.to, scale).size);
+                || move_goal_rect(state, client)
+                    .is_some_and(|goal| buffer_geo == phys_rect(goal, scale).size);
             let dst_rect = visual_phys.unwrap_or(content_phys);
             // Interactive resize: natural buffer size, cropped by the
             // visible clip (Hyprland squish), blur fills the exposed edge.
@@ -2560,11 +3205,36 @@ pub fn draw_windows_local_blur(
                 (src_rect != dst_rect).then_some((src_rect, dst_rect))
             }
         };
+        let plan_margins = visible_margins(window, frame.content.size);
+        let plan = crate::window_frame::plan_window_frame(&crate::window_frame::FrameInput {
+            goal_outer: frame.outer(),
+            goal_content: frame.content,
+            current_outer: None,
+            current_content: visual,
+            popin: None,
+            buffer_size: plan_buffer_geo,
+            content_insets: plan_margins,
+            outer_margins: (0, 0, 0, 0),
+            scale,
+            outer_radii: [eff_radius.max(0) as f32; 4],
+            titlebar_radius: settings.titlebar.radius.max(0) as f32,
+            titlebar_bottom_radius: settings.titlebar.bottom_radius.max(0) as f32,
+            alpha,
+            stretch_allowed: true,
+            natural_visual,
+            titlebar_present: attached_bar,
+            titlebar_attached: settings.titlebar.attached,
+            border_present: client.border.is_some(),
+            border_includes_titlebar: settings.appearance.border_include_titlebar,
+            shadow_present: client.shadow.is_some(),
+        });
         entries.push(Entry {
             elements,
             shadow,
+            gpu_shadow,
+            gpu_border,
             outer,
-            margins: visible_margins(window, frame.content.size),
+            margins: plan_margins,
             content_phys,
             visual_phys,
             natural_visual,
@@ -2574,9 +3244,9 @@ pub fn draw_windows_local_blur(
             border,
             game: eff_game,
             outer_phys,
-            content_radii,
-            outer_radii,
-            alpha: alpha.clamp(0.0, 1.0),
+            content_radii: plan.content_radii,
+            outer_radii: plan.outer_radii,
+            alpha: plan.alpha,
             id: client.id,
             opaque,
         });
@@ -2595,6 +3265,9 @@ pub fn draw_windows_local_blur(
 
     let (mut bd_hits, mut bd_misses) = (0u32, 0u32);
     for entry in &entries {
+        if entry.alpha <= 0.001 {
+            continue;
+        }
         // Clamp the capture to the target: maximized/fullscreen outers
         // extend past the target (border/shadow), and capture_into
         // rejects out-of-bounds regions, which silently disabled blur
@@ -2609,8 +3282,44 @@ pub fn draw_windows_local_blur(
             || (entry.opaque && entry.alpha > 0.999)
         {
             None
-        } else if let Some(wallpaper) = wallpaper_blur {
-            Some((wallpaper.clone(), false, entry.outer_phys, false))
+        } else if let Some(wallpaper) = wallpaper_blur.as_deref_mut() {
+            // Xray: capture from the sharp below-windows snapshot
+            // (shell wallpaper stack) and blur per entry. No cache:
+            // the snapshot itself is refreshed every present, and a
+            // cache keyed on window commits would freeze animated
+            // wallpapers (layer commits don't bump backdrop_version).
+            let capture_rect = clamped.unwrap();
+            let capture_format = wallpaper.format().unwrap_or(Fourcc::Abgr8888);
+            let capture_size: smithay::utils::Size<i32, Buffer> =
+                (capture_rect.size.w, capture_rect.size.h).into();
+            match renderer.create_buffer(capture_format, capture_size) {
+                Ok(capture) => match capture_target_region_deadline(
+                    renderer,
+                    wallpaper,
+                    &capture,
+                    (capture_rect.loc.x, capture_rect.loc.y).into(),
+                    std::time::Duration::from_millis(2),
+                ) {
+                    Ok(()) => match blur.render(renderer, &capture, options) {
+                        Ok((output, sync)) => {
+                            wait_sync(renderer, &sync);
+                            Some((output, true, capture_rect, true))
+                        }
+                        Err(err) => {
+                            tracing::warn!(?err, "xray backdrop blur failed");
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(?err, "xray backdrop capture failed");
+                        None
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(?err, "xray backdrop texture allocation failed");
+                    None
+                }
+            }
         } else {
             // Capture the full outer rect; the draw splits it into a
             // full-width top band (titlebar arc at the outer corners)
@@ -2747,7 +3456,14 @@ pub fn draw_windows_local_blur(
             }
         };
         frame.set_content_alpha(entry.alpha);
-        if let Some(shadow) = &entry.shadow {
+        if let Some(spec) = &entry.gpu_shadow {
+            let sil = if spec.attached {
+                entry.outer_phys
+            } else {
+                entry.visual_phys.unwrap_or(entry.content_phys)
+            };
+            draw_gpu_shadow(&mut frame, spec, sil, scale, entry.alpha)?;
+        } else if let Some(shadow) = &entry.shadow {
             draw_element_scaled(
                 &mut frame,
                 shadow,
@@ -2935,7 +3651,14 @@ pub fn draw_windows_local_blur(
         if let Some(titlebar) = &entry.titlebar {
             draw_element(&mut frame, titlebar, &full, scale, None)?;
         }
-        if let Some(border) = &entry.border {
+        if let Some(spec) = &entry.gpu_border {
+            let dst = if spec.include_titlebar {
+                entry.outer_phys
+            } else {
+                entry.visual_phys.unwrap_or(entry.content_phys)
+            };
+            draw_gpu_border(&mut frame, spec, dst, scale, entry.alpha)?;
+        } else if let Some(border) = &entry.border {
             draw_element(&mut frame, border, &full, scale, None)?;
         }
         // Popups render last within the window: above its own chrome.
@@ -3395,12 +4118,11 @@ fn layer_rule_flags(
 /// cached per surface by element commit. Surfaces with no buffer yet
 /// are skipped, and fully opaque surfaces skip the patch entirely.
 ///
-/// `_wallpaper_blur` is intentionally ignored: layer Glass always
-/// samples the composed scene beneath the surface (like window blur
-/// with `xray=false`), even when `blur_layer_xray` is set in settings.
-/// Callers still pass the precomputed blurred wallpaper; honouring
-/// that setting here would make shell panels blur the wallpaper
-/// instead of the window/desktop content actually beneath them.
+/// `wallpaper_blur` (xray) is a sharp snapshot (callers take it
+/// after the bands below this one); region copies then sample the
+/// shell wallpaper stack instead of the live target, so windows and
+/// higher layers never leak into a layer's frost. Without it, layer
+/// Glass samples the composed scene beneath the surface.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_layers(
     renderer: &mut copland::vulkan::NativeRenderer,
@@ -3408,7 +4130,7 @@ pub fn draw_layers(
     state: &mut Kitwm,
     output: &smithay::output::Output,
     band: smithay::wayland::shell::wlr_layer::Layer,
-    _wallpaper_blur: Option<&copland::vulkan::VulkanTexture>,
+    mut wallpaper_blur: Option<&mut copland::vulkan::VulkanTexture>,
     blur: &mut copland::vulkan::NativeBlur,
 ) -> anyhow::Result<()> {
     use smithay::backend::renderer::element::AsRenderElements as _;
@@ -3424,6 +4146,7 @@ pub fn draw_layers(
         noise: state.settings.effects.blur_noise,
         noise_mono: state.settings.effects.blur_noise_mono,
     };
+    let layer_now = std::time::Instant::now();
     let blur_layers = state.settings.effects.blur_layers;
     let blur_key = (
         state.settings.effects.blur_passes,
@@ -3438,6 +4161,7 @@ pub fn draw_layers(
         rect: Rectangle<i32, Physical>,
         namespace: String,
         id: smithay::reexports::wayland_server::backend::ObjectId,
+        fade_alpha: f32,
         opaque: bool,
         surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
         region_desc: String,
@@ -3475,6 +4199,9 @@ pub fn draw_layers(
                 loc,
                 Size::<i32, Physical>::from(((end.x - loc.x).max(1), (end.y - loc.y).max(1))),
             );
+            if damage_disjoint(state, inflate_phys(rect, 2)) {
+                continue;
+            }
             let (root_opaque, region_desc, elements_cover) = if blur_layers {
             let (root_opaque, _single_rect, region_desc) =
                 layer_root_opaque(layer.wl_surface(), geo.size);
@@ -3505,7 +4232,18 @@ pub fn draw_layers(
             } else {
                 (false, String::new(), false)
             };
+            let fade_since = *state
+                .layer_seen_at
+                .entry(layer.wl_surface().id())
+                .or_insert(layer_now);
+            let fade_alpha = leaf_fade_factor(
+                state,
+                crate::anim_tree::Leaf::FadeLayersIn,
+                fade_since,
+                layer_now,
+            );
             entries.push(Entry {
+                fade_alpha,
                 elements,
                 rect,
                 namespace: if blur_layers || crate::state::Kitwm::zdebug() {
@@ -3562,6 +4300,15 @@ pub fn draw_layers(
             state.zdebug_draw_sigs.insert(key, sig);
         }
     }
+    if band == smithay::wayland::shell::wlr_layer::Layer::Background {
+        let alive: std::collections::HashSet<
+            smithay::reexports::wayland_server::backend::ObjectId,
+        > = layer_map_for_output(output)
+            .layers()
+            .map(|layer| layer.wl_surface().id())
+            .collect();
+        state.layer_seen_at.retain(|id, _| alive.contains(id));
+    }
     if let Err(err) = renderer.wait_for_uploads() {
         tracing::trace!(?err, "texture uploads pending; continuing frame");
     }
@@ -3589,7 +4336,9 @@ pub fn draw_layers(
             }
         };
         for entry in &entries {
+            frame.set_content_alpha(entry.fade_alpha);
             draw_surface(&mut frame, entry)?;
+            frame.set_content_alpha(1.0);
         }
         let sync = frame.finish()?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
@@ -3637,7 +4386,18 @@ pub fn draw_layers(
                 }
             }
         }
-        state.genie.is_some().hash(&mut hasher);
+        match &state.genie {
+            Some(genie) => {
+                let t = genie.frame_transform(std::time::Instant::now());
+                t.as_ref().map_or(1u64, |t| {
+                    ((t.rect.0 * 16.0) as i64)
+                        .wrapping_add(((t.rect.1 * 16.0) as i64) << 21)
+                        .wrapping_add(((t.warp_progress * 4096.0) as i64) << 42)
+                        .wrapping_add(2) as u64
+                }).hash(&mut hasher);
+            }
+            None => 0u64.hash(&mut hasher),
+        }
         state.pending_maximize.is_some().hash(&mut hasher);
         state.workspace_transition.is_some().hash(&mut hasher);
         state.overview.is_some().hash(&mut hasher);
@@ -3831,6 +4591,7 @@ pub fn draw_layers(
         // Surface-local rect the mask texture covers (its alpha bbox,
         // padded; the full surface rect for fallback masks).
         mask_bbox: Rectangle<i32, Physical>,
+        alpha: f32,
         program: &std::sync::Arc<copland::vulkan::Program>,
     ) {
         use smithay::backend::renderer::gles::{Uniform, UniformValue};
@@ -3883,7 +4644,7 @@ pub fn draw_layers(
                         / mh,
                 ),
             ),
-            Uniform::new("alpha", UniformValue::_1f(1.0)),
+            Uniform::new("alpha", UniformValue::_1f(alpha)),
         ];
         MASK_TEXTURES.with(|cell| {
             let mut textures = cell.borrow_mut();
@@ -3945,10 +4706,13 @@ pub fn draw_layers(
                     mask_info
                         .bbox
                         .unwrap_or_else(|| Rectangle::from_size(entry.rect.size)),
+                    entry.fade_alpha,
                     program,
                 );
             }
+            frame.set_content_alpha(entry.fade_alpha);
             draw_surface(&mut frame, entry)?;
+            frame.set_content_alpha(1.0);
         }
         let _sync = frame.finish()?;
         return Ok(());
@@ -3967,10 +4731,12 @@ pub fn draw_layers(
                 let started = std::time::Instant::now();
                 // One capture serves both the sharp replacement mix
                 // and the blur input (the blur job only reads it).
+                let source: &mut copland::vulkan::VulkanTexture =
+                    wallpaper_blur.as_deref_mut().unwrap_or(target);
                 let captured = match renderer.create_buffer(capture_format, capture_size) {
                     Ok(sharp) => match capture_target_region_deadline(
                         renderer,
-                        target,
+                        source,
                         &sharp,
                         (capture.loc.x, capture.loc.y).into(),
                         std::time::Duration::from_millis(2),
@@ -4050,10 +4816,13 @@ pub fn draw_layers(
                 &info.texture,
                 info.bbox
                     .unwrap_or_else(|| Rectangle::from_size(entry.rect.size)),
+                entry.fade_alpha,
                 program,
             );
         }
-        draw_surface(&mut frame, entry)?;
+        frame.set_content_alpha(entry.fade_alpha);
+            draw_surface(&mut frame, entry)?;
+            frame.set_content_alpha(1.0);
         let _sync = frame.finish()?;
     }
     if crate::state::Kitwm::zdebug() {
@@ -4099,7 +4868,10 @@ pub fn draw_closing(
             let Some(started) = client.closing_since else {
                 continue;
             };
-            let t = started.elapsed().as_secs_f64() * 1000.0 / close_ms;
+            // Expiry must cover the longer of shrink/fade: fade_out
+            // can outlast close_ms and previously popped mid-fade.
+            let ghost_ms = close_ms.max(if fade_ms > 0 { fade_ms as f64 } else { 0.0 });
+            let t = started.elapsed().as_secs_f64() * 1000.0 / ghost_ms;
             if t >= 1.0 {
                 finished.push(client.window.clone());
                 continue;
@@ -4208,9 +4980,9 @@ pub fn draw_closing(
                 let content_logical = client_ref
                     .and_then(|c| c.frame.as_ref().map(|f| f.content))
                     .unwrap_or(frame_outer);
-                let backdrop_draw: Option<(
-                    copland::vulkan::VulkanTexture,
-                    Rectangle<i32, Physical>,
+                let backdrop_pair: Option<(
+                    (copland::vulkan::VulkanTexture, Rectangle<i32, Physical>),
+                    Option<copland::vulkan::VulkanTexture>,
                 )> = if state.settings.effects.blur_enabled {
                     outer_phys.intersection(target_rect).and_then(|clamped| {
                         let mut capture = renderer
@@ -4227,6 +4999,59 @@ pub fn draw_closing(
                             (clamped.loc.x, clamped.loc.y).into(),
                         )
                         .ok()?;
+                        let dest = Rectangle::new(
+                            (
+                                clamped.loc.x - outer_phys.loc.x,
+                                clamped.loc.y - outer_phys.loc.y,
+                            )
+                                .into(),
+                            clamped.size,
+                        );
+                        // Sharp outer-size copy for live per-frame
+                        // re-blur at the shrinking dest size. Failure
+                        // just falls back to the baked-blur snapshot.
+                        let sharp_outer = (|| {
+                            let mut outer_tex = renderer
+                                .create_buffer(
+                                    capture_format,
+                                    Size::<i32, Buffer>::from((
+                                        outer_phys.size.w.max(1),
+                                        outer_phys.size.h.max(1),
+                                    )),
+                                )
+                                .ok()?;
+                            let render_size: smithay::utils::Size<i32, Physical> =
+                                (outer_phys.size.w.max(1), outer_phys.size.h.max(1)).into();
+                            let mut fb = renderer.bind(&mut outer_tex).ok()?;
+                            let mut frame = renderer
+                                .render(
+                                    &mut fb,
+                                    render_size,
+                                    smithay::utils::Transform::Normal,
+                                )
+                                .ok()?;
+                            let full = [Rectangle::from_size(render_size)];
+                            frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
+                            let src = Rectangle::<f64, Buffer>::from_size((
+                                f64::from(capture.width),
+                                f64::from(capture.height),
+                            )
+                            .into());
+                            frame
+                                .render_texture_from_to(
+                                    &capture,
+                                    src,
+                                    dest,
+                                    &full,
+                                    &[],
+                                    smithay::utils::Transform::Normal,
+                                    1.0,
+                                )
+                                .ok()?;
+                            let sync = frame.finish().ok()?;
+                            wait_sync(renderer, &sync);
+                            Some(outer_tex)
+                        })();
                         let options = copland::vulkan::BlurOptions {
                             passes: state.settings.effects.blur_passes,
                             offset: state.settings.effects.blur_radius,
@@ -4236,18 +5061,14 @@ pub fn draw_closing(
                         };
                         let (output, sync) = blur.render(renderer, &capture, options).ok()?;
                         wait_sync(renderer, &sync);
-                        let dest = Rectangle::new(
-                            (
-                                clamped.loc.x - outer_phys.loc.x,
-                                clamped.loc.y - outer_phys.loc.y,
-                            )
-                                .into(),
-                            clamped.size,
-                        );
-                        Some((output, dest))
+                        Some(((output, dest), sharp_outer))
                     })
                 } else {
                     None
+                };
+                let (backdrop_draw, backdrop_sharp) = match backdrop_pair {
+                    Some((draw, sharp)) => (Some(draw), sharp),
+                    None => (None, None),
                 };
                 let shadow_element = client_ref
                     .and_then(|client| client.shadow.as_ref())
@@ -4333,7 +5154,9 @@ pub fn draw_closing(
                     };
                     let capture_full = [Rectangle::from_size(render_size)];
                     frame.clear([0.0, 0.0, 0.0, 0.0].into(), &capture_full)?;
-                    if let Some((backdrop_tex, dest)) = &backdrop_draw {
+                    if let Some((backdrop_tex, dest)) =
+                        backdrop_draw.as_ref().filter(|_| backdrop_sharp.is_none())
+                    {
                         let source = Rectangle::<f64, Buffer>::from_size((
                             f64::from(backdrop_tex.width),
                             f64::from(backdrop_tex.height),
@@ -4368,6 +5191,11 @@ pub fn draw_closing(
                     state
                         .closing_snapshots
                         .push((ghost.window.clone(), texture));
+                    if let Some(sharp) = backdrop_sharp {
+                        state
+                            .closing_backdrops
+                            .push((ghost.window.clone(), sharp));
+                    }
                     captured = true;
                 }
             }
@@ -4419,6 +5247,59 @@ pub fn draw_closing(
         let source = Rectangle::<f64, Buffer>::from_size(
             (f64::from(snapshot.width), f64::from(snapshot.height)).into(),
         );
+        // Live pre-blur at dest size (Hyprland windowsOut): copy the
+        // sharp backdrop scaled into a dest-size texture, blur that
+        // (constant screen-space radius while shrinking), draw it
+        // under the content snapshot at sqrt(alpha).
+        let live_blurred = (|| -> Option<copland::vulkan::VulkanTexture> {
+            let (_, sharp) = state
+                .closing_backdrops
+                .iter()
+                .find(|(window, _)| window == &ghost.window)?;
+            let format = target.format().unwrap_or(Fourcc::Abgr8888);
+            let dest_size: smithay::utils::Size<i32, Buffer> =
+                (dw.max(1), dh.max(1)).into();
+            let mut sharp_dest = renderer.create_buffer(format, dest_size).ok()?;
+            {
+                let render_size: smithay::utils::Size<i32, Physical> =
+                    (dw.max(1), dh.max(1)).into();
+                let mut fb = renderer.bind(&mut sharp_dest).ok()?;
+                let mut frame = renderer
+                    .render(&mut fb, render_size, smithay::utils::Transform::Normal)
+                    .ok()?;
+                let full = [Rectangle::from_size(render_size)];
+                frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
+                let src = Rectangle::<f64, Buffer>::from_size((
+                    f64::from(sharp.width),
+                    f64::from(sharp.height),
+                )
+                .into());
+                let dst = Rectangle::<i32, Physical>::from_size(render_size);
+                frame
+                    .render_texture_from_to(
+                        sharp,
+                        src,
+                        dst,
+                        &full,
+                        &[],
+                        smithay::utils::Transform::Normal,
+                        1.0,
+                    )
+                    .ok()?;
+                let sync = frame.finish().ok()?;
+                wait_sync(renderer, &sync);
+            }
+            let options = copland::vulkan::BlurOptions {
+                passes: state.settings.effects.blur_passes,
+                offset: state.settings.effects.blur_radius,
+                downsample: state.settings.effects.blur_downsample,
+                noise: state.settings.effects.blur_noise,
+                noise_mono: state.settings.effects.blur_noise_mono,
+            };
+            let (output, sync) = blur.render(renderer, &sharp_dest, options).ok()?;
+            wait_sync(renderer, &sync);
+            Some(output)
+        })();
         let mut framebuffer = renderer.bind(target)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
         let mut frame = loop {
@@ -4430,6 +5311,22 @@ pub fn draw_closing(
                 Err(err) => return Err(err.into()),
             }
         };
+        if let Some(blurred) = &live_blurred {
+            let bsrc = Rectangle::<f64, Buffer>::from_size((
+                f64::from(blurred.width),
+                f64::from(blurred.height),
+            )
+            .into());
+            frame.render_texture_from_to(
+                blurred,
+                bsrc,
+                dest,
+                &full,
+                &[],
+                smithay::utils::Transform::Normal,
+                alpha.sqrt(),
+            )?;
+        }
         frame.render_texture_from_to(
             &snapshot,
             source,
@@ -4452,13 +5349,22 @@ pub fn draw_maximize(
     state: &mut Kitwm,
     _scale: f64,
 ) -> anyhow::Result<()> {
+    let now = std::time::Instant::now();
     if state.settings.effects.maximize_ms == 0 {
+        // Never strand a maximize anim: content/titlebar draws skip
+        // clients with a live anim, so a runtime-disable would hide
+        // the window permanently.
+        for view in &mut state.views {
+            for client in &mut view.clients {
+                client.maximize_anim = None;
+            }
+        }
         return Ok(());
     }
     for view in &mut state.views {
         for client in &mut view.clients {
             if client.maximize_anim.is_some()
-                && crate::state::maximize_progress(client, &state.settings).is_none()
+                && crate::state::maximize_progress(client, &state.settings, now).is_none()
             {
                 client.maximize_anim = None;
             }
