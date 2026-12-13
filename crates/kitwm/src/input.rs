@@ -760,6 +760,15 @@ impl Kitwm {
                     return;
                 }
 
+                if ButtonState::Pressed == button_state {
+                    // A click while Super is held means Super is being
+                    // used as a modifier (Super+click moves/resizes),
+                    // never a lone tap: cancel the pending launcher so
+                    // the drag does not also open it.
+                    if let Some((_, other)) = self.super_tap.as_mut() {
+                        *other = true;
+                    }
+                }
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
                     let position = self.pointer_location;
                     if self.config_error.as_ref().is_some_and(|overlay| {

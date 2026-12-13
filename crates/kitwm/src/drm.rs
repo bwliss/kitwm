@@ -689,8 +689,16 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
 
     // Zero-copy GBM present (probed; falls back to readback above).
     let readback_target = target.clone();
-    let mut clean_scene: Option<VulkanTexture> =
-        renderer.create_exact_frame_target(Fourcc::Argb8888, size).ok();
+    // Cursor-only replay is opt-in (KIT_CURSOR_ONLY). Sampling the GBM
+    // scanout target into a scratch texture fails (the imported scanout
+    // image is not a valid sample source), so the copy only runs when
+    // the replay path that needs it is enabled.
+    let cursor_only_enabled = std::env::var_os("KIT_CURSOR_ONLY").is_some();
+    let mut clean_scene: Option<VulkanTexture> = if cursor_only_enabled {
+        renderer.create_exact_frame_target(Fourcc::Argb8888, size).ok()
+    } else {
+        None
+    };
     let mut gbm_present = try_gbm_present(&card, &mut renderer, width, height);
 
     // The path backend does not enumerate devices on its own; add every evdev
@@ -700,7 +708,6 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
     // (device, is_touchpad)
     let mut libinput_devices: Vec<(smithay::reexports::input::Device, bool)> = Vec::new();
     let mut applied_accel: Option<(bool, f64, f64)> = None;
-    let cursor_only_enabled = std::env::var_os("KIT_CURSOR_ONLY").is_some();
     let mut added = 0usize;
     if let Ok(entries) = std::fs::read_dir("/dev/input") {
         let mut paths: Vec<_> = entries
@@ -1069,16 +1076,12 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 None,
                 &mut blur,
             )?;
-            let mut xray_bg: Option<(
+            let mut xray_wall: Option<(
                 copland::vulkan::VulkanTexture,
                 copland::vulkan::VulkanTexture,
             )> = None;
-            let mut xray_full: Option<(
-                copland::vulkan::VulkanTexture,
-                copland::vulkan::VulkanTexture,
-            )> = None;
-            if layer_blur && layer_xray {
-                xray_bg = crate::scene::refresh_xray_blur(
+            if blur_xray || (layer_blur && layer_xray) {
+                xray_wall = crate::scene::refresh_xray_blur(
                     &mut renderer,
                     &mut target,
                     state,
@@ -1092,18 +1095,9 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 state,
                 &output,
                 smithay::wayland::shell::wlr_layer::Layer::Bottom,
-                xray_bg.as_ref(),
+                xray_wall.as_ref(),
                 &mut blur,
             )?;
-            if blur_xray || (layer_blur && layer_xray) {
-                xray_full = crate::scene::refresh_xray_blur(
-                    &mut renderer,
-                    &mut target,
-                    state,
-                    &mut blur,
-                    crate::scene::XrayCut::BackgroundAndBottom,
-                );
-            }
             ph_layers_lo = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
             if state.settings.effects.blur_enabled {
@@ -1111,7 +1105,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                     &mut renderer,
                     &mut target,
                     state,
-                    xray_full.as_ref(),
+                    xray_wall.as_ref(),
                     &mut blur,
                     scale,
                 )?;
@@ -1145,7 +1139,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                     state,
                     &output,
                     band,
-                    xray_full.as_ref(),
+                    xray_wall.as_ref(),
                     &mut blur,
                 )?;
             }

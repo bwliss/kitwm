@@ -260,6 +260,9 @@ pub struct Kitwm {
             copland::vulkan::VulkanTexture,
         ),
     >,
+    /// Last time the shared xray wallpaper blur was rebuilt. Xray is a
+    /// static frost refreshed on a 10s cadence, never per frame.
+    pub xray_refreshed_at: Option<std::time::Instant>,
     /// Per-window blurred-backdrop cache for `draw_windows_local_blur`:
     /// client id -> (version, clamped rect, blur options, texture).
     /// Capturing + blurring per window on every present cost
@@ -775,6 +778,7 @@ impl Kitwm {
             xray_epoch_full: 0,
             xray_blur_bg: None,
             xray_blur_full: None,
+            xray_refreshed_at: None,
             backdrop_cache: std::collections::HashMap::new(),
             layer_backdrop_version: 0,
             layer_seen_at: std::collections::HashMap::new(),
@@ -1773,6 +1777,13 @@ impl Kitwm {
                         grouped.len() - 1
                     }
                 };
+                // Linear only. Consumers (OBS, the portal's GL) import
+                // these buffers directly; a tiled NVIDIA modifier
+                // negotiates fine but renders black in OBS's program
+                // canvas while its linear preview works.
+                if format.modifier != smithay::backend::allocator::Modifier::Linear {
+                    continue;
+                }
                 let entry = &mut grouped[idx];
                 if !entry.1.contains(&format.modifier) {
                     entry.1.push(format.modifier);

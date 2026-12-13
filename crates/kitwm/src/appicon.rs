@@ -83,6 +83,17 @@ fn search_icon_root(root: &Path, name: &str, preferred: &[String]) -> Option<Pat
             }
         }
     }
+    // No configured/GTK theme hit in this root: try the themes the user
+    // actually has here before falling back to hicolor. Local roots are
+    // searched before system roots, so a user-installed theme wins over
+    // the system hicolor copy without needing to be named in config.
+    for entry in &entries {
+        if entry != "hicolor" && !preferred.iter().any(|p| entry.starts_with(p.as_str())) {
+            if let Some(hit) = search_theme_dir(&root.join(entry), name) {
+                return Some(hit);
+            }
+        }
+    }
     search_theme_dir(&root.join("hicolor"), name)
 }
 
@@ -105,6 +116,22 @@ fn data_dirs() -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// `IconTheme` from kdeglobals, if any.
+fn kde_icon_theme() -> Option<String> {
+    let path = home_dir().join(".config/kdeglobals");
+    let content = std::fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        let (key, value) = line.split_once('=')?;
+        if key.trim() == "Theme" {
+            let value = value.trim().trim_matches('"');
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// `gtk-icon-theme-name` from the GTK settings.ini files, if any.
@@ -310,6 +337,11 @@ pub fn resolve(app_id: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>> {
     if let Some(gtk_theme) = gtk_icon_theme() {
         if !prefs.iter().any(|p| p == &gtk_theme) {
             prefs.push(gtk_theme);
+        }
+    }
+    if let Some(kde_theme) = kde_icon_theme() {
+        if !prefs.iter().any(|p| p == &kde_theme) {
+            prefs.push(kde_theme);
         }
     }
     let path = icon_path_for_name(&icon_name, &prefs)?;

@@ -2164,6 +2164,24 @@ impl Bar {
                 };
                 let icon: &crate::appicon::DecodedIcon =
                     filtered.as_deref().unwrap_or_else(|| icon_arc.as_ref());
+                // Accent tint behind the icon, matching the letter
+                // badge: the resolved artwork sits on the same soft
+                // accent chip instead of the bare bar.
+                let tint = style.buttons[MAXIMIZE].color;
+                fill_rounded(
+                    &mut pixels,
+                    stride,
+                    (
+                        shadow_pad + icon_x,
+                        icon_y,
+                        shadow_pad + icon_x + icon_size,
+                        icon_y + icon_size,
+                    ),
+                    icon_size as f32,
+                    icon_size as f32,
+                    [style.icon_radius as f32; 4],
+                    [tint[0], tint[1], tint[2], 0.18 * dim],
+                );
                 let iw = icon.w.max(1) as f32;
                 let ih = icon.h.max(1) as f32;
                 let dst = icon_size as f32;

@@ -888,6 +888,38 @@ pub fn draw(
                 Err(err) => return Err(err).context("starting the genie frame"),
             }
         };
+        // Keep the window's shadow through the flight: GPU-shadow
+        // windows have no CPU decoration baked into the snapshot, so
+        // without this the shadow popped out the instant the fold
+        // started. Drawn at the animated silhouette and faded with
+        // the same tail alpha, it shrinks into the dock with the
+        // sheet instead of vanishing.
+        if let Some(spec) = state
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| client.window == animation.window)
+            .and_then(|client| {
+                crate::decor::gpu_shadow_spec(
+                    &state.settings,
+                    client,
+                    state.focused.as_ref() == Some(&animation.window),
+                )
+            })
+        {
+            let rect = transform.rect;
+            let sil = Rectangle::new(
+                (rect.0.round() as i32, rect.1.round() as i32).into(),
+                (
+                    (rect.2.round() as i32).max(1),
+                    (rect.3.round() as i32).max(1),
+                )
+                    .into(),
+            );
+            if let Err(err) = crate::scene::draw_gpu_shadow(&mut frame, &spec, sil, scale, alpha) {
+                tracing::warn!(?err, "genie shadow draw failed; skipping");
+            }
+        }
         frame
             .draw_mesh_texture(
                 &snapshot,

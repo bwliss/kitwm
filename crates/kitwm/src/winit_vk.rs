@@ -632,16 +632,12 @@ impl VulkanNested {
                 None,
                 &mut self.blur,
             )?;
-            let mut xray_bg: Option<(
+            let mut xray_wall: Option<(
                 copland::vulkan::VulkanTexture,
                 copland::vulkan::VulkanTexture,
             )> = None;
-            let mut xray_full: Option<(
-                copland::vulkan::VulkanTexture,
-                copland::vulkan::VulkanTexture,
-            )> = None;
-            if layer_blur && layer_xray {
-                xray_bg = crate::scene::refresh_xray_blur(
+            if xray || (layer_blur && layer_xray) {
+                xray_wall = crate::scene::refresh_xray_blur(
                     &mut self.renderer,
                     target,
                     state,
@@ -655,18 +651,9 @@ impl VulkanNested {
                 state,
                 _output,
                 smithay::wayland::shell::wlr_layer::Layer::Bottom,
-                xray_bg.as_ref(),
+                xray_wall.as_ref(),
                 &mut self.blur,
             )?;
-            if xray || (layer_blur && layer_xray) {
-                xray_full = crate::scene::refresh_xray_blur(
-                    &mut self.renderer,
-                    target,
-                    state,
-                    &mut self.blur,
-                    crate::scene::XrayCut::BackgroundAndBottom,
-                );
-            }
             layers_ms = frame_start.elapsed().as_millis();
             let phase = std::time::Instant::now();
             if state.settings.effects.blur_enabled {
@@ -674,7 +661,7 @@ impl VulkanNested {
                     &mut self.renderer,
                     target,
                     state,
-                    xray_full.as_ref(),
+                    xray_wall.as_ref(),
                     &mut self.blur,
                     scale,
                 )?;
@@ -710,7 +697,7 @@ impl VulkanNested {
                     state,
                     _output,
                     band,
-                    xray_full.as_ref(),
+                    xray_wall.as_ref(),
                     &mut self.blur,
                 )?;
             }

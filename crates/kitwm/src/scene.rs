@@ -2576,7 +2576,7 @@ pub fn snapshot_xray_source<'a>(
 /// rect expanded by the blur support, silhouette + hole (single
 /// rect; GPU path is only taken when client margins are zero so
 /// the hole is exact) in dst-local physical pixels.
-fn draw_gpu_shadow(
+pub(crate) fn draw_gpu_shadow(
     frame: &mut copland::vulkan::NativeFrame<'_>,
     spec: &crate::decor::GpuShadowSpec,
     sil: Rectangle<i32, Physical>,
@@ -2687,8 +2687,15 @@ pub fn refresh_xray_blur(
     target: &mut copland::vulkan::VulkanTexture,
     state: &mut Kitwm,
     blur: &mut copland::vulkan::NativeBlur,
-    cut: XrayCut,
+    _cut: XrayCut,
 ) -> Option<(copland::vulkan::VulkanTexture, copland::vulkan::VulkanTexture)> {
+    // Xray means "the wallpaper only": the snapshot is taken after the
+    // Background band and nothing else, so desktop widgets (Bottom)
+    // never leak into window or glass frost. The blur is static —
+    // rebuilt at most once every ten seconds — so a frozen wallpaper
+    // costs nothing per frame and animated wallpaper content does not
+    // churn the GPU.
+    const REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
     let key = {
         let fx = &state.settings.effects;
         (
@@ -2699,30 +2706,19 @@ pub fn refresh_xray_blur(
             fx.blur_noise_mono,
         )
     };
-    let epoch = match cut {
-        XrayCut::BackgroundOnly => state.xray_epoch_bg,
-        XrayCut::BackgroundAndBottom => state.xray_epoch_full,
-    };
-    if let Some((cached_epoch, cached_key, blurred, sharp)) = match cut {
-        XrayCut::BackgroundOnly => state.xray_blur_bg.as_ref(),
-        XrayCut::BackgroundAndBottom => state.xray_blur_full.as_ref(),
-    } {
-        if *cached_epoch == epoch && *cached_key == key {
+    let due = state
+        .xray_refreshed_at
+        .is_none_or(|at| at.elapsed() >= REFRESH);
+    if let Some((_, cached_key, blurred, sharp)) = state.xray_blur_bg.as_ref() {
+        let size_ok = blurred.width == target.width && blurred.height == target.height;
+        if !due && *cached_key == key && size_ok {
             return Some((blurred.clone(), sharp.clone()));
         }
     }
-    // Refresh: snapshot the current target into the persistent sharp
-    // texture (reused across refreshes), blur it once, keep both.
-    let mut sharp_holder = match cut {
-        XrayCut::BackgroundOnly => state
-            .xray_blur_bg
-            .as_ref()
-            .map(|(_, _, _, sharp)| sharp.clone()),
-        XrayCut::BackgroundAndBottom => state
-            .xray_blur_full
-            .as_ref()
-            .map(|(_, _, _, sharp)| sharp.clone()),
-    };
+    let mut sharp_holder = state
+        .xray_blur_bg
+        .as_ref()
+        .map(|(_, _, _, sharp)| sharp.clone());
     let sharp = snapshot_xray_source(renderer, target, &mut sharp_holder)?.clone();
     let fx = &state.settings.effects;
     let options = copland::vulkan::BlurOptions {
@@ -2733,11 +2729,9 @@ pub fn refresh_xray_blur(
         noise_mono: fx.blur_noise_mono,
     };
     let (blurred, _sync) = blur.render(renderer, &sharp, options).ok()?;
-    let slot = match cut {
-        XrayCut::BackgroundOnly => &mut state.xray_blur_bg,
-        XrayCut::BackgroundAndBottom => &mut state.xray_blur_full,
-    };
-    *slot = Some((epoch, key, blurred.clone(), sharp.clone()));
+    state.xray_blur_bg = Some((0, key, blurred.clone(), sharp.clone()));
+    state.xray_blur_full = None;
+    state.xray_refreshed_at = Some(std::time::Instant::now());
     Some((blurred, sharp))
 }
 
@@ -3289,35 +3283,14 @@ pub fn draw_windows_local_blur(
                 )
                     .into(),
             );
-            // The frost must respect the window silhouette. Corner
-            // radii on the frame do not shape texture quads without a
-            // live texture clip (the sentinel path rides on the
-            // default clip), so the patch printed as SQUARE pieces
-            // peeking past the bar's rounded corners — the square
-            // titlebar halo, visible only with blur on. One shader
-            // clip over the outer rect rounds both pieces exactly
-            // like the content draw below; the cost is push
-            // constants.
-            let clip_w = patch_dest.size.w as f32;
-            let clip_h = patch_dest.size.h as f32;
-            let clip_matrix = |dst: Rectangle<i32, Physical>| -> [[f32; 4]; 3] {
-                let off_x = (patch_dest.loc.x - dst.loc.x) as f32;
-                let off_y = (patch_dest.loc.y - dst.loc.y) as f32;
-                [
-                    [dst.size.w as f32 / clip_w, 0.0, 0.0, 2.0],
-                    [0.0, dst.size.h as f32 / clip_h, 0.0, 0.0],
-                    [-off_x / clip_w, -off_y / clip_h, 1.0, 0.0],
-                ]
-            };
-            let clip_radii = entry.outer_radii.map(|r| r * draw_scale as f32);
-            frame.set_corner_radii([0.0; 4]);
-            frame.set_texture_clip(Some(copland::vulkan::TextureClip {
-                matrix: clip_matrix(main_dest),
-                radius: clip_radii,
-                size: [clip_w, clip_h],
-                scale: 1.0,
-                enabled: 1.0,
-            }));
+            // Both pieces share the silhouette's radii. The main
+            // piece starts at the same top edge as the band, so
+            // leaving its top corners square left frost visible
+            // outside the band's rounded arc — the square titlebar
+            // halo. Round both; the band's quota is already covered.
+            let radii_main = entry.outer_radii;
+            frame.set_texture_clip(None);
+            frame.set_corner_radii(radii_main.map(|r| r * draw_scale as f32));
             frame.render_texture_from_to(
                 texture,
                 main_src,
@@ -3349,13 +3322,12 @@ pub fn draw_windows_local_blur(
                     )
                         .into(),
                 );
-                frame.set_texture_clip(Some(copland::vulkan::TextureClip {
-                    matrix: clip_matrix(band_dest),
-                    radius: clip_radii,
-                    size: [clip_w, clip_h],
-                    scale: 1.0,
-                    enabled: 1.0,
-                }));
+                frame.set_corner_radii([
+                    entry.outer_radii[0] * draw_scale as f32,
+                    entry.outer_radii[1] * draw_scale as f32,
+                    0.0,
+                    0.0,
+                ]);
                 frame.render_texture_from_to(
                     texture,
                     band_src,
@@ -3366,7 +3338,6 @@ pub fn draw_windows_local_blur(
                     1.0,
                 )?;
             }
-            frame.set_texture_clip(None);
         }
         let clip_rect = match entry.visual_phys {
             Some(visual) => {
