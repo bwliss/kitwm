@@ -286,8 +286,10 @@ pub fn warp_grid_shader(
     let s_trail = smooth01((p - trail) / (1.0 - trail).max(0.001));
     let c1 = 0.04 + 0.10 * (1.0 - curvature);
     let c2 = 0.55 + (0.24 - 0.55) * curvature;
-    let icon_rx = f64::from(icon.x - from.x);
-    let icon_ry = f64::from(icon.y - from.y);
+    // f64 subtraction: i32 first would overflow-panic in debug builds
+    // on absurd coordinates.
+    let icon_rx = f64::from(icon.x) - f64::from(from.x);
+    let icon_ry = f64::from(icon.y) - f64::from(from.y);
     let b_end = icon_ry + absorb * f64::from(icon.h.max(0));
     let b_lead = fh + (b_end - fh) * s_lead;
     let b_trail = b_end * s_trail;
@@ -297,13 +299,18 @@ pub fn warp_grid_shader(
     let mut grid = Vec::with_capacity((segs + 1) * (segs + 1));
     for row in 0..=segs {
         let u = f64::from(row as u32) / steps;
-        let b0 = u * fh;
-        let tau = clamp01(b0 / depth);
+        // The pinch is a function of the row's DESTINATION position in
+        // the original shader (tau = dest_y / depth). Evaluating it at
+        // the source offset instead made the funnel never actually
+        // narrow: the leading edge reached the dock still at full
+        // window width.
+        let y_rel = b_trail + u * span;
+        let tau = clamp01(y_rel / depth);
         let curve = side_curve(tau, c1, c2) * s_lead;
         let a0 = icon_rx * curve;
         let a1 = fw + (icon_rx + f64::from(icon.w.max(0)) - fw) * curve;
         let width = a1 - a0;
-        let sy = f64::from(from.y) + b_trail + u * span;
+        let sy = f64::from(from.y) + y_rel;
         for col in 0..=segs {
             let v = f64::from(col as u32) / steps;
             let (vx, vy) = if p <= 0.0 {

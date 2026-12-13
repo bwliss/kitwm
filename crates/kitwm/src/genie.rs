@@ -57,8 +57,6 @@ pub struct Animation {
     started: Instant,
     /// Total duration.
     duration: Duration,
-    /// Easing curve snapshot taken at launch (see [`Params::from_settings`]).
-    curve: [f32; 4],
 }
 
 /// How long after launch an animation may live before it is
@@ -96,16 +94,14 @@ fn active_at(started: Instant, duration: Duration, now: Instant) -> bool {
 }
 
 /// Eased warp progress at `now` for a flight launched at `started`:
-/// `bezier_y(curve, raw)` while folding, its complement while restoring,
-/// clamped to `[0, 1]` (overshooting curves cannot fold past the dock).
-fn warp_progress_at(
-    started: Instant,
-    duration: Duration,
-    fold: bool,
-    curve: [f32; 4],
-    now: Instant,
-) -> f32 {
-    let eased = crate::anim_tree::bezier_y(curve, raw_progress_at(started, duration, now));
+/// the raised cosine the original shader genie flew with
+/// (`0.5 - 0.5*cos(pi*raw)`) while folding, its complement while
+/// restoring, clamped to `[0, 1]`. The MD3-accelerate bezier that
+/// briefly replaced it changed the flight's wall-clock feel without
+/// touching the fold geometry; the cosine is the tuned behaviour.
+fn warp_progress_at(started: Instant, duration: Duration, fold: bool, now: Instant) -> f32 {
+    let raw = raw_progress_at(started, duration, now);
+    let eased = 0.5 - 0.5 * (std::f32::consts::PI * raw).cos();
     let warp = if fold { eased } else { 1.0 - eased };
     warp.clamp(0.0, 1.0)
 }
@@ -142,13 +138,12 @@ fn compute_frame_transform(
     fold: bool,
     started: Instant,
     duration: Duration,
-    curve: [f32; 4],
     now: Instant,
 ) -> Option<GenieFrameTransform> {
     if timed_out_at(started, duration, now) {
         return None;
     }
-    let warp = f64::from(warp_progress_at(started, duration, fold, curve, now));
+    let warp = f64::from(warp_progress_at(started, duration, fold, now));
     let dock = (
         f64::from(icon.loc.x) + f64::from(icon.size.w) * 0.5,
         f64::from(icon.loc.y) + f64::from(icon.size.h) * 0.5,
@@ -187,7 +182,7 @@ impl Animation {
     /// return the same value, so one sample per draw is enough.
     #[must_use]
     pub fn progress(&self, now: Instant) -> f32 {
-        warp_progress_at(self.started, self.duration, self.fold, self.curve, now)
+        warp_progress_at(self.started, self.duration, self.fold, now)
     }
 
     /// This frame's native transform at `now`, or `None` once the hard
@@ -202,7 +197,6 @@ impl Animation {
             self.fold,
             self.started,
             self.duration,
-            self.curve,
             now,
         )
     }
@@ -217,8 +211,6 @@ pub struct Params {
     pub absorb: f32,
     pub curvature: f32,
     pub tail_fade: f32,
-    /// Easing curve `(x1, y1, x2, y2)` for the flight progress.
-    pub curve: [f32; 4],
 }
 
 impl Params {
@@ -233,11 +225,6 @@ impl Params {
             absorb: genie.absorb,
             curvature: genie.curvature,
             tail_fade: genie.tail_fade,
-            // `settings::Genie` has no curve field, so fall back to the
-            // documented MD3 accelerate curve. When a genie curve lands
-            // in settings, read it here and `Animation` snapshots it at
-            // launch exactly like the durations.
-            curve: crate::anim_tree::MD3_ACCEL,
         }
     }
 }
@@ -338,7 +325,6 @@ pub fn minimize(state: &mut Kitwm, window: &Window) {
         fold: true,
         started: Instant::now(),
         duration: Duration::from_millis(params.fold_ms),
-        curve: params.curve,
     });
 }
 
@@ -389,7 +375,6 @@ pub fn restore(state: &mut Kitwm, window: &Window, icon: Option<Rectangle<i32, L
         fold: false,
         started: Instant::now(),
         duration: Duration::from_millis(params.unfold_ms),
-        curve: params.curve,
     });
 }
 
@@ -815,7 +800,9 @@ pub fn draw(
     // the inverse-warp fragment shader: same fold profile and
     // parameters, no per-pixel shader compile gate, no one-quad
     // interpolation of a nonlinear warp.
-    const SEGS: usize = 24;
+    // 64 rows keep the mesh-vs-shader silhouette error under ~1.3px at
+    // the tau=1 kink (24 rows was visibly faceted mid-flight).
+    const SEGS: usize = 64;
     let grid = crate::genie_warp::warp_grid_shader(
         crate::rules::layout_semantics::IRect::new(
             frame_rect.loc.x,
@@ -982,37 +969,28 @@ mod tests {
     }
 
     #[test]
-    fn warp_progress_uses_configured_bezier_not_cosine() {
+    fn warp_progress_flies_the_original_cosine() {
         let started = Instant::now();
         let duration = Duration::from_millis(400);
-        let curve = crate::anim_tree::MD3_ACCEL;
         // Endpoints.
-        assert_eq!(warp_progress_at(started, duration, true, curve, started), 0.0);
+        assert_eq!(warp_progress_at(started, duration, true, started), 0.0);
         assert_eq!(
-            warp_progress_at(started, duration, true, curve, at(started, 400)),
+            warp_progress_at(started, duration, true, at(started, 400)),
             1.0
         );
+        assert_eq!(warp_progress_at(started, duration, false, started), 1.0);
         assert_eq!(
-            warp_progress_at(started, duration, false, curve, started),
-            1.0
-        );
-        assert_eq!(
-            warp_progress_at(started, duration, false, curve, at(started, 400)),
+            warp_progress_at(started, duration, false, at(started, 400)),
             0.0
         );
-        // Mid-flight follows the bezier exactly; the old cosine ease would
-        // give 0.5 here, which the accelerate curve must not produce.
+        // The raised cosine the original shader genie flew with:
+        // exactly 0.5 at the temporal midpoint.
         let mid = at(started, 200);
-        let warp = warp_progress_at(started, duration, true, curve, mid);
-        let expected = crate::anim_tree::bezier_y(curve, 0.5);
-        assert!((warp - expected).abs() < 1e-6, "warp {warp} != bezier {expected}");
-        assert!(
-            (warp - 0.5).abs() > 0.05,
-            "mid-flight warp {warp} still matches the old cosine at 0.5"
-        );
+        let warp = warp_progress_at(started, duration, true, mid);
+        assert!((warp - 0.5).abs() < 1e-6, "warp {warp} != cosine 0.5");
         // Restore is the exact complement at the same instant.
-        let restore = warp_progress_at(started, duration, false, curve, mid);
-        assert!((restore - (1.0 - expected)).abs() < 1e-6);
+        let restore = warp_progress_at(started, duration, false, mid);
+        assert!((restore - (1.0 - warp)).abs() < 1e-6);
     }
 
     #[test]
@@ -1023,16 +1001,15 @@ mod tests {
         // regardless of how many earlier samples happened.
         let started = Instant::now();
         let duration = Duration::from_millis(400);
-        let curve = crate::anim_tree::MD3_ACCEL;
         let now = at(started, 150);
-        let first = warp_progress_at(started, duration, true, curve, now);
-        let _ = warp_progress_at(started, duration, true, curve, at(started, 50));
-        let _ = warp_progress_at(started, duration, true, curve, at(started, 300));
-        assert_eq!(first, warp_progress_at(started, duration, true, curve, now));
+        let first = warp_progress_at(started, duration, true, now);
+        let _ = warp_progress_at(started, duration, true, at(started, 50));
+        let _ = warp_progress_at(started, duration, true, at(started, 300));
+        assert_eq!(first, warp_progress_at(started, duration, true, now));
         // Monotonic in now for a fold.
         let mut previous = 0.0f32;
         for ms in (0..=400).step_by(25) {
-            let warp = warp_progress_at(started, duration, true, curve, at(started, ms));
+            let warp = warp_progress_at(started, duration, true, at(started, ms));
             assert!(warp >= previous, "warp went backwards at {ms}ms");
             previous = warp;
         }
@@ -1063,10 +1040,9 @@ mod tests {
         let icon = Rectangle::new((500, 900).into(), (56, 56).into());
         let started = Instant::now();
         let duration = Duration::from_millis(400);
-        let curve = crate::anim_tree::MD3_ACCEL;
 
         // Fold at launch: full rect, no warp, not complete.
-        let start = compute_frame_transform(frame, icon, true, started, duration, curve, started)
+        let start = compute_frame_transform(frame, icon, true, started, duration, started)
             .expect("in flight at launch");
         assert_eq!(start.rect, (10.0, 20.0, 200.0, 100.0));
         assert_eq!(start.warp_progress, 0.0);
@@ -1074,7 +1050,7 @@ mod tests {
         assert!(!start.complete);
 
         // Fold at the end: collapsed onto the dock point, complete.
-        let end = compute_frame_transform(frame, icon, true, started, duration, curve, at(started, 400))
+        let end = compute_frame_transform(frame, icon, true, started, duration, at(started, 400))
             .expect("in flight at duration");
         assert_eq!(end.warp_progress, 1.0);
         assert_eq!(end.rect, (528.0, 928.0, 0.0, 0.0));
@@ -1082,19 +1058,19 @@ mod tests {
 
         // Restore runs the same transform backwards.
         let restore_start =
-            compute_frame_transform(frame, icon, false, started, duration, curve, started)
+            compute_frame_transform(frame, icon, false, started, duration, started)
                 .expect("restoring at launch");
         assert_eq!(restore_start.warp_progress, 1.0);
         assert_eq!(restore_start.rect, (528.0, 928.0, 0.0, 0.0));
         let restore_end =
-            compute_frame_transform(frame, icon, false, started, duration, curve, at(started, 400))
+            compute_frame_transform(frame, icon, false, started, duration, at(started, 400))
                 .expect("restoring at duration");
         assert_eq!(restore_end.warp_progress, 0.0);
         assert_eq!(restore_end.rect, (10.0, 20.0, 200.0, 100.0));
         assert!(restore_end.complete);
 
         // Mid-flight the rect has shrunk toward the dock by the warp amount.
-        let mid = compute_frame_transform(frame, icon, true, started, duration, curve, at(started, 200))
+        let mid = compute_frame_transform(frame, icon, true, started, duration, at(started, 200))
             .expect("mid flight");
         assert!(mid.warp_progress > 0.0 && mid.warp_progress < 1.0);
         assert!(mid.rect.2 < 200.0 && mid.rect.3 < 100.0, "rect shrank: {:?}", mid.rect);
@@ -1107,7 +1083,6 @@ mod tests {
             true,
             started,
             duration,
-            curve,
             at(started, 1_201)
         )
         .is_none());

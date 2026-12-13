@@ -1604,11 +1604,16 @@ pub struct Bar {
     /// Cached focus state.
     focused: bool,
     /// Cached style generation marker (width, height, radius, shadow).
-    style_key: (i32, i32, i32, i32, i32),
+    style_key: (i32, i32, i32, i32, i32, i32),
     /// Traffic-light hit rectangles in bar-local coordinates.
     buttons: [Option<Rectangle<i32, Logical>>; 3],
     /// Hovered button index.
     pub hover: Option<usize>,
+    /// Resolved app icon (protocol-supplied or desktop-file),
+    /// drawn in the icon slot when present.
+    pub icon: Option<std::sync::Arc<crate::appicon::DecodedIcon>>,
+    /// App id the cached icon was resolved for.
+    pub icon_app_id: String,
     /// Full texture size including shadow padding.
     texture_size: Size<i32, Buffer>,
     /// Hover state baked into the current texture.
@@ -1648,7 +1653,9 @@ impl Bar {
             title: String::new(),
             app_id: String::new(),
             focused: false,
-            style_key: (0, 0, 0, 0, 0),
+            style_key: (0, 0, 0, 0, 0, 0),
+            icon: None,
+            icon_app_id: String::new(),
             buttons: [None; 3],
             hover: None,
             texture_size: (1, 1).into(),
@@ -1704,6 +1711,7 @@ impl Bar {
             } else {
                 0
             },
+            if self.icon.is_some() { 1 } else { 0 },
         );
         if self.style_key == key
             && self.title == title
@@ -1732,7 +1740,8 @@ impl Bar {
             && self.style_key.1 == key.1
             && self.style_key.2 == key.2
             && self.style_key.3 == key.3
-            && self.style_key.4 == key.4;
+            && self.style_key.4 == key.4
+            && self.style_key.5 == key.5;
         let recent = self
             .last_raster_at
             .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(32));
@@ -2139,40 +2148,118 @@ impl Bar {
         };
         if let Some(icon_x) = icon_x {
             let icon_y = shadow_pad + (self.height - icon_size) / 2;
-            let tint = style.buttons[MAXIMIZE].color;
-            fill_rounded(
-                &mut pixels,
-                stride,
-                (
-                    shadow_pad + icon_x,
-                    icon_y,
-                    shadow_pad + icon_x + icon_size,
-                    icon_y + icon_size,
-                ),
-                icon_size as f32,
-                icon_size as f32,
-                [style.icon_radius as f32; 4],
-                [tint[0], tint[1], tint[2], 0.18 * dim],
-            );
-            if let Some(font) = load_font(&style.font, style.font_weight) {
-                let letter = app_id
-                    .chars()
-                    .next()
-                    .map(|ch| ch.to_uppercase().to_string())
-                    .unwrap_or_default();
-                let size = icon_size as f32 * 0.58;
-                let layout = cached_layout(&font, &letter, size);
-                let mut color = tint;
-                color[3] *= dim;
-                draw_text(
+            if let Some(icon) = &self.icon {
+                // Resolved app icon: bilinear-sampled into the icon
+                // box (fit-inside, centered) under the rounded clip.
+                let iw = icon.w.max(1) as f32;
+                let ih = icon.h.max(1) as f32;
+                let dst = icon_size as f32;
+                let fit = (dst / iw).min(dst / ih);
+                let drawn_w = iw * fit;
+                let drawn_h = ih * fit;
+                let off_x = (dst - drawn_w) * 0.5;
+                let off_y = (dst - drawn_h) * 0.5;
+                let radii = [style.icon_radius as f32; 4];
+                let sample = |fx: f32, fy: f32| -> [f32; 4] {
+                    let x0 = fx.floor() as i32;
+                    let y0 = fy.floor() as i32;
+                    let tx = fx - x0 as f32;
+                    let ty = fy - y0 as f32;
+                    let tap = |x: i32, y: i32| -> [f32; 4] {
+                        let x = x.clamp(0, icon.w as i32 - 1) as usize;
+                        let y = y.clamp(0, icon.h as i32 - 1) as usize;
+                        let i = (y * icon.w as usize + x) * 4;
+                        [
+                            icon.rgba[i] as f32,
+                            icon.rgba[i + 1] as f32,
+                            icon.rgba[i + 2] as f32,
+                            icon.rgba[i + 3] as f32,
+                        ]
+                    };
+                    let (c00, c10, c01, c11) = (tap(x0, y0), tap(x0 + 1, y0), tap(x0, y0 + 1), tap(x0 + 1, y0 + 1));
+                    let mut out = [0.0f32; 4];
+                    for c in 0..4 {
+                        out[c] = (c00[c] * (1.0 - tx) + c10[c] * tx) * (1.0 - ty)
+                            + (c01[c] * (1.0 - tx) + c11[c] * tx) * ty;
+                    }
+                    out
+                };
+                for py in 0..icon_size {
+                    for px in 0..icon_size {
+                        let sdf = rounded_sdf(
+                            px as f32 + 0.5,
+                            py as f32 + 0.5,
+                            dst,
+                            dst,
+                            radii,
+                        );
+                        let cov = fill_coverage(sdf);
+                        if cov <= 0.0 {
+                            continue;
+                        }
+                        let fx = ((px as f32 + 0.5 - off_x) / fit - 0.5)
+                            .clamp(0.0, iw - 1.0);
+                        let fy = ((py as f32 + 0.5 - off_y) / fit - 0.5)
+                            .clamp(0.0, ih - 1.0);
+                        let src = sample(fx, fy);
+                        let fa = (src[3] / 255.0) * cov;
+                        if fa <= 0.0 {
+                            continue;
+                        }
+                        if let Some(index) = pixel_index(
+                            pixels.len(),
+                            stride,
+                            shadow_pad + icon_x + px,
+                            icon_y + py,
+                        ) {
+                            for c in 0..3 {
+                                let contribution = src[c] * fa;
+                                let dst_v = pixels[index + c] as f32;
+                                pixels[index + c] =
+                                    (contribution + dst_v * (1.0 - fa)).round().clamp(0.0, 255.0) as u8;
+                            }
+                            let dst_a = pixels[index + 3] as f32;
+                            pixels[index + 3] =
+                                (fa * 255.0 + dst_a * (1.0 - fa)).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            } else {
+                let tint = style.buttons[MAXIMIZE].color;
+                fill_rounded(
                     &mut pixels,
                     stride,
-                    &layout,
-                    shadow_pad as f32 + icon_x as f32 + (icon_size as f32 - layout.width) * 0.5,
-                    icon_y as f32 + (icon_size as f32 + size * 0.7) * 0.5,
-                    (0.0, texture_width as f32),
-                    color,
+                    (
+                        shadow_pad + icon_x,
+                        icon_y,
+                        shadow_pad + icon_x + icon_size,
+                        icon_y + icon_size,
+                    ),
+                    icon_size as f32,
+                    icon_size as f32,
+                    [style.icon_radius as f32; 4],
+                    [tint[0], tint[1], tint[2], 0.18 * dim],
                 );
+                if let Some(font) = load_font(&style.font, style.font_weight) {
+                    let letter = app_id
+                        .chars()
+                        .next()
+                        .map(|ch| ch.to_uppercase().to_string())
+                        .unwrap_or_default();
+                    let size = icon_size as f32 * 0.58;
+                    let layout = cached_layout(&font, &letter, size);
+                    let mut color = tint;
+                    color[3] *= dim;
+                    draw_text(
+                        &mut pixels,
+                        stride,
+                        &layout,
+                        shadow_pad as f32 + icon_x as f32 + (icon_size as f32 - layout.width) * 0.5,
+                        icon_y as f32 + (icon_size as f32 + size * 0.7) * 0.5,
+                        (0.0, texture_width as f32),
+                        color,
+                    );
+                }
             }
         }
 

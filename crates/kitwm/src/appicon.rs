@@ -1,0 +1,288 @@
+//! Titlebar app-icon resolution.
+//!
+//! Ported from the mango fork's proven resolver, generalized: the
+//! preferred icon theme list is configuration (`appearance.
+//! icon_theme_priority`, then the GTK icon theme from
+//! settings.ini, then hicolor), never hardcoded theme names.
+//!
+//! Resolution order mirrors the fork: desktop-file lookup by app
+//! id (then by `StartupWMClass`), icon name from the desktop
+//! entry, theme search across the standard icon roots (preferred
+//! themes incl. their prefix variants first, hicolor last), then
+//! pixmaps. Images decode via the `image` crate (PNG/JPEG) or
+//! `rsvg-convert` subprocess (SVG), downscaled to at most 256px.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Decoded premultiply-on-draw icon pixels (straight RGBA8).
+#[derive(Debug)]
+pub struct DecodedIcon {
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+}
+
+const ICON_SIZES: [&str; 12] = [
+    "1024x1024", "512x512", "256x256", "128x128", "96x96", "64x64", "48x48", "32x32",
+    "24x24", "22x22", "16x16", "scalable",
+];
+
+fn try_icon_file(base: &Path, name: &str) -> Option<PathBuf> {
+    for ext in [".png", ".svg", ".xpm"] {
+        let candidate = base.join(format!("{name}{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let bare = base.join(name);
+    bare.is_file().then_some(bare)
+}
+
+fn search_theme_dir(theme_dir: &Path, name: &str) -> Option<PathBuf> {
+    for size in ICON_SIZES {
+        if let Some(hit) = try_icon_file(&theme_dir.join(size).join("apps"), name) {
+            return Some(hit);
+        }
+        if let Some(hit) = try_icon_file(&theme_dir.join("apps").join(size), name) {
+            return Some(hit);
+        }
+    }
+    if let Some(hit) = try_icon_file(&theme_dir.join("apps"), name) {
+        return Some(hit);
+    }
+    try_icon_file(theme_dir, name)
+}
+
+fn search_icon_root(root: &Path, name: &str, preferred: &[String]) -> Option<PathBuf> {
+    if let Some(hit) = try_icon_file(root, name) {
+        return Some(hit);
+    }
+    // Preferred themes in order: exact dir, then prefix variants
+    // (sorted, so the bare name precedes suffixed variants).
+    let mut entries: Vec<String> = Vec::new();
+    if let Ok(read) = std::fs::read_dir(root) {
+        for entry in read.flatten() {
+            if entry.path().is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    entries.push(name.to_string());
+                }
+            }
+        }
+    }
+    entries.sort();
+    for pref in preferred {
+        if let Some(hit) = search_theme_dir(&root.join(pref), name) {
+            return Some(hit);
+        }
+        for entry in &entries {
+            if entry != pref && entry.starts_with(pref.as_str()) {
+                if let Some(hit) = search_theme_dir(&root.join(entry), name) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    search_theme_dir(&root.join("hicolor"), name)
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+fn data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("XDG_DATA_HOME") {
+        dirs.push(PathBuf::from(home));
+    } else {
+        dirs.push(home_dir().join(".local/share"));
+    }
+    let system = std::env::var("XDG_DATA_DIRS")
+        .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
+    for part in system.split(':') {
+        if !part.is_empty() {
+            dirs.push(PathBuf::from(part));
+        }
+    }
+    dirs
+}
+
+/// `gtk-icon-theme-name` from the GTK settings.ini files, if any.
+fn gtk_icon_theme() -> Option<String> {
+    for base in [home_dir().join(".config/gtk-4.0/settings.ini"), home_dir().join(".config/gtk-3.0/settings.ini")] {
+        let Ok(content) = std::fs::read_to_string(&base) else {
+            continue;
+        };
+        for line in content.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if key.trim() == "gtk-icon-theme-name" {
+                let value = value.trim().trim_matches('"');
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses `[Desktop Entry]` keys of one desktop file.
+fn parse_desktop_file(path: &Path) -> Option<(Option<String>, Option<String>)> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut icon = None;
+    let mut wm_class = None;
+    let mut in_entry = false;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            match key.trim() {
+                "Icon" if icon.is_none() => icon = Some(value.trim().to_string()),
+                "StartupWMClass" if wm_class.is_none() => {
+                    wm_class = Some(value.trim().to_string())
+                }
+                _ => {}
+            }
+        }
+    }
+    (icon.is_some() || wm_class.is_some()).then_some((icon, wm_class))
+}
+
+/// Resolves the icon name/path for an app id via desktop files.
+fn desktop_icon_name(app_id: &str) -> Option<String> {
+    if app_id.is_empty() {
+        return None;
+    }
+    let app_dirs: Vec<PathBuf> = data_dirs()
+        .iter()
+        .map(|d| d.join("applications"))
+        .collect();
+    // Direct id lookup (exact, then with .desktop suffix).
+    for dir in &app_dirs {
+        for candidate in [app_id.to_string(), format!("{app_id}.desktop")] {
+            let path = dir.join(&candidate);
+            if path.is_file() {
+                if let Some((icon, _)) = parse_desktop_file(&path) {
+                    if icon.is_some() {
+                        return icon;
+                    }
+                }
+            }
+        }
+    }
+    // StartupWMClass scan (X11 classes often differ from desktop ids).
+    for dir in &app_dirs {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.extension().is_some_and(|e| e == "desktop") {
+                if let Some((icon, Some(wm))) = parse_desktop_file(&path) {
+                    if wm.eq_ignore_ascii_case(app_id) {
+                        if icon.is_some() {
+                            return icon;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn icon_path_for_name(name: &str, preferred: &[String]) -> Option<PathBuf> {
+    let name_path = Path::new(name);
+    if name_path.is_absolute() {
+        return name_path.is_file().then(|| name_path.to_path_buf());
+    }
+    let home = home_dir();
+    let roots = [
+        home.join(".local/share/icons"),
+        home.join(".icons"),
+        PathBuf::from("/usr/share/icons"),
+        PathBuf::from("/usr/local/share/icons"),
+    ];
+    for root in &roots {
+        if let Some(hit) = search_icon_root(root, name, preferred) {
+            return Some(hit);
+        }
+    }
+    let pixmaps = [
+        home.join(".local/share/pixmaps"),
+        PathBuf::from("/usr/share/pixmaps"),
+        PathBuf::from("/usr/local/share/pixmaps"),
+    ];
+    for root in &pixmaps {
+        if let Some(hit) = try_icon_file(root, name) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// Loads and downscales an icon file to at most 256px. PNG/JPEG via
+/// the `image` crate; SVG via `rsvg-convert` subprocess (cached by
+/// callers, so this runs once per app id).
+pub fn load_icon_file(path: &Path) -> Option<DecodedIcon> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let image = if ext == "svg" {
+        let output = std::process::Command::new("rsvg-convert")
+            .arg("-w")
+            .arg("256")
+            .arg("-h")
+            .arg("256")
+            .arg(path)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        image::load_from_memory(&output.stdout).ok()?
+    } else if ext == "xpm" {
+        // XPM support intentionally omitted: pixmap-era themes are
+        // vanishingly rare and PNG/SVG cover the same search paths.
+        return None;
+    } else {
+        image::open(path).ok()?
+    };
+    let image = if image.width() > 256 || image.height() > 256 {
+        image.resize(256, 256, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    let rgba = image.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    Some(DecodedIcon {
+        w,
+        h,
+        rgba: rgba.into_raw(),
+    })
+}
+
+/// Full resolution: app id -> decoded icon (cached by callers).
+/// `preferred` is the configured theme priority list.
+pub fn resolve(app_id: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>> {
+    let icon_name = desktop_icon_name(app_id)?;
+    let mut prefs: Vec<String> = preferred.to_vec();
+    if let Some(gtk_theme) = gtk_icon_theme() {
+        if !prefs.iter().any(|p| p == &gtk_theme) {
+            prefs.push(gtk_theme);
+        }
+    }
+    let path = icon_path_for_name(&icon_name, &prefs)?;
+    load_icon_file(&path).map(Arc::new)
+}

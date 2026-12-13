@@ -797,7 +797,6 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
     // Sharp snapshot of the target after the below-window bands;
     // xray blur samples it (shell wallpaper stack), never a
     // compositor-side builtin wallpaper.
-    let mut xray_snapshot: Option<VulkanTexture> = None;
     let mut blur = NativeBlur::default();
     if let Some(dir) = &capture_dir {
         std::fs::create_dir_all(dir).ok();
@@ -1005,7 +1004,6 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             let blur_xray = state.settings.effects.blur_xray;
             let layer_blur = state.settings.effects.blur_layers;
             let layer_xray = state.settings.effects.blur_layer_xray;
-            crate::scene::compute_frame_damage(state, &mut renderer, scale);
             let mut elements: Vec<
                 crate::scene::KitRenderElements<
                     '_,
@@ -1021,60 +1019,46 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             // drawn by the manual passes below, which can set
             // per-window rounded-corner radii. Xray blur sources a
             // snapshot of this target taken after the bands below
-            // its consumer (see xray_snapshot below).
+            // its consumer (see refresh_xray_blur below).
             if let Err(err) = renderer.wait_for_uploads() {
                 tracing::trace!(?err, "texture uploads pending; continuing frame");
             }
-            let damage_size: Size<i32, smithay::utils::Physical> =
-                (target.width as i32, target.height as i32).into();
             {
                 let mut framebuffer = renderer
                     .bind(&mut target)
                     .context("binding Vulkan target")?;
-                match &state.frame_damage {
-                    Some(rects) => {
-                        use smithay::backend::renderer::Frame as _;
-                        use smithay::utils::Physical;
-                        // Damage-limited clear: retained pixels
-                        // outside the union stay on screen; passes
-                        // below redraw only damaged entries.
-                        let size = damage_size;
-                        let mut frame = renderer
-                            .render(&mut framebuffer, size, Transform::Normal)
-                            .context("rendering damage clear frame")?;
-                        frame
-                            .clear([0.055, 0.055, 0.065, 1.0].into(), rects)
-                            .context("clearing damaged region")?;
-                        let _sync = frame.finish().context("submitting damage clear")?;
+                // Full clear every present: the write target rotates
+                // across the GBM buffer set, so any retained-pixel
+                // scheme shows content from N-2 presents ago wherever
+                // the damage accounting missed anything (ghost trails
+                // while typing, interleaved stale frames under quick
+                // committers). Every present is a complete composite;
+                // nothing is retained, so stale pixels cannot survive
+                // by construction. Idle frames are skipped by the
+                // frame_needed gate instead.
+                let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                let result = loop {
+                    match damage.render_output(
+                        &mut renderer,
+                        &mut framebuffer,
+                        0,
+                        &elements,
+                        [0.055, 0.055, 0.065, 1.0],
+                    ) {
+                        Ok(result) => break result,
+                        Err(err)
+                            if std::time::Instant::now() < deadline
+                                && (format!("{err:?}").contains("pending")
+                                    || format!("{err:?}").contains("Busy")) =>
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(err) => {
+                            return Err(anyhow::anyhow!("output render failed: {err:?}"))
+                        }
                     }
-                    None => {
-                        // Full redraw each frame: the cursor is composited afterwards, so
-                        // partial damage would leave trails behind it.
-                        let deadline = std::time::Instant::now() + Duration::from_millis(500);
-                        let result = loop {
-                            match damage.render_output(
-                                &mut renderer,
-                                &mut framebuffer,
-                                0,
-                                &elements,
-                                [0.055, 0.055, 0.065, 1.0],
-                            ) {
-                                Ok(result) => break result,
-                                Err(err)
-                                    if std::time::Instant::now() < deadline
-                                        && (format!("{err:?}").contains("pending")
-                                            || format!("{err:?}").contains("Busy")) =>
-                                {
-                                    std::thread::sleep(Duration::from_millis(1));
-                                }
-                                Err(err) => {
-                                    return Err(anyhow::anyhow!("output render failed: {err:?}"))
-                                }
-                            }
-                        };
-                        let _ = result;
-                    }
-                }
+                };
+                let _ = result;
             }
             crate::scene::draw_layers(
                 &mut renderer,
@@ -1085,8 +1069,22 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 None,
                 &mut blur,
             )?;
+            let mut xray_bg: Option<(
+                copland::vulkan::VulkanTexture,
+                copland::vulkan::VulkanTexture,
+            )> = None;
+            let mut xray_full: Option<(
+                copland::vulkan::VulkanTexture,
+                copland::vulkan::VulkanTexture,
+            )> = None;
             if layer_blur && layer_xray {
-                crate::scene::snapshot_xray_source(&mut renderer, &mut target, &mut xray_snapshot);
+                xray_bg = crate::scene::refresh_xray_blur(
+                    &mut renderer,
+                    &mut target,
+                    state,
+                    &mut blur,
+                    crate::scene::XrayCut::BackgroundOnly,
+                );
             }
             crate::scene::draw_layers(
                 &mut renderer,
@@ -1094,29 +1092,26 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 state,
                 &output,
                 smithay::wayland::shell::wlr_layer::Layer::Bottom,
-                if layer_blur && layer_xray {
-                    xray_snapshot.as_mut()
-                } else {
-                    None
-                },
+                xray_bg.as_ref(),
                 &mut blur,
             )?;
             if blur_xray || (layer_blur && layer_xray) {
-                crate::scene::snapshot_xray_source(&mut renderer, &mut target, &mut xray_snapshot);
+                xray_full = crate::scene::refresh_xray_blur(
+                    &mut renderer,
+                    &mut target,
+                    state,
+                    &mut blur,
+                    crate::scene::XrayCut::BackgroundAndBottom,
+                );
             }
             ph_layers_lo = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
             if state.settings.effects.blur_enabled {
-                let wallpaper_source = if blur_xray {
-                    xray_snapshot.as_mut()
-                } else {
-                    None
-                };
                 crate::scene::draw_windows_local_blur(
                     &mut renderer,
                     &mut target,
                     state,
-                    wallpaper_source,
+                    xray_full.as_ref(),
                     &mut blur,
                     scale,
                 )?;
@@ -1150,11 +1145,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                     state,
                     &output,
                     band,
-                    if layer_blur && layer_xray {
-                        xray_snapshot.as_mut()
-                    } else {
-                        None
-                    },
+                    xray_full.as_ref(),
                     &mut blur,
                 )?;
             }

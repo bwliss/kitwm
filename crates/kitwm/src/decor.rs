@@ -934,9 +934,17 @@ pub fn gpu_border_spec(
     };
     let titlebar_visible = client.titlebar_visible && frame.bar.is_some();
     let r = radius.max(0) as f32;
+    // Border rect follows the silhouette it wraps: with an attached
+    // bar its top corners are the bar's bottom (junction) radius,
+    // not the window radius — otherwise the ring bulges past the
+    // bar sides as a light square halo at the junction.
+    let attached = titlebar_visible && settings.titlebar.attached;
     let radii = if include && titlebar_visible {
         let t = settings.titlebar.radius.max(0) as f32;
         [t, t, r, r]
+    } else if attached {
+        let b = settings.titlebar.bottom_radius.max(0) as f32;
+        [b, b, r, r]
     } else {
         [r, r, r, r]
     };
@@ -1226,6 +1234,17 @@ pub fn border_for<'a>(
         CornerRadius {
             top_left: settings.titlebar.radius.max(0) as f32,
             top_right: settings.titlebar.radius.max(0) as f32,
+            bottom_right: effective.radius.max(0) as f32,
+            bottom_left: effective.radius.max(0) as f32,
+        }
+    } else if titlebar_visible && settings.titlebar.attached {
+        // Border wraps content only: its top corners sit at the
+        // bar/content junction and must use the junction radius,
+        // not the window radius (which bulged past the bar sides
+        // as a light square halo).
+        CornerRadius {
+            top_left: settings.titlebar.bottom_radius.max(0) as f32,
+            top_right: settings.titlebar.bottom_radius.max(0) as f32,
             bottom_right: effective.radius.max(0) as f32,
             bottom_left: effective.radius.max(0) as f32,
         }

@@ -3,6 +3,7 @@
 mod handlers;
 
 mod anim_tree;
+mod appicon;
 mod auth;
 mod bindings;
 mod cursor;

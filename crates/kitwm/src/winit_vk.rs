@@ -37,7 +37,6 @@ pub struct VulkanNested {
     wsi: VulkanWsi,
     _context: std::sync::Arc<VulkanContext>,
     target: Option<copland::vulkan::VulkanTexture>,
-    xray_snapshot: Option<copland::vulkan::VulkanTexture>,
     blur: NativeBlur,
     // a fully drawn frame in `target` whose present has not succeeded yet
     // (Pending/Recreate); frame callbacks must wait for the real present
@@ -316,7 +315,6 @@ impl VulkanNested {
             wsi,
             _context: context,
             target: None,
-            xray_snapshot: None,
             blur: NativeBlur::default(),
             awaiting_present: false,
             last_present_at: None,
@@ -608,7 +606,6 @@ impl VulkanNested {
             let xray = state.settings.effects.blur_xray;
             let layer_blur = state.settings.effects.blur_layers;
             let layer_xray = state.settings.effects.blur_layer_xray;
-            crate::scene::compute_frame_damage(state, &mut self.renderer, scale);
             let target = self.target.as_mut().unwrap();
             let size = Size::<i32, Physical>::from((buffer_size.w, buffer_size.h));
             let full = [Rectangle::from_size(size)];
@@ -616,10 +613,9 @@ impl VulkanNested {
             let mut frame = self
                 .renderer
                 .render(&mut framebuffer, size, Transform::Normal)?;
-            let clear_rects: Vec<Rectangle<i32, Physical>> = state
-                .frame_damage
-                .clone()
-                .unwrap_or_else(|| full.to_vec());
+            // Full clear every present (see drm.rs): retained
+            // pixels cannot be trusted across presents.
+            let clear_rects: Vec<Rectangle<i32, Physical>> = full.to_vec();
             frame.clear([0.055, 0.055, 0.065, 1.0].into(), &clear_rects)?;
             // No compositor wallpaper: layer surfaces own the
             // desktop background (the shell draws its wallpaper as a
@@ -636,11 +632,21 @@ impl VulkanNested {
                 None,
                 &mut self.blur,
             )?;
+            let mut xray_bg: Option<(
+                copland::vulkan::VulkanTexture,
+                copland::vulkan::VulkanTexture,
+            )> = None;
+            let mut xray_full: Option<(
+                copland::vulkan::VulkanTexture,
+                copland::vulkan::VulkanTexture,
+            )> = None;
             if layer_blur && layer_xray {
-                crate::scene::snapshot_xray_source(
+                xray_bg = crate::scene::refresh_xray_blur(
                     &mut self.renderer,
                     target,
-                    &mut self.xray_snapshot,
+                    state,
+                    &mut self.blur,
+                    crate::scene::XrayCut::BackgroundOnly,
                 );
             }
             crate::scene::draw_layers(
@@ -649,33 +655,26 @@ impl VulkanNested {
                 state,
                 _output,
                 smithay::wayland::shell::wlr_layer::Layer::Bottom,
-                if layer_blur && layer_xray {
-                    self.xray_snapshot.as_mut()
-                } else {
-                    None
-                },
+                xray_bg.as_ref(),
                 &mut self.blur,
             )?;
             if xray || (layer_blur && layer_xray) {
-                crate::scene::snapshot_xray_source(
+                xray_full = crate::scene::refresh_xray_blur(
                     &mut self.renderer,
                     target,
-                    &mut self.xray_snapshot,
+                    state,
+                    &mut self.blur,
+                    crate::scene::XrayCut::BackgroundAndBottom,
                 );
             }
             layers_ms = frame_start.elapsed().as_millis();
             let phase = std::time::Instant::now();
             if state.settings.effects.blur_enabled {
-                let wallpaper_source = if xray {
-                    self.xray_snapshot.as_mut()
-                } else {
-                    None
-                };
                 crate::scene::draw_windows_local_blur(
                     &mut self.renderer,
                     target,
                     state,
-                    wallpaper_source,
+                    xray_full.as_ref(),
                     &mut self.blur,
                     scale,
                 )?;
@@ -711,11 +710,7 @@ impl VulkanNested {
                     state,
                     _output,
                     band,
-                    if layer_blur && layer_xray {
-                        self.xray_snapshot.as_mut()
-                    } else {
-                        None
-                    },
+                    xray_full.as_ref(),
                     &mut self.blur,
                 )?;
             }

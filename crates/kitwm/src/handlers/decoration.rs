@@ -14,7 +14,47 @@ use smithay::{
 
 use smithay::reexports::wayland_server::Resource as _;
 
+use smithay::wayland::xdg_toplevel_icon::XdgToplevelIconHandler;
+
 use crate::Kitwm;
+
+impl XdgToplevelIconHandler for Kitwm {
+    fn set_icon(
+        &mut self,
+        _toplevel: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::XdgToplevel,
+        wl_surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) {
+        use smithay::wayland::compositor::with_states;
+        let buffers: Vec<(
+            smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+            i32,
+        )> = with_states(&wl_surface, |states| {
+            states
+                .cached_state
+                .get::<smithay::wayland::xdg_toplevel_icon::ToplevelIconCachedState>()
+                .current()
+                .buffers()
+                .to_vec()
+        });
+        let surface_id = wl_surface.id();
+        self.protocol_icons.insert(surface_id.clone(), buffers);
+        // Invalidate any cached titlebar icon for this surface so
+        // the next refresh decodes the protocol icon.
+        for view in &mut self.views {
+            for client in &mut view.clients {
+                use smithay::wayland::seat::WaylandFocus as _;
+                let matches = client
+                    .window
+                    .wl_surface()
+                    .is_some_and(|surface| surface.id() == surface_id);
+                if matches {
+                    client.titlebar.icon = None;
+                    client.titlebar.icon_app_id.clear();
+                }
+            }
+        }
+    }
+}
 
 /// Apps that break under client-side decorations (drag regions,
 /// input) and always get server-side decorations.

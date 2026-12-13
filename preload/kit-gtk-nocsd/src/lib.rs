@@ -99,6 +99,63 @@ fn real<F: Copy>(name: &str) -> Option<F> {
     }
 }
 
+type GType = usize;
+type TypeIsAFn = unsafe extern "C" fn(GType, GType) -> c_int;
+type GetTypeFn = unsafe extern "C" fn() -> GType;
+
+// libadwaita windows keep their own titlebar pointer and check it
+// against gtk_window_get_titlebar() while allocating, so reporting
+// no titlebar aborts the app. pass the real calls through for
+// them; the present hook still hides the widget by visibility.
+fn is_adwaita_window(obj: *const c_void) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    // GTypeInstance starts with g_class, GTypeClass with g_type.
+    let dyn_type = unsafe {
+        let class = *(obj as *const *const usize);
+        if class.is_null() {
+            return false;
+        }
+        *class
+    };
+    if dyn_type == 0 {
+        return false;
+    }
+    static TYPES: OnceLock<std::sync::Mutex<Option<(GType, GType)>>> = OnceLock::new();
+    let types = TYPES.get_or_init(|| std::sync::Mutex::new(None));
+    let mut found = {
+        let guard = types.lock().unwrap_or_else(|e| e.into_inner());
+        *guard
+    };
+    if found.is_none() {
+        // libadwaita may load after the first plain window, so a
+        // failed lookup is retried instead of cached. resolved
+        // outside the lock: get_type calls into libadwaita.
+        let window_ty = real::<GetTypeFn>("adw_window_get_type").map(|f| unsafe { f() });
+        let app_ty =
+            real::<GetTypeFn>("adw_application_window_get_type").map(|f| unsafe { f() });
+        found = match (window_ty, app_ty) {
+            (Some(w), Some(a)) if w != 0 && a != 0 => Some((w, a)),
+            _ => None,
+        };
+        if found.is_some() {
+            let mut guard = types.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = found;
+            }
+        }
+    }
+    let Some((window_ty, app_ty)) = found else {
+        return false;
+    };
+    static IS_A: OnceLock<Option<TypeIsAFn>> = OnceLock::new();
+    let Some(is_a) = cached(&IS_A, "g_type_is_a") else {
+        return false;
+    };
+    unsafe { is_a(dyn_type, app_ty) == 1 || is_a(dyn_type, window_ty) == 1 }
+}
+
 type GtkWindow = c_void;
 type GObject = c_void;
 type GValue = c_void;
@@ -135,7 +192,7 @@ pub extern "C" fn gtk_window_set_decorated(window: *mut GtkWindow, decorated: bo
 #[no_mangle]
 pub extern "C" fn gtk_window_set_titlebar(window: *mut GtkWindow, titlebar: *mut GtkWidget) {
     static REAL: OnceLock<Option<SetTitlebarFn>> = OnceLock::new();
-    if enabled() {
+    if enabled() && !is_adwaita_window(window as *const c_void) {
         // Kit draws the titlebar; the app's custom one is dropped.
         return;
     }
@@ -193,7 +250,7 @@ pub extern "C" fn g_object_set_property(
     value: *const GValue,
 ) {
     static REAL: OnceLock<Option<SetPropertyFn>> = OnceLock::new();
-    if enabled() && !property_name.is_null() {
+    if enabled() && !is_adwaita_window(object) && !property_name.is_null() {
         if let Ok(name) = unsafe { std::ffi::CStr::from_ptr(property_name) }.to_str() {
             let dbg = std::env::var_os("KIT_GTK_NOCSD_DEBUG").is_some();
             if name == "titlebar" {
@@ -224,7 +281,7 @@ pub extern "C" fn g_object_set_property(
 #[no_mangle]
 pub extern "C" fn gtk_window_get_titlebar(window: *mut GtkWindow) -> *mut GtkWidget {
     static REAL: OnceLock<Option<GetTitlebarFn>> = OnceLock::new();
-    if enabled() {
+    if enabled() && !is_adwaita_window(window as *const c_void) {
         return std::ptr::null_mut();
     }
     match cached(&REAL, "gtk_window_get_titlebar") {

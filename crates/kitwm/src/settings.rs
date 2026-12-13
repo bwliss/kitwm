@@ -172,6 +172,10 @@ pub struct Appearance {
     pub workspace_count: u32,
     /// Output scale factor (1.0 = unscaled). `None` keeps the backend default.
     pub scale: Option<f64>,
+    /// Preferred icon theme names for titlebar app icons, in order.
+    /// Empty means: the GTK icon theme from settings.ini, then
+    /// hicolor. Set via `kit.appearance(icon_theme_priority=[...])`.
+    pub icon_theme_priority: Vec<String>,
 }
 
 /// Drop-shadow parameters, modelled on Hyprland's shadow options.
@@ -317,6 +321,7 @@ impl Default for Appearance {
             smart_gaps: false,
             workspace_count: 10,
             scale: None,
+            icon_theme_priority: Vec::new(),
         }
     }
 }

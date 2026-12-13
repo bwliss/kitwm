@@ -69,25 +69,6 @@ pub struct PendingMaximize {
     pub old_outer: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
 }
 
-/// Per-client snapshot for damage-union computation (scene.rs
-/// `compute_frame_damage`): any field change damages the rect.
-#[derive(Clone, PartialEq)]
-pub struct DamageSnap {
-    pub outer: smithay::utils::Rectangle<i32, Logical>,
-    pub content: smithay::utils::Rectangle<i32, Logical>,
-    pub buffer: smithay::utils::Size<i32, Logical>,
-    pub commits: Vec<smithay::backend::renderer::utils::CommitCounter>,
-    pub title_hash: u64,
-    pub hover: i64,
-    pub shadow_rect: Option<smithay::utils::Rectangle<i32, Logical>>,
-}
-
-/// Per-layer-surface snapshot for damage-union computation.
-#[derive(Clone, PartialEq)]
-pub struct LayerDamageSnap {
-    pub rect: smithay::utils::Rectangle<i32, Logical>,
-    pub commits: Vec<smithay::backend::renderer::utils::CommitCounter>,
-}
 
 pub struct Kitwm {
     pub start_time: std::time::Instant,
@@ -101,6 +82,19 @@ pub struct Kitwm {
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
+    /// xdg-toplevel-icon manager (protocol-supplied window icons).
+    pub toplevel_icon_manager:
+        smithay::wayland::xdg_toplevel_icon::XdgToplevelIconManager,
+    /// Protocol icon buffers per toplevel surface id.
+    pub protocol_icons: std::collections::HashMap<
+        smithay::reexports::wayland_server::backend::ObjectId,
+        Vec<(smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer, i32)>,
+    >,
+    /// Desktop-file icon resolution cache by app id.
+    pub icon_cache: std::collections::HashMap<
+        String,
+        Option<std::sync::Arc<crate::appicon::DecodedIcon>>,
+    >,
     /// XWayland shell protocol state.
     pub xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState,
     /// XWayland keyboard grab protocol state.
@@ -238,6 +232,34 @@ pub struct Kitwm {
     /// (Background/Bottom layer surface, or any window): the backdrop
     /// captured for window blur is only valid for one version.
     pub backdrop_version: u64,
+    /// Lower-band layer content epochs for the shared xray blur
+    /// sources: `bg` covers Background commits, `full` covers
+    /// Background+Bottom. Bumped unconditionally per lower-band
+    /// commit so the shared blurred wallpaper refreshes exactly when
+    /// its source changed (animated wallpapers stay live; static ones
+    /// cost nothing).
+    pub xray_epoch_bg: u64,
+    pub xray_epoch_full: u64,
+    /// Shared xray blur sources per cut: `(epoch, blur options,
+    /// blurred full-frame texture, sharp snapshot)`. One blur per
+    /// lower-band content change serves every consumer — windows
+    /// and layer glass sample it at their own rects.
+    pub xray_blur_bg: Option<
+        (
+            u64,
+            (u8, f64, bool, u32, bool),
+            copland::vulkan::VulkanTexture,
+            copland::vulkan::VulkanTexture,
+        ),
+    >,
+    pub xray_blur_full: Option<
+        (
+            u64,
+            (u8, f64, bool, u32, bool),
+            copland::vulkan::VulkanTexture,
+            copland::vulkan::VulkanTexture,
+        ),
+    >,
     /// Per-window blurred-backdrop cache for `draw_windows_local_blur`:
     /// client id -> (version, clamped rect, blur options, texture).
     /// Capturing + blurring per window on every present cost
@@ -273,19 +295,6 @@ pub struct Kitwm {
         smithay::reexports::wayland_server::backend::ObjectId,
         bool,
     >,
-    /// Damage union for the current present (`None` = full redraw).
-    /// Computed by `scene::compute_frame_damage` before the draws;
-    /// draw paths skip entries disjoint from it and backends clear
-    /// only damaged rects (retained target keeps the rest).
-    pub frame_damage: Option<Vec<smithay::utils::Rectangle<i32, smithay::utils::Physical>>>,
-    /// Previous-present snapshots for damage diffing.
-    pub damage_snap: std::collections::HashMap<u64, DamageSnap>,
-    pub layer_damage_snap: std::collections::HashMap<
-        smithay::reexports::wayland_server::backend::ObjectId,
-        LayerDamageSnap,
-    >,
-    /// Force full damage on the next present (config reload).
-    pub damage_full_next: bool,
     /// Per-surface blurred-backdrop cache for `draw_layers` (Glass):
     /// wl_surface object id -> (layer version, expanded capture rect,
     /// blur options, blurred texture, sharp capture, band). Captures
@@ -595,6 +604,10 @@ impl Kitwm {
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
+        let mut toplevel_icon_manager =
+            smithay::wayland::xdg_toplevel_icon::XdgToplevelIconManager::new::<Self>(&dh);
+        toplevel_icon_manager.add_icon_size(64);
+        toplevel_icon_manager.add_icon_size(256);
         let xwayland_shell_state =
             smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&dh);
         let xwayland_keyboard_grab_state =
@@ -695,6 +708,9 @@ impl Kitwm {
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
+            toplevel_icon_manager,
+            protocol_icons: std::collections::HashMap::new(),
+            icon_cache: std::collections::HashMap::new(),
             xwayland_shell_state,
             xwayland_keyboard_grab_state,
             xwm: None,
@@ -755,14 +771,14 @@ impl Kitwm {
             pointer_focus_surface: None,
             needs_redraw: true,
             backdrop_version: 0,
+            xray_epoch_bg: 0,
+            xray_epoch_full: 0,
+            xray_blur_bg: None,
+            xray_blur_full: None,
             backdrop_cache: std::collections::HashMap::new(),
             layer_backdrop_version: 0,
             layer_seen_at: std::collections::HashMap::new(),
             decoration_requested: std::collections::HashMap::new(),
-            frame_damage: None,
-            damage_snap: std::collections::HashMap::new(),
-            layer_damage_snap: std::collections::HashMap::new(),
-            damage_full_next: true,
             layer_blur_cache: std::collections::HashMap::new(),
             layer_band_blur_cache: std::collections::HashMap::new(),
             layer_mask_cache: std::collections::HashMap::new(),
@@ -1916,6 +1932,41 @@ impl Kitwm {
         // backdrop changes come from window commits (below) and from
         // compositor-side geometry changes (layer scene hash).
         if self.is_layer_owned_surface(surface) {
+            // Lower-band layer content is part of every backdrop
+            // above the band: bump the per-band epochs the shared
+            // xray sources key on (Background bumps both, Bottom
+            // bumps full only). No per-window invalidation here —
+            // window backdrops fold these epochs into their
+            // per-entry signatures, and layer glass keeps its own
+            // version.
+            let root = Self::surface_root_surface(surface);
+            'owned: for output in self.space.outputs() {
+                let map = layer_map_for_output(output);
+                for layer in map.layers() {
+                    let layer_root = layer.wl_surface();
+                    if layer_root == surface
+                        || layer_root == &root
+                        || PopupManager::popups_for_surface(layer_root).any(
+                            |(popup, _)| {
+                                popup.wl_surface() == surface
+                                    || popup.wl_surface() == &root
+                            },
+                        )
+                    {
+                        match layer.layer() {
+                            Layer::Background => {
+                                self.xray_epoch_bg = self.xray_epoch_bg.wrapping_add(1);
+                                self.xray_epoch_full = self.xray_epoch_full.wrapping_add(1);
+                            }
+                            Layer::Bottom => {
+                                self.xray_epoch_full = self.xray_epoch_full.wrapping_add(1);
+                            }
+                            _ => {}
+                        }
+                        break 'owned;
+                    }
+                }
+            }
             return;
         }
         use smithay::reexports::wayland_server::Resource as _;
@@ -2190,37 +2241,14 @@ impl Kitwm {
                 }
             }
             None => {
-                // Window commits only invalidate backdrops when the
-                // committing window actually overlaps another window
-                // (its pixels can be part of that window's backdrop).
-                // Single-window desktops keep cached patches across
-                // commits (e.g. shell-driven repaint storms).
-                if let Some(window) = self.window_for_surface(surface) {
-                    let outer = self.window_frame(&window).map(|frame| frame.outer());
-                    let hits_other = match &commit_rects {
-                        Some(rects) => self
-                            .views
-                            .iter()
-                            .flat_map(|view| view.clients.iter())
-                            .filter(|client| &client.window != &window)
-                            .filter_map(|client| client.frame.as_ref().map(|f| f.outer()))
-                            .any(|other| rects.iter().any(|r| r.intersection(other).is_some())),
-                        None => outer.is_some_and(|outer| {
-                            self.views
-                                .iter()
-                                .flat_map(|view| view.clients.iter())
-                                .filter(|client| &client.window != &window)
-                                .filter_map(|client| client.frame.as_ref().map(|f| f.outer()))
-                                .any(|other| outer.intersection(other).is_some())
-                        }),
-                    };
-                    if hits_other {
-                        self.backdrop_version = self.backdrop_version.wrapping_add(1);
-                        if Self::zdebug() {
-                            tracing::debug!(version = self.backdrop_version, "backdrop bump: overlapping window commit");
-                        }
-                    }
-                }
+                // Window commits no longer bump the global backdrop
+                // version: each blurred window folds the identity,
+                // geometry and texture commits of every window beneath
+                // it into a per-entry signature (see
+                // draw_windows_local_blur), so a lower window's commit
+                // invalidates exactly the backdrops that can contain
+                // it — and typing in an upper window invalidates
+                // nothing at all.
                 if hits_layer {
                     self.layer_backdrop_version =
                         self.layer_backdrop_version.wrapping_add(1);
@@ -3285,7 +3313,6 @@ impl Kitwm {
         // next present recaptures atomically instead of reusing
         // patches from the previous mode (e.g. xray toggles).
         self.bump_backdrop_version();
-        self.damage_full_next = true;
         // Publish live titlebar state for the GTK no-CSD shim: it
         // rechecks this flag per hook call, so toggling titlebars
         // here enables/disables stripping in already-running GTK
@@ -4447,10 +4474,9 @@ impl Kitwm {
                                 scale: 1.0,
                             },
                         );
-                        *frame.bar.as_mut().unwrap() = plan
-                            .bar_rect
-                            .map(|rect| rect.to_smithay())
-                            .unwrap_or(frame.bar.take().unwrap());
+                        if let Some(bar_rect) = plan.bar_rect {
+                            *frame.bar.as_mut().unwrap() = bar_rect.to_smithay();
+                        }
                     }
                 }
             }
@@ -6885,14 +6911,19 @@ impl Kitwm {
         for view in &mut self.views {
             for client in &mut view.clients {
                 if client.window == *window {
-                    let base = client.home.unwrap_or_else(|| {
-                        client
-                            .frame
-                            .as_ref()
-                            .map(|frame| frame.content.loc)
-                            .unwrap_or_else(|| (100, 100).into())
-                    });
-                    client.home = Some((base.x + dx, base.y + dy).into());
+                    // Base every move on the position on screen: a
+                    // stale `home` (set once at first placement, then
+                    // diverged by arranges and restores) made
+                    // absolute targets land wrong and deltas drift —
+                    // the y axis visibly desynced after the first
+                    // move.
+                    let current = client
+                        .frame
+                        .as_ref()
+                        .map(|frame| frame.content.loc)
+                        .or(client.home)
+                        .unwrap_or_else(|| (100, 100).into());
+                    client.home = Some((current.x + dx, current.y + dy).into());
                     client.floating = true;
                 }
             }

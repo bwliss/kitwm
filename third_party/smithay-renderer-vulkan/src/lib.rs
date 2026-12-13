@@ -708,18 +708,22 @@ impl VulkanRenderer {
         };
         let dirty = damage.and_then(|d| d.damage_since(cached.last_commit));
         let region = if cached.scratch.is_none() {
-            Some(full)
+            full
         } else if let Some(dirty) = dirty {
-            damage::bounding_rect(&dirty, texture.width, texture.height)
+            match damage::bounding_rect(&dirty, texture.width, texture.height) {
+                Some(region) => region,
+                // Degenerate damage (present, but clamps to nothing
+                // after the bounds intersection — viewporter crops,
+                // CSD buffer deltas) must not be dropped: the commit
+                // below would advance the damage base past it and the
+                // skipped texels would stay stale forever — a black
+                // or ghosted region no later frame repairs. Composite
+                // the full texture instead; this path is rare and one
+                // full blit beats a permanently wrong window.
+                None => full,
+            }
         } else {
-            Some(full)
-        };
-        let Some(region) = region else {
-            // No Vulkan submission can acquire the dependency for KMS. Preserve
-            // the commit and retry instead of waiting on the desktop thread.
-            crate::render_helpers::sync::require_ready(producer)?;
-            cached.last_commit = damage.map(|d| d.current_commit());
-            return Ok(CompositionStats::default());
+            full
         };
         let format = vk::Format::from_raw(texture.format as i32);
         let ctx = self
