@@ -239,8 +239,48 @@ fn icon_path_for_name(name: &str, preferred: &[String]) -> Option<PathBuf> {
         PathBuf::from("/usr/share/icons"),
         PathBuf::from("/usr/local/share/icons"),
     ];
+    // Every theme directory across every root, so the user's theme is
+    // searched everywhere before ANY hicolor copy wins. Root-first
+    // search used to let ~/.local/share/icons/hicolor beat the real
+    // theme installed in /usr/share/icons.
+    let mut themes: Vec<String> = preferred.to_vec();
     for root in &roots {
-        if let Some(hit) = search_icon_root(root, name, preferred) {
+        let Ok(read) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut entries: Vec<String> = read
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .collect();
+        entries.sort();
+        for entry in entries {
+            if entry == "hicolor" {
+                continue;
+            }
+            let matched = preferred.iter().any(|pref| entry.starts_with(pref.as_str()));
+            if matched || !themes.contains(&entry) {
+                if !themes.contains(&entry) {
+                    themes.push(entry);
+                }
+            }
+        }
+    }
+    for theme in &themes {
+        for root in &roots {
+            if let Some(hit) = search_theme_dir(&root.join(theme), name) {
+                return Some(hit);
+            }
+        }
+    }
+    // hicolor only after every real theme, in any root.
+    for root in &roots {
+        if let Some(hit) = search_theme_dir(&root.join("hicolor"), name) {
+            return Some(hit);
+        }
+    }
+    for root in &roots {
+        if let Some(hit) = try_icon_file(root, name) {
             return Some(hit);
         }
     }

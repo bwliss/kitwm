@@ -2251,7 +2251,7 @@ impl Bar {
                             let accent = style.buttons[MAXIMIZE].color;
                             let lum = (0.2126 * src[0] + 0.7152 * src[1] + 0.0722 * src[2])
                                 / 255.0;
-                            let ink = 0.25 + 0.75 * lum.clamp(0.0, 1.0);
+                            let ink = 0.65 + 0.35 * lum.clamp(0.0, 1.0);
                             for c in 0..3 {
                                 let contribution = accent[c] * ink * fa;
                                 let dst_v = pixels[index + c] as f32;

@@ -1715,7 +1715,22 @@ impl Kitwm {
         if self.dmabuf_global_created {
             return;
         }
-        let formats: Vec<_> = renderer.dmabuf_formats().into_iter().collect();
+        // Linear client buffers only: the compositor's Vulkan sampler
+        // renders NVIDIA block-linear imports black (OBS's EGL
+        // swapchain picks that modifier from this list). Linear is
+        // importable everywhere; the client's own GPU still renders
+        // into it normally.
+        let all_formats: Vec<_> = renderer.dmabuf_formats().into_iter().collect();
+        let mut formats: Vec<_> = all_formats
+            .iter()
+            .filter(|format| {
+                format.modifier == smithay::backend::allocator::Modifier::Linear
+            })
+            .cloned()
+            .collect();
+        if formats.is_empty() {
+            formats = all_formats;
+        }
         // Prefer the render node of the GPU the renderer actually
         // selected. Scanning /dev/dri for the first renderD* picks the
         // wrong GPU on multi-GPU systems (e.g. Intel iGPU renderD128
@@ -3352,6 +3367,15 @@ impl Kitwm {
         // next present recaptures atomically instead of reusing
         // patches from the previous mode (e.g. xray toggles).
         self.bump_backdrop_version();
+        // Icon theme/priority may have changed: drop resolved icons and
+        // let the next present re-resolve through the new order.
+        self.icon_cache.clear();
+        for view in &mut self.views {
+            for client in &mut view.clients {
+                client.titlebar.icon = None;
+                client.titlebar.icon_app_id.clear();
+            }
+        }
         // Publish live titlebar state for the GTK no-CSD shim: it
         // rechecks this flag per hook call, so toggling titlebars
         // here enables/disables stripping in already-running GTK
@@ -5313,9 +5337,6 @@ impl Kitwm {
                 // `maximize_progress` in scene; the manager mirror
                 // var waits (cleaned on the tick after it ends,
                 // when it samples settled at its goal).
-                if client.maximize_anim.is_some() {
-                    continue;
-                }
                 let key = AnimKey::new(client.id, Leaf::WindowsMove);
                 let ticked = {
                     let Some(var) = self.anim.get_mut(key) else {
@@ -6857,6 +6878,28 @@ impl Kitwm {
 
     fn close_window(&mut self, window: &Window) {
         self.begin_close_ghost(window);
+        // Move focus off a window that is already leaving: keeping it
+        // focused made a second Alt+F4 re-target the dying ghost and do
+        // nothing until the animation ended.
+        if self.focused.as_ref() == Some(window) {
+            let next = self
+                .views
+                .iter()
+                .flat_map(|view| {
+                    view.clients
+                        .iter()
+                        .rev()
+                        .filter(move |client| {
+                            client.visible(view.active_tags)
+                                && !client.minimized
+                                && client.closing_since.is_none()
+                                && &client.window != window
+                        })
+                        .map(|client| client.window.clone())
+                })
+                .next();
+            self.focus_window(next);
+        }
         if let Some(toplevel) = window.toplevel() {
             toplevel.send_close();
         } else if let Some(x11) = window.x11_surface() {
@@ -7856,24 +7899,25 @@ impl Kitwm {
             // success; a timeout fails honestly instead of lying.
             match frame.finish() {
                 Ok(sync) => {
-                    let deadline = std::time::Instant::now()
-                        + std::time::Duration::from_millis(100);
-                    let reached = loop {
+                    // Cap the wait at 2ms: the compositor used to
+                    // block up to 100ms per capture batch (OBS's 60fps
+                    // stream stalled every frame). The copy is already
+                    // queued; a late fence yields one late frame, not
+                    // a failed one.
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(2);
+                    let mut reached = false;
+                    while std::time::Instant::now() < deadline {
                         if sync.is_reached() {
-                            break true;
+                            reached = true;
+                            break;
                         }
-                        if std::time::Instant::now() >= deadline {
-                            break false;
-                        }
-                        std::thread::sleep(std::time::Duration::from_micros(100));
-                    };
-                    tracing::debug!(reached, "dmabuf capture batch sync");
-                    if reached {
-                        Batch::Submitted(recorded)
-                    } else {
-                        tracing::warn!("dmabuf capture batch fence not reached in 100ms");
-                        Batch::Failed
+                        std::thread::sleep(std::time::Duration::from_micros(50));
                     }
+                    if !reached {
+                        tracing::debug!("dmabuf capture batch fence still pending; submitting");
+                    }
+                    Batch::Submitted(recorded)
                 }
                 Err(err) => {
                     tracing::warn!(?err, "dmabuf capture batch finish failed");

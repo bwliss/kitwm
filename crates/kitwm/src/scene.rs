@@ -881,9 +881,6 @@ where
                 if !view.client_visible_on(client, active) || client.minimized || client.closing_since.is_some() || state.genie.as_ref().is_some_and(|g| &g.window == &client.window) {
                     continue;
                 }
-                if client.maximize_anim.is_some() {
-                    continue;
-                }
                 let Some(frame) = client.frame.as_ref() else {
                     continue;
                 };
@@ -1056,9 +1053,6 @@ where
             let active = view.active_tags | if view_index == 0 { old_workspace } else { 0 };
             for client in &view.clients {
                 if !view.client_visible_on(client, active) || client.minimized || client.closing_since.is_some() || state.genie.as_ref().is_some_and(|g| &g.window == &client.window) {
-                    continue;
-                }
-                if client.maximize_anim.is_some() {
                     continue;
                 }
                 let Some(frame) = client.frame.as_ref() else {
@@ -3019,9 +3013,12 @@ pub fn draw_windows_local_blur(
                 || move_goal_rect(state, client)
                     .is_some_and(|goal| buffer_geo == phys_rect(goal, scale).size);
             let dst_rect = visual_phys.unwrap_or(content_phys);
-            // Interactive resize: natural buffer size, cropped by the
-            // visible clip (Hyprland squish), blur fills the exposed edge.
-            if state.edge_resize_active && visual_phys.is_none() {
+            // Interactive resize and maximize: natural buffer size,
+            // cropped by the visible clip (Hyprland squish), blur fills
+            // the exposed edge. Stretching the stale buffer to the new
+            // box is what showed full-size smeared content before the
+            // client committed its resize.
+            if (state.edge_resize_active && visual_phys.is_none()) || max_visual.is_some() {
                 None
             } else {
                 (src_rect != dst_rect).then_some((src_rect, dst_rect))
@@ -3042,7 +3039,7 @@ pub fn draw_windows_local_blur(
             titlebar_radius: settings.titlebar.radius.max(0) as f32,
             titlebar_bottom_radius: settings.titlebar.bottom_radius.max(0) as f32,
             alpha,
-            stretch_allowed: true,
+            stretch_allowed: max_visual.is_none(),
             natural_visual,
             titlebar_present: attached_bar,
             titlebar_attached: settings.titlebar.attached,
@@ -5382,25 +5379,36 @@ pub fn draw_overview(
             .map(|index| (index, overview.windows[index].clone()))
     });
     if let Some((index, window)) = pending {
-        let (w, h) = state
+        let cell = state
+            .overview
+            .as_ref()
+            .and_then(|overview| overview.cell_rects.get(index).copied())
+            .map(|cell| (cell.size.w.max(1), cell.size.h.max(1)))
+            .unwrap_or((1, 1));
+        let content_w = state
             .views
             .iter()
             .flat_map(|view| view.clients.iter())
             .find(|client| client.window == window)
             .map(|client| {
-                let content = client
+                client
                     .frame
                     .as_ref()
-                    .map(|frame| frame.content.size)
-                    .unwrap_or_else(|| window.geometry().size);
-                (
-                    ((content.w as f64) * scale).round() as i32,
-                    ((content.h as f64) * scale).round() as i32,
-                )
+                    .map(|frame| frame.content.size.w)
+                    .unwrap_or_else(|| window.geometry().size.w)
+                    .max(1)
             })
-            .unwrap_or((1, 1));
+            .unwrap_or(1);
+        // Render the thumbnail at cell size instead of full window
+        // size: a 1080p Electron window used to cost a full-size pass
+        // per present while the grid filled.
+        let thumb_scale = if content_w > 0 {
+            f64::from(cell.0) / f64::from(content_w)
+        } else {
+            scale
+        };
         let captured =
-            capture_window_texture(renderer, target, &window, w.max(1), h.max(1), scale);
+            capture_window_texture(renderer, target, &window, cell.0, cell.1, thumb_scale);
         if let Some(overview) = state.overview.as_mut() {
             if let Some(texture) = captured {
                 overview.snapshots[index] = texture;
