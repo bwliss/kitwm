@@ -2148,9 +2148,22 @@ impl Bar {
         };
         if let Some(icon_x) = icon_x {
             let icon_y = shadow_pad + (self.height - icon_size) / 2;
-            if let Some(icon) = &self.icon {
+            if let Some(icon_arc) = &self.icon {
                 // Resolved app icon: bilinear-sampled into the icon
                 // box (fit-inside, centered) under the rounded clip.
+                // Large sources are filtered down to about twice the
+                // slot first (see appicon::downscale_for_slot):
+                // sampling a 256px raster at ~26px skips texels and
+                // the artwork's own edges come out jagged. The bar
+                // raster is cached, so this runs once per style.
+                let slot = (icon_size.max(1) as u32).saturating_mul(2);
+                let filtered = if icon_arc.w > slot || icon_arc.h > slot {
+                    crate::appicon::downscale_for_slot(icon_arc, slot)
+                } else {
+                    None
+                };
+                let icon: &crate::appicon::DecodedIcon =
+                    filtered.as_deref().unwrap_or_else(|| icon_arc.as_ref());
                 let iw = icon.w.max(1) as f32;
                 let ih = icon.h.max(1) as f32;
                 let dst = icon_size as f32;

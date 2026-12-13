@@ -273,6 +273,35 @@ pub fn load_icon_file(path: &Path) -> Option<DecodedIcon> {
     })
 }
 
+/// Filters an icon down so its longest edge fits `max_edge`
+/// (Lanczos3, aspect preserved). Blitting a large source into a
+/// ~26px slot skips several texels per step and aliases hard, so
+/// the bar pre-filters to about twice the slot and lets its own
+/// bilinear fit handle the rest. Returns `None` for degenerate or
+/// already-small input, leaving the caller the original.
+pub fn downscale_for_slot(
+    icon: &DecodedIcon,
+    max_edge: u32,
+) -> Option<std::sync::Arc<DecodedIcon>> {
+    if icon.w == 0 || icon.h == 0 || max_edge == 0 {
+        return None;
+    }
+    let scale = f64::from(max_edge) / f64::from(icon.w.max(icon.h));
+    if scale >= 1.0 {
+        return None;
+    }
+    let new_w = ((f64::from(icon.w) * scale).round() as u32).max(1);
+    let new_h = ((f64::from(icon.h) * scale).round() as u32).max(1);
+    let image = image::RgbaImage::from_raw(icon.w, icon.h, icon.rgba.clone())?;
+    let resized =
+        image::imageops::resize(&image, new_w, new_h, image::imageops::FilterType::Lanczos3);
+    Some(std::sync::Arc::new(DecodedIcon {
+        w: new_w,
+        h: new_h,
+        rgba: resized.into_raw(),
+    }))
+}
+
 /// Full resolution: app id -> decoded icon (cached by callers).
 /// `preferred` is the configured theme priority list.
 pub fn resolve(app_id: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>> {
