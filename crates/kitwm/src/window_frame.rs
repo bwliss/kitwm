@@ -358,16 +358,13 @@ pub fn scaled_center_outer(content: LogicalRect, outer: LogicalRect, factor: f64
     }
     let w = ((f64::from(content.size.w) * factor).round() as i32).max(1);
     let h = ((f64::from(content.size.h) * factor).round() as i32).max(1);
-    let cx = f64::from(outer.loc.x) + f64::from(outer.size.w) / 2.0;
-    let cy = f64::from(outer.loc.y) + f64::from(outer.size.h) / 2.0;
-    Rectangle::new(
-        (
-            (cx - f64::from(w) / 2.0).round() as i32,
-            (cy - f64::from(h) / 2.0).round() as i32,
-        )
-            .into(),
-        (w, h).into(),
-    )
+    let ox = (f64::from(outer.loc.x) + f64::from(outer.size.w) * (1.0 - factor) / 2.0)
+        .round() as i32;
+    let oy = (f64::from(outer.loc.y) + f64::from(outer.size.h) * (1.0 - factor) / 2.0)
+        .round() as i32;
+    let dx = (f64::from(content.loc.x - outer.loc.x) * factor).round() as i32;
+    let dy = (f64::from(content.loc.y - outer.loc.y) * factor).round() as i32;
+    Rectangle::new((ox + dx, oy + dy).into(), (w, h).into())
 }
 
 /// Pop-in current rects `(outer, content)` at eased progress, reusing
@@ -863,13 +860,17 @@ mod tests {
         let content = rect(10, 50, 400, 260);
         let outer = rect(10, 10, 400, 300);
         let scaled = scaled_center_outer(content, outer, 0.5);
-        assert_eq!(scaled, rect(110, 95, 200, 130));
+        // The whole outer box scales around its centre; the content
+        // keeps its offset inside it, so the settled frame is exactly
+        // the goal (no bar-height hop at the end of the animation).
+        assert_eq!(scaled, rect(110, 105, 200, 130));
+        let scaled_outer = rect(110, 85, 200, 150);
         assert_eq!(
-            2 * scaled.loc.x + scaled.size.w,
+            2 * scaled_outer.loc.x + scaled_outer.size.w,
             2 * outer.loc.x + outer.size.w
         );
         assert_eq!(
-            2 * scaled.loc.y + scaled.size.h,
+            2 * scaled_outer.loc.y + scaled_outer.size.h,
             2 * outer.loc.y + outer.size.h
         );
         // Settled factor is the identity.

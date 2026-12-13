@@ -176,6 +176,9 @@ pub struct Appearance {
     /// Empty means: the GTK icon theme from settings.ini, then
     /// hicolor. Set via `kit.appearance(icon_theme_priority=[...])`.
     pub icon_theme_priority: Vec<String>,
+    /// Encode the output as HDR10 (BT.2020 primaries, PQ transfer).
+    /// Requires a renderer with colour management and a 10-bit path.
+    pub hdr: bool,
 }
 
 /// Drop-shadow parameters, modelled on Hyprland's shadow options.
@@ -322,6 +325,7 @@ impl Default for Appearance {
             workspace_count: 10,
             scale: None,
             icon_theme_priority: Vec::new(),
+            hdr: false,
         }
     }
 }

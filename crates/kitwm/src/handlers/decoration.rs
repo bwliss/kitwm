@@ -75,6 +75,17 @@ fn ssd_forced_list(hay: &str) -> bool {
         "figma",
         "zed",
         "dev.zed",
+        // Apps whose own headerbar/title strip must not double a Kit bar.
+        "ghostty",
+        "firefox",
+        "librewolf",
+        "waterfox",
+        "floorp",
+        "mullvad",
+        "zen browser",
+        "zen_browser",
+        "zen-browser",
+        "io.github.zen_browser.zen",
     ]
     .iter()
     .any(|needle| hay.contains(needle))

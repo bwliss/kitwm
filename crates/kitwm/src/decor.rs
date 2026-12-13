@@ -822,6 +822,37 @@ pub fn gpu_shadow_spec(
 /// vendored gradient/rounding shader (`draw_border_direct`) instead
 /// of the CPU-rasterized ring texture. Multi-stop gradients (>2)
 /// stay on the CPU path (the shader interpolates two stops).
+/// GPU shadow spec for an arbitrary silhouette (genie flights and
+/// closing ghosts), where the client's live frame may be absent. The
+/// appearance section plus the client's resolved style supply the
+/// values; no frame geometry is read.
+#[must_use]
+pub fn gpu_shadow_spec_rect(
+    settings: &Settings,
+    client: &ClientEntry,
+    focused: bool,
+    sil: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+) -> Option<GpuShadowSpec> {
+    if client.game_mode_active() || client.fullscreen || client.fake_fullscreen {
+        return None;
+    }
+    let effective = effective(settings, client, focused);
+    if !effective.shadow_enabled || effective.shadow_opacity <= 0.001 {
+        return None;
+    }
+    let r = effective.radius.max(0) as f32;
+    Some(GpuShadowSpec {
+        sil,
+        attached: false,
+        radii: [r; 4],
+        blur: effective.shadow_blur,
+        offset_x: effective.shadow_offset_x,
+        offset_y: effective.shadow_offset_y,
+        color: effective.shadow_color,
+        opacity: effective.shadow_opacity,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct GpuBorderSpec {
     pub include_titlebar: bool,

@@ -598,9 +598,14 @@ impl VulkanNested {
             let target = self.target.as_ref().unwrap().clone();
             state.consume_pending_maximize(&mut self.renderer, &target, scale);
         }
-        let _color = self
-            .renderer
-            .output_color_scope(Some(ColorDescription::srgb()));
+        let color = if state.settings.appearance.hdr
+            && self.renderer.supports_color_management()
+        {
+            ColorDescription::bt2020_pq()
+        } else {
+            ColorDescription::srgb()
+        };
+        let _color = self.renderer.output_color_scope(Some(color));
         let (mut layers_ms, mut windows_ms, mut chrome_ms) = (0u128, 0u128, 0u128);
         {
             let xray = state.settings.effects.blur_xray;

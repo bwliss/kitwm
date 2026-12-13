@@ -579,6 +579,9 @@ pub struct OverviewState {
     pub cell_rects: Vec<Rectangle<i32, Physical>>,
     pub windows: Vec<Window>,
     pub snapshots: Vec<copland::vulkan::VulkanTexture>,
+    /// Which thumbnails have been captured. One is filled per present
+    /// so opening the grid never blocks on rendering every window.
+    pub captured: Vec<bool>,
 }
 
 /// Window switcher state.
@@ -2412,12 +2415,37 @@ impl Kitwm {
                                 ),
                             )
                         });
-                    self.pending_maximize = Some(PendingMaximize {
-                        window: window.clone(),
-                        maximized,
-                        old_content,
-                        old_outer,
-                    });
+                    // Arm immediately: the maximization is a live
+                    // morph through the visual rect, so waiting for a
+                    // later present to "consume" a pending change only
+                    // delayed the animation's start (it felt like the
+                    // window sat still, then jumped).
+                    self.apply_set_maximized(window, maximized);
+                    if let Some(new_frame) = self.window_frame(window) {
+                        let started = std::time::Instant::now();
+                        for view in &mut self.views {
+                            for client in &mut view.clients {
+                                if client.window == *window {
+                                    client.maximize_anim = Some(crate::view::MaximizeAnim {
+                                        started,
+                                        old_content,
+                                        new_content: new_frame.content,
+                                        old_outer,
+                                        snapshot: None,
+                                    });
+                                    self.anim.begin(
+                                        crate::anim_tree::AnimKey::new(
+                                            client.id,
+                                            crate::anim_tree::Leaf::WindowsMove,
+                                        ),
+                                        rect_to_geom(old_content),
+                                        rect_to_geom(new_frame.content),
+                                        started,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     self.mark_dirty();
                     return;
                 }
@@ -2464,7 +2492,7 @@ impl Kitwm {
                                 old_content: pending.old_content,
                                 new_content: new_frame.content,
                                 old_outer: pending.old_outer,
-                                snapshot: snapshot.clone(),
+                                snapshot: Some(snapshot.clone()),
                             });
                             // Mirror the flight onto the manager so
                             // `tick_all` tracks its lifecycle. There
@@ -5478,6 +5506,7 @@ impl Kitwm {
                     cell_rects: Vec::new(),
                     windows: Vec::new(),
                     snapshots: Vec::new(),
+                    captured: Vec::new(),
                 })
             }
             "leaveoverview" => self.overview = None,
@@ -5489,6 +5518,7 @@ impl Kitwm {
                             cell_rects: Vec::new(),
                             windows: Vec::new(),
                             snapshots: Vec::new(),
+                            captured: Vec::new(),
                         });
                     }
                 } else if arg == "0" {
@@ -5501,6 +5531,7 @@ impl Kitwm {
                         cell_rects: Vec::new(),
                         windows: Vec::new(),
                         snapshots: Vec::new(),
+                        captured: Vec::new(),
                     });
                 }
             }
@@ -5592,6 +5623,10 @@ impl Kitwm {
         // Always inject: the shim self-gates on the live flag file
         // (written on every config apply), so spawned apps follow
         // titlebar toggles without restarting either way.
+        // Gecko reserves a titlebar strip inside its surface unless
+        // told the server provides decorations. Set this regardless of
+        // the GTK shim's presence.
+        cmd.env("MOZ_GTK_TITLEBAR_DECORATION", "server");
         const LIB: &str = "/usr/local/lib/kit-gtk-nocsd.so";
         if !std::path::Path::new(LIB).exists() {
             return;
@@ -6100,13 +6135,17 @@ impl Kitwm {
                 }
             }
             "tagmon" => tracing::trace!("tagmon: single output, ignored"),
+            "togglehdr" => {
+                self.settings.appearance.hdr = !self.settings.appearance.hdr;
+                self.mark_dirty();
+                tracing::info!(hdr = self.settings.appearance.hdr, "HDR output toggled");
+            }
             "disable_monitor"
             | "enable_monitor"
             | "toggle_monitor"
             | "sleep_monitor"
             | "wakeup_monitor"
             | "sleep_toggle_monitor"
-            | "togglehdr"
             | "destroy_all_virtual_output"
             | "toggle_trackpad_enable" => {
                 tracing::trace!(action, "single-output/no-hardware no-op");

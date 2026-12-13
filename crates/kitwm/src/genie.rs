@@ -744,6 +744,143 @@ fn wait_frame(renderer: &mut NativeRenderer, sync: &smithay::backend::renderer::
 }
 
 /// Draws the active genie animation, if any.
+/// Renders the genie's warped silhouette as a solid shadow colour into
+/// an offscreen texture, blurs it, and returns the texture plus the
+/// screen rect it must be drawn at. This is the shape copy the sheet
+/// itself uses, so the shadow follows the fold instead of staying a
+/// rectangle behind it.
+#[allow(clippy::too_many_arguments)]
+fn build_warped_shadow(
+    renderer: &mut NativeRenderer,
+    blur: &mut NativeBlur,
+    grid: &[[f32; 2]],
+    segs: usize,
+    scale: f64,
+    spec: &crate::decor::GpuShadowSpec,
+    format: Fourcc,
+) -> Option<(
+    copland::vulkan::VulkanTexture,
+    Rectangle<i32, Physical>,
+)> {
+    use smithay::backend::renderer::Frame as _;
+    let ox = f64::from(spec.offset_x) * scale;
+    let oy = f64::from(spec.offset_y) * scale;
+    let blur_px = f64::from(spec.blur) * scale;
+    let pad = (blur_px * 3.0).ceil() as i32 + 2;
+    let padx = pad + ox.abs().ceil() as i32;
+    let pady = pad + oy.abs().ceil() as i32;
+    // Union of the warped vertices, rounded out and expanded for the
+    // blur support plus the drop offset.
+    let (mut x0, mut y0, mut x1, mut y1) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for v in grid {
+        x0 = x0.min(f64::from(v[0]));
+        y0 = y0.min(f64::from(v[1]));
+        x1 = x1.max(f64::from(v[0]));
+        y1 = y1.max(f64::from(v[1]));
+    }
+    let loc: Point<i32, Physical> = Point::<i32, Logical>::from((
+        x0.floor() as i32,
+        y0.floor() as i32,
+    ))
+    .to_physical_precise_round(scale);
+    let end: Point<i32, Physical> = Point::<i32, Logical>::from((
+        x1.ceil() as i32,
+        y1.ceil() as i32,
+    ))
+    .to_physical_precise_round(scale);
+    let dest = Rectangle::<i32, Physical>::new(
+        (loc.x - padx, loc.y - pady).into(),
+        (
+            (end.x - loc.x) + 2 * padx,
+            (end.y - loc.y) + 2 * pady,
+        )
+            .into(),
+    );
+    if dest.size.w <= 0 || dest.size.h <= 0 {
+        return None;
+    }
+    let w = dest.size.w as f64;
+    let h = dest.size.h as f64;
+    let vertex = |index: usize| -> copland::vulkan::MeshGpuVertex {
+        let row = index / (segs + 1);
+        let col = index % (segs + 1);
+        let g = grid[index];
+        copland::vulkan::MeshGpuVertex {
+            position: [
+                ((f64::from(g[0]) * scale + ox - f64::from(dest.loc.x)) / w) as f32,
+                ((f64::from(g[1]) * scale + oy - f64::from(dest.loc.y)) / h) as f32,
+            ],
+            uv: [col as f32 / segs as f32, row as f32 / segs as f32],
+        }
+    };
+    let mut vertices = Vec::with_capacity(segs * segs * 6);
+    for row in 0..segs {
+        for col in 0..segs {
+            let a = row * (segs + 1) + col;
+            let b = a + 1;
+            let c = a + segs + 1;
+            let d = c + 1;
+            vertices.extend([vertex(a), vertex(b), vertex(c), vertex(b), vertex(d), vertex(c)]);
+        }
+    }
+    // Solid shadow colour, sampled through the same mesh.
+    let mut solid = renderer.create_buffer(Fourcc::Abgr8888, (1, 1).into()).ok()?;
+    {
+        let mut fb = renderer.bind(&mut solid).ok()?;
+        let mut frame = renderer
+            .render(&mut fb, (1, 1).into(), Transform::Normal)
+            .ok()?;
+        frame
+            .clear(
+                [spec.color[0], spec.color[1], spec.color[2], 1.0].into(),
+                &[Rectangle::from_size((1, 1).into())],
+            )
+            .ok()?;
+        let _ = frame.finish().ok()?;
+    }
+    let mut silhouette = renderer
+        .create_buffer(
+            format,
+            Size::<i32, Buffer>::from((dest.size.w, dest.size.h)),
+        )
+        .ok()?;
+    {
+        let mut fb = renderer.bind(&mut silhouette).ok()?;
+        let mut frame = renderer
+            .render(&mut fb, dest.size, Transform::Normal)
+            .ok()?;
+        let full = [Rectangle::from_size(dest.size)];
+        frame.clear([0.0; 4].into(), &full).ok()?;
+        frame
+            .draw_mesh_texture(
+                &solid,
+                Rectangle::from_size(dest.size),
+                &full,
+                vertices,
+                [1.0, 1.0],
+                1.0,
+            )
+            .ok()?;
+        let _ = frame.finish().ok()?;
+    }
+    renderer.recycle_offscreen(solid);
+    let options = copland::vulkan::BlurOptions {
+        passes: 2,
+        offset: (f64::from(spec.blur) * scale * 0.6).max(1.0),
+        downsample: true,
+        noise: 0.0,
+        noise_mono: true,
+    };
+    let (blurred, _sync) = blur.render(renderer, &silhouette, options).ok()?;
+    renderer.recycle_offscreen(silhouette);
+    Some((blurred, dest))
+}
+
 pub fn draw(
     renderer: &mut NativeRenderer,
     target: &mut VulkanTexture,
@@ -876,6 +1013,29 @@ pub fn draw(
         f64::from(transform.warp_progress),
         f64::from(params.tail_fade),
     ) as f32;
+    // Rect-based spec: unfold flights have no live frame (the window is
+    // minimized), so the frame-bound builder would return None.
+    let genie_spec = state
+        .views
+        .iter()
+        .flat_map(|view| view.clients.iter())
+        .find(|client| client.window == animation.window)
+        .and_then(|client| {
+            crate::decor::gpu_shadow_spec_rect(
+                &state.settings,
+                client,
+                state.focused.as_ref() == Some(&animation.window),
+                bbox,
+            )
+        });
+    let shadow_alpha = genie_spec
+        .as_ref()
+        .map_or(0.0, |spec| spec.opacity * alpha);
+    let warped_shadow = genie_spec.as_ref().and_then(|spec| {
+        let format = smithay::backend::renderer::Texture::format(target)
+            .unwrap_or(Fourcc::Abgr8888);
+        build_warped_shadow(renderer, blur, &grid, SEGS, scale, spec, format)
+    });
     let draw = (|| -> anyhow::Result<()> {
         let mut framebuffer = renderer.bind(target).context("binding the genie target")?;
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -888,37 +1048,25 @@ pub fn draw(
                 Err(err) => return Err(err).context("starting the genie frame"),
             }
         };
-        // Keep the window's shadow through the flight: GPU-shadow
-        // windows have no CPU decoration baked into the snapshot, so
-        // without this the shadow popped out the instant the fold
-        // started. Drawn at the animated silhouette and faded with
-        // the same tail alpha, it shrinks into the dock with the
-        // sheet instead of vanishing.
-        if let Some(spec) = state
-            .views
-            .iter()
-            .flat_map(|view| view.clients.iter())
-            .find(|client| client.window == animation.window)
-            .and_then(|client| {
-                crate::decor::gpu_shadow_spec(
-                    &state.settings,
-                    client,
-                    state.focused.as_ref() == Some(&animation.window),
+        // The shadow is a blurred copy of the warped silhouette, drawn
+        // behind the sheet so it folds with it.
+        if let Some((shadow, dest)) = &warped_shadow {
+            let full_src = Rectangle::<f64, Buffer>::from_size((
+                f64::from(shadow.width),
+                f64::from(shadow.height),
+            )
+                .into());
+            frame
+                .render_texture_from_to(
+                    shadow,
+                    full_src,
+                    *dest,
+                    &[Rectangle::from_size(destination.size)],
+                    &[],
+                    Transform::Normal,
+                    shadow_alpha,
                 )
-            })
-        {
-            let rect = transform.rect;
-            let sil = Rectangle::new(
-                (rect.0.round() as i32, rect.1.round() as i32).into(),
-                (
-                    (rect.2.round() as i32).max(1),
-                    (rect.3.round() as i32).max(1),
-                )
-                    .into(),
-            );
-            if let Err(err) = crate::scene::draw_gpu_shadow(&mut frame, &spec, sil, scale, alpha) {
-                tracing::warn!(?err, "genie shadow draw failed; skipping");
-            }
+                .context("drawing the genie shadow")?;
         }
         frame
             .draw_mesh_texture(

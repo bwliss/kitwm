@@ -865,6 +865,18 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
         let scale = output.current_scale().fractional_scale();
         state.poll_config();
         state.poll_lock();
+        // Output colour encoding for this frame: HDR10 (BT.2020/PQ)
+        // when enabled and the renderer supports colour management,
+        // ordinary sRGB otherwise. The scope stays alive through the
+        // draws and restores the previous state on drop.
+        let output_color = if state.settings.appearance.hdr
+            && renderer.supports_color_management()
+        {
+            Some(copland::vulkan::ColorDescription::bt2020_pq())
+        } else {
+            Some(copland::vulkan::ColorDescription::srgb())
+        };
+        let _color_scope = renderer.output_color_scope(output_color);
         let frame_start = std::time::Instant::now();
         let mut ph_layers_lo = 0u128;
         let mut ph_windows = 0u128;

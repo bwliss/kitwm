@@ -385,18 +385,20 @@ fn scaled_center_outer(
     if factor >= 0.999 || content.size.w <= 0 || content.size.h <= 0 {
         return content;
     }
+    // Scale the OUTER frame around its centre and derive the content
+    // from it. Centring the content on the outer centre put the
+    // animation half a bar too high and snapped it down at the end.
     let w = ((f64::from(content.size.w) * factor).round() as i32).max(1);
     let h = ((f64::from(content.size.h) * factor).round() as i32).max(1);
-    let cx = f64::from(outer.loc.x) + f64::from(outer.size.w) / 2.0;
-    let cy = f64::from(outer.loc.y) + f64::from(outer.size.h) / 2.0;
-    Rectangle::new(
-        (
-            (cx - f64::from(w) / 2.0).round() as i32,
-            (cy - f64::from(h) / 2.0).round() as i32,
-        )
-            .into(),
-        (w, h).into(),
-    )
+    let ox = (f64::from(outer.loc.x)
+        + f64::from(outer.size.w) * (1.0 - factor) / 2.0)
+        .round() as i32;
+    let oy = (f64::from(outer.loc.y)
+        + f64::from(outer.size.h) * (1.0 - factor) / 2.0)
+        .round() as i32;
+    let dx = (f64::from(content.loc.x - outer.loc.x) * factor).round() as i32;
+    let dy = (f64::from(content.loc.y - outer.loc.y) * factor).round() as i32;
+    Rectangle::new((ox + dx, oy + dy).into(), (w, h).into())
 }
 
 /// Shrinks a physical rect toward its centre (open-zoom grow target).
@@ -2622,7 +2624,12 @@ pub(crate) fn draw_gpu_shadow(
         sil.size.w as f32,
         sil.size.h as f32,
     ];
-    pc.window_geometry = pc.geometry;
+    // Filled shadow: keep window_geometry zero so the shader does not
+    // carve a hole. The window (and its frost patch) draws over the
+    // interior afterwards, so only the outside remains visible — and
+    // the outline/hole math that drifted during resizes and offset
+    // shadows is gone entirely.
+    pc.window_geometry = [0.0; 4];
     pc.params = [sigma, 1.0, spec.opacity * alpha, 0.0];
     frame.draw_shadow_direct(canvas, &[Rectangle::from_size(canvas.size)], pc)
 }
@@ -3222,9 +3229,36 @@ pub fn draw_windows_local_blur(
      -> anyhow::Result<()> {
         let entry_started = std::time::Instant::now();
         frame.set_content_alpha(entry.alpha);
+        // Open/maximize visuals scale the content; chrome follows the
+        // same factor so the shadow and border grow with the window
+        // instead of sitting at full size around a small frame.
+        let visual_outer = entry.visual_phys.map(|visual| {
+            let f = f64::from(visual.size.w)
+                / f64::from(entry.content_phys.size.w.max(1));
+            Rectangle::new(
+                (
+                    (f64::from(visual.loc.x)
+                        - f64::from(entry.content_phys.loc.x - entry.outer_phys.loc.x) * f)
+                        .round() as i32,
+                    (f64::from(visual.loc.y)
+                        - f64::from(entry.content_phys.loc.y - entry.outer_phys.loc.y) * f)
+                        .round() as i32,
+                )
+                    .into(),
+                (
+                    (f64::from(entry.outer_phys.size.w) * f).round() as i32,
+                    (f64::from(entry.outer_phys.size.h) * f).round() as i32,
+                )
+                    .into(),
+            )
+        });
+        let visual_transform = entry
+            .visual_phys
+            .map(|visual| (entry.content_phys, visual))
+            .or(entry.content_transform);
         if let Some(spec) = &entry.gpu_shadow {
             let sil = if spec.attached {
-                entry.outer_phys
+                visual_outer.unwrap_or(entry.outer_phys)
             } else {
                 entry.visual_phys.unwrap_or(entry.content_phys)
             };
@@ -3238,7 +3272,7 @@ pub fn draw_windows_local_blur(
                 full_damage,
                 draw_scale,
                 None,
-                entry.content_transform,
+                visual_transform,
             )?;
         }
         if let Some((texture, captured, patch_dest)) = patch {
@@ -3399,7 +3433,7 @@ pub fn draw_windows_local_blur(
         }
         if let Some(spec) = &entry.gpu_border {
             let dst = if spec.include_titlebar {
-                entry.outer_phys
+                visual_outer.unwrap_or(entry.outer_phys)
             } else {
                 entry.visual_phys.unwrap_or(entry.content_phys)
             };
@@ -5286,12 +5320,15 @@ pub fn draw_overview(
         (target.width as i32, target.height as i32).into();
     let full = [Rectangle::from_size(size)];
 
-    // Populate windows + snapshots + cell rects on first draw.
-    let needs_capture = state
+    // Populate the grid once (cheap), then capture one thumbnail per
+    // present. Opening the grid used to render every window into a
+    // texture in the first frame — with blur-heavy windows that
+    // stalled the compositor for a noticeable moment.
+    if state
         .overview
         .as_ref()
-        .is_some_and(|o| o.windows.is_empty() && o.snapshots.is_empty());
-    if needs_capture {
+        .is_some_and(|o| o.windows.is_empty())
+    {
         let windows: Vec<smithay::desktop::Window> = state
             .views
             .first()
@@ -5302,33 +5339,6 @@ pub fn draw_overview(
                     .collect()
             })
             .unwrap_or_default();
-        let mut snapshots = Vec::new();
-        for window in &windows {
-            let (w, h) = state
-                .views
-                .iter()
-                .flat_map(|view| view.clients.iter())
-                .find(|client| &client.window == window)
-                .map(|client| {
-                    let frame = client.frame.as_ref();
-                    let content = frame
-                        .map(|f| f.content.size)
-                        .unwrap_or_else(|| window.geometry().size);
-                    (
-                        (content.w as f64 * scale).round() as i32,
-                        (content.h as f64 * scale).round() as i32,
-                    )
-                })
-                .unwrap_or((1, 1));
-            match capture_window_texture(renderer, target, window, w.max(1), h.max(1), scale) {
-                Some(texture) => snapshots.push(texture),
-                None => snapshots.push(
-                    renderer
-                        .create_buffer(Fourcc::Abgr8888, (1, 1).into())
-                        .unwrap_or_else(|_| texture_placeholder(renderer)),
-                ),
-            }
-        }
         let count = windows.len().max(1);
         let cols = ((count as f64).sqrt().ceil() as i32).max(1);
         let margin = (32.0 * scale) as i32;
@@ -5352,10 +5362,50 @@ pub fn draw_overview(
                 (cell_w, cell_h).into(),
             ));
         }
+        let placeholder = renderer
+            .create_buffer(Fourcc::Abgr8888, (1, 1).into())
+            .unwrap_or_else(|_| texture_placeholder(renderer));
+        let snapshots = vec![placeholder; count];
         if let Some(overview) = state.overview.as_mut() {
             overview.windows = windows;
             overview.snapshots = snapshots;
             overview.cell_rects = cell_rects;
+            overview.captured = vec![false; count];
+        }
+    }
+    // Fill one missing thumbnail this present.
+    let pending = state.overview.as_ref().and_then(|overview| {
+        overview
+            .captured
+            .iter()
+            .position(|captured| !*captured)
+            .map(|index| (index, overview.windows[index].clone()))
+    });
+    if let Some((index, window)) = pending {
+        let (w, h) = state
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| client.window == window)
+            .map(|client| {
+                let content = client
+                    .frame
+                    .as_ref()
+                    .map(|frame| frame.content.size)
+                    .unwrap_or_else(|| window.geometry().size);
+                (
+                    ((content.w as f64) * scale).round() as i32,
+                    ((content.h as f64) * scale).round() as i32,
+                )
+            })
+            .unwrap_or((1, 1));
+        let captured =
+            capture_window_texture(renderer, target, &window, w.max(1), h.max(1), scale);
+        if let Some(overview) = state.overview.as_mut() {
+            if let Some(texture) = captured {
+                overview.snapshots[index] = texture;
+            }
+            overview.captured[index] = true;
         }
     }
 

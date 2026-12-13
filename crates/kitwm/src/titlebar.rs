@@ -2243,8 +2243,17 @@ impl Bar {
                             shadow_pad + icon_x + px,
                             icon_y + py,
                         ) {
+                            // Monochromeize, then tint with the accent:
+                            // luminance keeps the artwork's shape, the
+                            // floor keeps dark glyphs readable, and the
+                            // result reads as part of the bar instead of
+                            // a pasted colourful badge.
+                            let accent = style.buttons[MAXIMIZE].color;
+                            let lum = (0.2126 * src[0] + 0.7152 * src[1] + 0.0722 * src[2])
+                                / 255.0;
+                            let ink = 0.25 + 0.75 * lum.clamp(0.0, 1.0);
                             for c in 0..3 {
-                                let contribution = src[c] * fa;
+                                let contribution = accent[c] * ink * fa;
                                 let dst_v = pixels[index + c] as f32;
                                 pixels[index + c] =
                                     (contribution + dst_v * (1.0 - fa)).round().clamp(0.0, 255.0) as u8;

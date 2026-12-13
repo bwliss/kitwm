@@ -51,8 +51,9 @@ pub struct MaximizeAnim {
     /// Outer rect (incl. titlebar/border/shadow margins) the snapshot
     /// was captured from (logical).
     pub old_outer: Rectangle<i32, Logical>,
-    /// Snapshot of the old appearance (content-sized texture).
-    pub snapshot: copland::vulkan::VulkanTexture,
+    /// Legacy snapshot of the old appearance; the live morph no longer
+    /// reads it.
+    pub snapshot: Option<copland::vulkan::VulkanTexture>,
 }
 
 /// Fullscreen auto-hide titlebar state: reveal started at
