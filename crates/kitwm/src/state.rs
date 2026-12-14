@@ -2430,37 +2430,16 @@ impl Kitwm {
                                 ),
                             )
                         });
-                    // Arm immediately: the maximization is a live
-                    // morph through the visual rect, so waiting for a
-                    // later present to "consume" a pending change only
-                    // delayed the animation's start (it felt like the
-                    // window sat still, then jumped).
-                    self.apply_set_maximized(window, maximized);
-                    if let Some(new_frame) = self.window_frame(window) {
-                        let started = std::time::Instant::now();
-                        for view in &mut self.views {
-                            for client in &mut view.clients {
-                                if client.window == *window {
-                                    client.maximize_anim = Some(crate::view::MaximizeAnim {
-                                        started,
-                                        old_content,
-                                        new_content: new_frame.content,
-                                        old_outer,
-                                        snapshot: None,
-                                    });
-                                    self.anim.begin(
-                                        crate::anim_tree::AnimKey::new(
-                                            client.id,
-                                            crate::anim_tree::Leaf::WindowsMove,
-                                        ),
-                                        rect_to_geom(old_content),
-                                        rect_to_geom(new_frame.content),
-                                        started,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    // Defer the apply+arm to the next present: arming at
+                    // keypress let the animation clock expire unseen
+                    // when the first present was delayed (heavy scene),
+                    // which snapped the window with stretched chrome.
+                    self.pending_maximize = Some(PendingMaximize {
+                        window: window.clone(),
+                        maximized,
+                        old_content,
+                        old_outer,
+                    });
                     self.mark_dirty();
                     return;
                 }

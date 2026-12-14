@@ -91,6 +91,21 @@ fn ssd_forced_list(hay: &str) -> bool {
     .any(|needle| hay.contains(needle))
 }
 
+/// App ids that must always negotiate server-side decorations,
+/// independent of the window title (Zen/Firefox change titles).
+fn ssd_forced_app(app_id: &str) -> bool {
+    matches!(
+        app_id.to_ascii_lowercase().as_str(),
+        "zen"
+            | "firefox"
+            | "librewolf"
+            | "waterfox"
+            | "floorp"
+            | "mullvad"
+            | "com.mitchellh.ghostty"
+    )
+}
+
 /// GTK4-family apps: forced to server-side decorations while
 /// titlebars are enabled, so Kit's bar is the only titlebar and
 /// GTK draws square-topped content (no CSD headerbar, no baked-in
@@ -134,6 +149,7 @@ impl XdgDecorationHandler for Kitwm {
                 let (title, app_id) = crate::state::window_title(window);
                 let hay = format!("{app_id} {title}").to_ascii_lowercase();
                 ssd_forced_list(&hay)
+                    || ssd_forced_app(&app_id)
                     || (self.settings.titlebar.enabled && is_gtk_app(&app_id))
             })
             .unwrap_or(false);
@@ -234,8 +250,9 @@ impl Kitwm {
                 .unwrap_or(true);
             let (title, app_id) = crate::state::window_title(&window);
             let hay = format!("{app_id} {title}").to_ascii_lowercase();
-            let forced =
-                ssd_forced_list(&hay) || (titlebars_on && is_gtk_app(&app_id));
+            let forced = ssd_forced_list(&hay)
+                || ssd_forced_app(&app_id)
+                || (titlebars_on && is_gtk_app(&app_id));
             let desired_server = forced || client_wants_ssd;
             let desired = if desired_server {
                 Mode::ServerSide
