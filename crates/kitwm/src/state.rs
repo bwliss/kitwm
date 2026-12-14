@@ -435,6 +435,9 @@ pub struct Kitwm {
     /// Whether the active backend can snapshot windows for the
     /// maximize animation (Vulkan backends only).
     pub maximize_capture_available: bool,
+    /// True when the DRM output actually came up with a 10-bit target
+    /// and PQ colour encoding is meaningful.
+    pub hdr_active: bool,
     /// Last layer frame-callback send (paces unpresented sends to the
     /// output refresh so shell animations don't strobe).
     last_layer_frame_sent: std::sync::Mutex<std::time::Instant>,
@@ -822,6 +825,7 @@ impl Kitwm {
             fade_capture_available: false,
             pending_maximize: None,
             maximize_capture_available: false,
+            hdr_active: false,
             last_layer_frame_sent: std::sync::Mutex::new(std::time::Instant::now()),
             python_config: None,
             titlebar_drag: None,

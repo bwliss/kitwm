@@ -321,9 +321,12 @@ fn try_gbm_present(
     renderer: &mut copland::vulkan::NativeRenderer,
     width: u32,
     height: u32,
+    format: smithay::backend::allocator::Fourcc,
+    depth: u32,
+    bpp: u32,
 ) -> Option<GbmPresent> {
     use smithay::backend::allocator::{
-        Fourcc as AllocFourcc, Modifier,
+        Modifier,
         dmabuf::AsDmabuf as _,
         gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
     };
@@ -341,12 +344,12 @@ fn try_gbm_present(
                 .create_buffer_with_flags(
                     width,
                     height,
-                    AllocFourcc::Argb8888,
+                    format,
                     &[Modifier::Linear],
                     flags,
                 )
                 .ok()?;
-            let fb = card.add_framebuffer(&bo, 24, 32).ok()?;
+            let fb = card.add_framebuffer(&bo, depth, bpp).ok()?;
             let dmabuf = bo.export().ok()?;
             let texture = renderer.vulkan_mut().import_dmabuf_as_target(&dmabuf).ok()?;
             buffers.push(bo);
@@ -645,9 +648,6 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
     renderer
         .install_completion_wakeup(&event_loop.handle())
         .context("installing the Vulkan completion wakeup")?;
-    renderer
-        .prepare_output_format(Fourcc::Argb8888)
-        .context("preparing Vulkan output format")?;
     state.genie_enabled = true;
     state.fade_capture_available = true;
     state.maximize_capture_available = true;
@@ -656,9 +656,32 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
         crate::scene::LAYER_MASK_FRAGMENT,
     );
     let size: Size<i32, Buffer> = (width as i32, height as i32).into();
-    let mut target = renderer
-        .create_exact_frame_target(Fourcc::Argb8888, size)
-        .context("creating Vulkan frame target")?;
+    // HDR10 output: probe a 10-bit target and 10-bit GBM scanout. Any
+    // failure falls back to the ordinary 8-bit sRGB path before the
+    // first present, so a panel/driver without 10-bit never sees a
+    // half-configured output.
+    let hdr_requested = state.settings.appearance.hdr;
+    let mut target_format = Fourcc::Argb8888;
+    let mut target = None;
+    if hdr_requested
+        && renderer.prepare_output_format(Fourcc::Xrgb2101010).is_ok()
+        && let Ok(texture) =
+            renderer.create_exact_frame_target(Fourcc::Xrgb2101010, size)
+    {
+        target = Some(texture);
+        target_format = Fourcc::Xrgb2101010;
+    }
+    let mut target = match target {
+        Some(texture) => texture,
+        None => {
+            renderer
+                .prepare_output_format(Fourcc::Argb8888)
+                .context("preparing Vulkan output format")?;
+            renderer
+                .create_exact_frame_target(Fourcc::Argb8888, size)
+                .context("creating Vulkan frame target")?
+        }
+    };
 
     let output = make_output(
         state,
@@ -688,18 +711,59 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
     }
 
     // Zero-copy GBM present (probed; falls back to readback above).
-    let readback_target = target.clone();
+    let mut readback_target = target.clone();
     // Cursor-only replay is opt-in (KIT_CURSOR_ONLY). Sampling the GBM
     // scanout target into a scratch texture fails (the imported scanout
     // image is not a valid sample source), so the copy only runs when
     // the replay path that needs it is enabled.
     let cursor_only_enabled = std::env::var_os("KIT_CURSOR_ONLY").is_some();
     let mut clean_scene: Option<VulkanTexture> = if cursor_only_enabled {
-        renderer.create_exact_frame_target(Fourcc::Argb8888, size).ok()
+        renderer.create_exact_frame_target(target_format, size).ok()
     } else {
         None
     };
-    let mut gbm_present = try_gbm_present(&card, &mut renderer, width, height);
+    let gbm_fourcc = |format: Fourcc| {
+        if format == Fourcc::Xrgb2101010 {
+            smithay::backend::allocator::Fourcc::Xrgb2101010
+        } else {
+            smithay::backend::allocator::Fourcc::Argb8888
+        }
+    };
+    let mut gbm_present = try_gbm_present(
+        &card,
+        &mut renderer,
+        width,
+        height,
+        gbm_fourcc(target_format),
+        if target_format == Fourcc::Xrgb2101010 { 30 } else { 24 },
+        32,
+    );
+    if target_format == Fourcc::Xrgb2101010 && gbm_present.is_none() {
+        tracing::warn!("10-bit scanout unavailable; falling back to 8-bit sRGB");
+        target_format = Fourcc::Argb8888;
+        renderer
+            .prepare_output_format(Fourcc::Argb8888)
+            .context("restoring the 8-bit output format")?;
+        target = renderer
+            .create_exact_frame_target(Fourcc::Argb8888, size)
+            .context("recreating the 8-bit frame target")?;
+        readback_target = target.clone();
+        clean_scene = if cursor_only_enabled {
+            renderer.create_exact_frame_target(Fourcc::Argb8888, size).ok()
+        } else {
+            None
+        };
+        gbm_present = try_gbm_present(
+            &card,
+            &mut renderer,
+            width,
+            height,
+            smithay::backend::allocator::Fourcc::Argb8888,
+            24,
+            32,
+        );
+    }
+    state.hdr_active = target_format == Fourcc::Xrgb2101010;
 
     // The path backend does not enumerate devices on its own; add every evdev
     // node explicitly.
@@ -869,9 +933,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
         // when enabled and the renderer supports colour management,
         // ordinary sRGB otherwise. The scope stays alive through the
         // draws and restores the previous state on drop.
-        let output_color = if state.settings.appearance.hdr
-            && renderer.supports_color_management()
-        {
+        let output_color = if state.hdr_active && renderer.supports_color_management() {
             Some(copland::vulkan::ColorDescription::bt2020_pq())
         } else {
             Some(copland::vulkan::ColorDescription::srgb())

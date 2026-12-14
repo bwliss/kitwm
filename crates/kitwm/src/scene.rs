@@ -5289,7 +5289,9 @@ pub(crate) fn capture_window_texture(
     > = window.render_elements(renderer, (0, 0).into(), Scale::from(scale), 1.0);
     let render_size: smithay::utils::Size<i32, Physical> = (width, height).into();
     let mut framebuffer = renderer.bind(&mut texture).ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    // Never stall the overview on a busy queue: try for 2ms, then
+    // leave the placeholder and retry on a later present.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
     let mut frame = loop {
         match renderer.render(
             &mut framebuffer,
@@ -5298,7 +5300,7 @@ pub(crate) fn capture_window_texture(
         ) {
             Ok(frame) => break frame,
             Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(std::time::Duration::from_micros(100));
             }
             Err(_) => return None,
         }
@@ -5382,8 +5384,14 @@ pub fn draw_overview(
             overview.captured = vec![false; count];
         }
     }
+    // Let the grid's own open animation settle first; capturing on the
+    // first frames competed with it.
+    let opening = state
+        .overview
+        .as_ref()
+        .is_some_and(|overview| overview.started.elapsed() < std::time::Duration::from_millis(120));
     // Fill one missing thumbnail this present.
-    let pending = state.overview.as_ref().and_then(|overview| {
+    let pending = (!opening).then(|| state.overview.as_ref()).flatten().and_then(|overview| {
         overview
             .captured
             .iter()
@@ -5421,11 +5429,11 @@ pub fn draw_overview(
         };
         let captured =
             capture_window_texture(renderer, target, &window, cell.0, cell.1, thumb_scale);
-        if let Some(overview) = state.overview.as_mut() {
-            if let Some(texture) = captured {
+        if let Some(texture) = captured {
+            if let Some(overview) = state.overview.as_mut() {
                 overview.snapshots[index] = texture;
+                overview.captured[index] = true;
             }
-            overview.captured[index] = true;
         }
     }
 

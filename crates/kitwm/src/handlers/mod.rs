@@ -95,8 +95,15 @@ impl WaylandDndGrabHandler for Kitwm {
                 ptr.set_grab(self, grab, serial, Focus::Keep);
             }
             GrabType::Touch => {
-                // kitwm lacks touch handling
-                source.cancel();
+                if let Some(touch) = seat.get_touch()
+                    && let Some(start_data) = touch.grab_start_data()
+                {
+                    let grab =
+                        DnDGrab::new_touch(&self.display_handle, start_data, source, seat);
+                    touch.set_grab(self, grab, serial);
+                } else {
+                    source.cancel();
+                }
             }
         }
     }
