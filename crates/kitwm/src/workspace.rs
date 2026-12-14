@@ -332,7 +332,7 @@ pub fn draw_fade(
     let Some(transition) = state
         .workspace_transition
         .as_ref()
-        .filter(|transition| transition.fade_snapshot && transition.time() < 1.0)
+        .filter(|transition| transition.fade_snapshot)
     else {
         return Ok(());
     };

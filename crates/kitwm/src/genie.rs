@@ -486,13 +486,31 @@ fn capture_window(
             )
         });
     let content_offset = Point::<i32, Physical>::from((phys(off_x - inset.x), phys(off_y - inset.y)));
+    // Bake at the live mapped opacity: the snapshot must match the
+    // window as drawn (translucent clients stay translucent over
+    // the baked frost), not an opaque copy that pops at flight start.
+    let live_alpha = state
+        .views
+        .iter()
+        .flat_map(|view| view.clients.iter())
+        .find(|client| client.window == animation.window)
+        .map_or(1.0, |client| {
+            let focused = state.focused.as_ref() == Some(&animation.window);
+            let base = if focused {
+                state.settings.appearance.active_opacity
+            } else {
+                state.settings.appearance.inactive_opacity
+            };
+            let (_, eff_opacity, _) = crate::decor::effective_light(&state.settings, client);
+            (base * eff_opacity).clamp(0.0, 1.0)
+        });
     let elements: Vec<WaylandSurfaceRenderElement<NativeRenderer>> =
         smithay::backend::renderer::element::AsRenderElements::render_elements(
             &animation.window,
             renderer,
             content_offset,
             scale,
-            1.0,
+            live_alpha,
         );
 
     let bar_element = if let Some((buffer, pad, bar, tex_size)) = &bar_data {
@@ -672,25 +690,6 @@ fn capture_window(
             f64::from(src_size.h),
         )
             .into());
-        // Clip the baked frost to the window silhouette: the backdrop
-        // capture is a square rect and its top corners reappeared
-        // outside the rounded titlebar once the sheet was warped.
-        let bar_present = state.settings.titlebar.enabled
-            && state
-                .views
-                .iter()
-                .flat_map(|view| view.clients.iter())
-                .find(|client| client.window == animation.window)
-                .is_some_and(|client| client.titlebar_visible);
-        let top = if bar_present {
-            state.settings.titlebar.radius.max(0)
-        } else {
-            state.settings.appearance.border_radius.max(0)
-        };
-        let bottom = state.settings.appearance.border_radius.max(0);
-        frame.set_corner_radii(
-            [top, top, bottom, bottom].map(|r| r as f32 * scale.x as f32),
-        );
         let _ = frame.render_texture_from_to(
             backdrop,
             source,
@@ -702,6 +701,7 @@ fn capture_window(
         );
         frame.set_corner_radii([0.0; 4]);
     }
+    frame.set_content_alpha(live_alpha);
     if let Some(element) = &shadow_element {
         let geometry = element.geometry(scale);
         element
@@ -715,6 +715,7 @@ fn capture_window(
             )
             .context("drawing the shadow into the genie snapshot")?;
     }
+    frame.set_content_alpha(1.0);
     for element in &elements {
         let geometry = element.geometry(scale);
         element
@@ -728,6 +729,7 @@ fn capture_window(
             )
             .context("drawing a window into the genie snapshot")?;
     }
+    frame.set_content_alpha(live_alpha);
     if let Some(element) = &bar_element {
         let geometry = element.geometry(scale);
         element
@@ -754,9 +756,79 @@ fn capture_window(
             )
             .context("drawing the border into the genie snapshot")?;
     }
+    frame.set_content_alpha(1.0);
     let sync = frame.finish().context("submitting the genie snapshot")?;
     wait_frame(renderer, &sync);
-    Ok(texture)
+    // Final silhouette mask: every baked layer above is a square
+    // raster. Copy the snapshot through the corner-radius clip at
+    // the full snapshot rect so no square corner survives into the
+    // warp (radii are dst-relative).
+    let radii = {
+        let base = state
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| client.window == animation.window)
+            .map_or(state.settings.appearance.border_radius.max(0), |client| {
+                crate::decor::effective_light(&state.settings, client)
+                    .0
+                    .max(0)
+            });
+        let attached = state
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| client.window == animation.window)
+            .is_some_and(|client| {
+                client.titlebar_visible
+                    && client
+                        .frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.bar.is_some())
+                    && state.settings.titlebar.attached
+            });
+        let top = if attached {
+            state.settings.titlebar.radius.max(0)
+        } else {
+            base
+        };
+        [top, top, base, base].map(|r| r as f32 * scale.x as f32)
+    };
+    let mut masked = renderer
+        .create_buffer(format, texture_size)
+        .context("allocating the genie mask target")?;
+    let mut fb = renderer
+        .bind(&mut masked)
+        .context("binding the genie mask target")?;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut mframe = loop {
+        match renderer.render(&mut fb, render_size, Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(err) => return Err(err).context("starting the genie mask frame"),
+        }
+    };
+    mframe.set_corner_radii(radii);
+    mframe
+        .render_texture_from_to(
+            &texture,
+            Rectangle::<f64, Buffer>::from_size((
+                f64::from(render_size.w),
+                f64::from(render_size.h),
+            )
+                .into()),
+            full,
+            &[full],
+            &[],
+            Transform::Normal,
+            1.0,
+        )
+        .context("masking the genie snapshot")?;
+    let sync = mframe.finish().context("submitting the genie mask")?;
+    wait_frame(renderer, &sync);
+    Ok(masked)
 }
 
 fn wait_frame(renderer: &mut NativeRenderer, sync: &smithay::backend::renderer::sync::SyncPoint) {
@@ -777,7 +849,8 @@ fn build_warped_shadow(
     segs: usize,
     scale: f64,
     spec: &crate::decor::GpuShadowSpec,
-    _format: Fourcc,
+    format: Fourcc,
+    snapshot: &VulkanTexture,
 ) -> Option<(
     copland::vulkan::VulkanTexture,
     Rectangle<i32, Physical>,
@@ -848,22 +921,40 @@ fn build_warped_shadow(
             vertices.extend([vertex(a), vertex(b), vertex(c), vertex(b), vertex(d), vertex(c)]);
         }
     }
-    // Solid shadow colour, sampled through the same mesh.
-    let mut solid = renderer.create_buffer(Fourcc::Abgr8888, (1, 1).into()).ok()?;
+    // Shadow-silhouette texture: the masked snapshot drawn with
+    // the shadow colour as tint, so its alpha carries the rounded
+    // silhouette through the mesh (a solid quad showed square
+    // corners past the rounded sheet).
+    let snap_size: Size<i32, Buffer> =
+        Size::from((snapshot.width as i32, snapshot.height as i32));
+    let mut shadow_tex = renderer.create_buffer(format, snap_size).ok()?;
     {
-        let mut fb = renderer.bind(&mut solid).ok()?;
+        let render_size: Size<i32, Physical> =
+            Size::from((snapshot.width as i32, snapshot.height as i32));
+        let mut fb = renderer.bind(&mut shadow_tex).ok()?;
         let mut frame = renderer
-            .render(&mut fb, (1, 1).into(), Transform::Normal)
+            .render(&mut fb, render_size, Transform::Normal)
             .ok()?;
+        let full = [Rectangle::from_size(render_size)];
+        frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
         frame
-            .clear(
-                [spec.color[0], spec.color[1], spec.color[2], 1.0].into(),
-                &[Rectangle::from_size((1, 1).into())],
+            .render_texture_from_to_tinted(
+                snapshot,
+                Rectangle::<f64, Buffer>::from_size((
+                    f64::from(snapshot.width),
+                    f64::from(snapshot.height),
+                )
+                    .into()),
+                Rectangle::from_size(render_size),
+                &full,
+                Transform::Normal,
+                1.0,
+                [spec.color[0], spec.color[1], spec.color[2], 1.0],
             )
             .ok()?;
         let _ = frame.finish().ok()?;
     }
-    Some((solid, dest, vertices))
+    Some((shadow_tex, dest, vertices))
 }
 
 pub fn draw(
@@ -1019,7 +1110,7 @@ pub fn draw(
     let warped_shadow = genie_spec.as_ref().and_then(|spec| {
         let format = smithay::backend::renderer::Texture::format(target)
             .unwrap_or(Fourcc::Abgr8888);
-        build_warped_shadow(renderer, blur, &grid, SEGS, scale, spec, format)
+        build_warped_shadow(renderer, blur, &grid, SEGS, scale, spec, format, &snapshot)
     });
     let draw = (|| -> anyhow::Result<()> {
         let mut framebuffer = renderer.bind(target).context("binding the genie target")?;
@@ -1033,9 +1124,9 @@ pub fn draw(
                 Err(err) => return Err(err).context("starting the genie frame"),
             }
         };
-        // The shadow is the same warped mesh rendered with a solid
-        // shadow colour. No offscreen blur, so it cannot band or drift;
-        // it folds exactly with the sheet.
+        // The shadow is the same warped mesh carrying the masked
+        // snapshot's silhouette in the shadow colour. No offscreen
+        // blur, so it cannot band or drift; it folds with the sheet.
         if let Some((solid, dest, shadow_vertices)) = &warped_shadow {
             frame
                 .draw_mesh_texture(

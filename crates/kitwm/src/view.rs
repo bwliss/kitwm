@@ -48,12 +48,6 @@ pub struct MaximizeAnim {
     pub old_content: Rectangle<i32, Logical>,
     /// Content rect after the size change (logical).
     pub new_content: Rectangle<i32, Logical>,
-    /// Outer rect (incl. titlebar/border/shadow margins) the snapshot
-    /// was captured from (logical).
-    pub old_outer: Rectangle<i32, Logical>,
-    /// Legacy snapshot of the old appearance; the live morph no longer
-    /// reads it.
-    pub snapshot: Option<copland::vulkan::VulkanTexture>,
 }
 
 /// Fullscreen auto-hide titlebar state: reveal started at

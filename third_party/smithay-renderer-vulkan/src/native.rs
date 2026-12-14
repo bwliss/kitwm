@@ -2652,7 +2652,7 @@ fn packed_rgba_readback_format(format: vk::Format) -> bool {
 /// The job retains only GPU resources and conversion metadata. NativeRenderer
 /// and its Wayland surface/buffer registries never leave the compositor thread.
 #[derive(Debug)]
-pub(crate) struct PendingNativeReadback {
+pub struct PendingNativeReadback {
     transfer: super::memory::PendingReadback,
     input: vk::Format,
     output: vk::Format,
@@ -2661,39 +2661,69 @@ pub(crate) struct PendingNativeReadback {
     color: crate::color::SurfaceColor,
 }
 
+fn convert_readback_pixels_typed(
+    input: vk::Format,
+    output: vk::Format,
+    input_alpha: bool,
+    output_alpha: bool,
+    color: crate::color::SurfaceColor,
+    mut pixels: Vec<u8>,
+) -> Result<Vec<u8>, NativeError> {
+    if input == vk::Format::R16G16B16A16_SFLOAT {
+        if output == input {
+            return Ok(pixels);
+        }
+        return Ok(super::color::float_readback_to_packed(
+            &pixels,
+            color,
+            output,
+            input_alpha,
+            output_alpha,
+        )?);
+    }
+    convert_readback_pixels(&mut pixels, input, output, input_alpha, output_alpha)?;
+    Ok(pixels)
+}
+
 impl PendingNativeReadback {
     /// Match `mapping_to_vec(ExportMem::copy_texture(...))`: return the selected
     /// Buffer-coordinate rows in their existing order. `y_inverted` describes
     /// texture sampling and must not add another screenshot row reversal.
     pub(crate) fn finish(self) -> Result<Vec<u8>, NativeError> {
-        let mut pixels = self.transfer.finish()?;
-        if self.input == vk::Format::R16G16B16A16_SFLOAT {
-            if self.output == self.input {
-                return Ok(pixels);
-            }
-            return Ok(super::color::float_readback_to_packed(
-                &pixels,
-                self.color,
+        let PendingNativeReadback {
+            transfer,
+            input,
+            output,
+            input_alpha,
+            output_alpha,
+            color,
+        } = self;
+        let pixels = transfer.finish()?;
+        convert_readback_pixels_typed(input, output, input_alpha, output_alpha, color, pixels)
+    }
+
+    /// Non-blocking completion check for deferred readbacks: `None`
+    /// while the transfer is still in flight.
+    pub fn try_finish(&mut self) -> Option<Result<Vec<u8>, NativeError>> {
+        match self.transfer.poll() {
+            None => None,
+            Some(Err(err)) => Some(Err(err.into())),
+            Some(Ok(pixels)) => Some(convert_readback_pixels_typed(
+                self.input,
                 self.output,
                 self.input_alpha,
                 self.output_alpha,
-            )?);
+                self.color,
+                pixels,
+            )),
         }
-        convert_readback_pixels(
-            &mut pixels,
-            self.input,
-            self.output,
-            self.input_alpha,
-            self.output_alpha,
-        )?;
-        Ok(pixels)
     }
 }
 
 impl NativeRenderer {
     /// Submit on the ordered graphics queue without a CPU fence wait. Only the
     /// returned job crosses threads; external producers must be synchronized.
-    pub(crate) fn enqueue_readback(
+    pub fn enqueue_readback(
         &self,
         texture: &VulkanTexture,
         region: Rectangle<i32, Buffer>,
@@ -3952,6 +3982,21 @@ impl Frame for NativeFrame<'_> {
     }
 }
 impl NativeFrame<'_> {
+    /// Texture draw with an explicit colour tint (the `Frame` trait
+    /// method above always draws untinted).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_texture_from_to_tinted(
+        &mut self,
+        texture: &VulkanTexture,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        transform: Transform,
+        alpha: f32,
+        tint: [f32; 4],
+    ) -> Result<(), NativeError> {
+        self.draw(texture, src, dst, damage, transform, alpha, tint)
+    }
     #[allow(clippy::too_many_arguments)]
     fn draw(
         &mut self,

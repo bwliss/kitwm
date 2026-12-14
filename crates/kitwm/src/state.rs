@@ -59,6 +59,15 @@ use smithay::wayland::{
     xdg_activation::XdgActivationState,
 };
 
+/// An SHM capture batch whose GPU readback was submitted on an
+/// earlier present and has not landed yet.
+pub struct PendingShmReadback {
+    pub readback: copland::vulkan::PendingNativeReadback,
+    pub ext: Vec<crate::handlers::screencopy::PendingCapture>,
+    pub wlr: Vec<crate::handlers::screencopy::PendingWlrCapture>,
+    pub attempts: u8,
+}
+
 /// Maximize/unmaximize waiting for its old-appearance snapshot
 /// (mirrors the workspace-switch deferral pattern).
 #[derive(Clone, Debug)]
@@ -192,6 +201,16 @@ pub struct Kitwm {
     pub screencopy_state: crate::handlers::screencopy::ScreencopyState,
     /// Queued wlr-screencopy copies.
     pub pending_wlr_captures: Vec<crate::handlers::screencopy::PendingWlrCapture>,
+    /// SHM capture readback submitted on an earlier present and
+    /// still awaiting its fence; fulfilled by polling, never by
+    /// blocking the present path.
+    pub pending_shm: Option<PendingShmReadback>,
+    /// Last successful present; capture pacing clocks from here.
+    pub last_present_at: std::time::Instant,
+    /// Capture-only presents are paced to this interval (the
+    /// output refresh): an idle desktop with a screencast attached
+    /// must not full-render back-to-back between client requests.
+    pub present_interval: std::time::Duration,
 
     pub seat: Seat<Self>,
 
@@ -768,6 +787,9 @@ impl Kitwm {
             capture_sessions: Vec::new(),
             capture_dmabuf: None,
             pending_captures: Vec::new(),
+            pending_shm: None,
+            last_present_at: std::time::Instant::now(),
+            present_interval: std::time::Duration::from_millis(8),
             screencopy_state,
             pending_wlr_captures: Vec::new(),
             seat,
@@ -2448,73 +2470,42 @@ impl Kitwm {
         self.apply_set_maximized(window, maximized);
     }
 
-    /// Snapshots a pending maximize's old appearance, applies the size
-    /// change, and arms the animation. Returns false when none pending.
+    /// Applies a pending maximize and arms the morph flight.
+    /// Returns false when none pending.
     pub fn consume_pending_maximize(
         &mut self,
-        renderer: &mut copland::vulkan::NativeRenderer,
-        target: &copland::vulkan::VulkanTexture,
-        scale: f64,
+        _renderer: &mut copland::vulkan::NativeRenderer,
+        _target: &copland::vulkan::VulkanTexture,
+        _scale: f64,
     ) -> bool {
-        let Some(pending) = self.pending_maximize.take() else {
+        // Clone, do not take: the pending must stay installed through
+        // the apply so arrange's windowsMove suppression sees it.
+        // Taking it first let arrange restore the pre-animation
+        // frame, degenerating the flight goal to the old rect
+        // (constant visual rect, then a snap at expiry).
+        let Some(pending) = self.pending_maximize.clone() else {
             return false;
         };
-        // Snapshot the old appearance (content + chrome + shadow) from
-        // the last presented frame's target region: pixel-aligned with
-        // the live window by construction (mutter's paint_to_content).
-        // No snapshot: live windows morph through the visual rect.
-        let snapshot = {
-            use smithay::backend::allocator::Fourcc;
-            use smithay::backend::renderer::{Offscreen as _, Texture as _};
-            let format = target.format().unwrap_or(Fourcc::Abgr8888);
-            renderer
-                .create_buffer(
-                    format,
-                    smithay::utils::Size::<i32, smithay::utils::Buffer>::from((1, 1)),
-                )
-                .ok()
-        };
         self.apply_set_maximized(&pending.window, pending.maximized);
-        if let Some(snapshot) = snapshot {
-            if let Some(new_frame) = self.window_frame(&pending.window) {
-                let started = std::time::Instant::now();
-                for view in &mut self.views {
-                    for client in &mut view.clients {
-                        if client.window == pending.window {
-                            client.maximize_anim = Some(crate::view::MaximizeAnim {
-                                started,
-                                old_content: pending.old_content,
-                                new_content: new_frame.content,
-                                old_outer: pending.old_outer,
-                                snapshot: Some(snapshot.clone()),
-                            });
-                            // Mirror the flight onto the manager so
-                            // `tick_all` tracks its lifecycle. There
-                            // is no maximize leaf in the animation
-                            // tree (Hyprland maximize is a plain
-                            // goal change on the position/size vars,
-                            // i.e. windowsMove), so this uses the
-                            // WindowsMove key; it is a lifecycle
-                            // mirror only, not the visual driver --
-                            // `maximize_progress` keeps its frozen
-                            // signature (client + settings, no
-                            // manager handle) and samples the
-                            // maximize_ms/maximize_curve clock with
-                            // anim_tree curve math. `tick_move_\
-                            // animations` cancels this mirror once
-                            // both `maximize_anim` and `move_anim`
-                            // are gone, and the move arm site
-                            // `begin`-warps over it before reuse.
-                            self.anim.begin(
-                                crate::anim_tree::AnimKey::new(
-                                    client.id,
-                                    crate::anim_tree::Leaf::WindowsMove,
-                                ),
-                                rect_to_geom(pending.old_content),
-                                rect_to_geom(new_frame.content),
-                                started,
-                            );
-                        }
+        self.pending_maximize = None;
+        if let Some(new_frame) = self.window_frame(&pending.window)
+            && new_frame.content != pending.old_content
+        {
+            let started = std::time::Instant::now();
+            for view in &mut self.views {
+                for client in &mut view.clients {
+                    if client.window == pending.window {
+                        client.maximize_anim = Some(crate::view::MaximizeAnim {
+                            started,
+                            old_content: pending.old_content,
+                            new_content: new_frame.content,
+                        });
+                        // One driver per flight: the maximize clock
+                        // owns the frame; drop any windowsMove var.
+                        self.anim.cancel(crate::anim_tree::AnimKey::new(
+                            client.id,
+                            crate::anim_tree::Leaf::WindowsMove,
+                        ));
                     }
                 }
             }
@@ -3923,9 +3914,13 @@ impl Kitwm {
         {
             return true;
         }
-        if self.needs_redraw
-            || !self.pending_captures.is_empty()
+        let capture_due = (!self.pending_captures.is_empty()
             || !self.pending_wlr_captures.is_empty()
+            || self.pending_shm.is_some())
+            && now.checked_duration_since(self.last_present_at).unwrap_or_default()
+                >= self.present_interval;
+        if self.needs_redraw
+            || capture_due
             || !self.pending_exports.is_empty()
             || self.overview.is_some()
             || self.switcher.is_some()
@@ -4012,10 +4007,7 @@ impl Kitwm {
                 f64::from(zone.size.h.max(0)),
             );
             let sets: Vec<(u32, (i32, i32))> = if view_index == 0 {
-                match transition
-                    .as_ref()
-                    .filter(|transition| transition.time() < 1.0)
-                {
+                match transition.as_ref() {
                     // Snapshot fades replay the outgoing windows from
                     // the capture (draw_fade); arranging them live as
                     // well would resurrect them under the snapshot at
@@ -5314,9 +5306,12 @@ impl Kitwm {
         for view in &mut self.views {
             for client in &mut view.clients {
                 // Maximize flights drive the frame from
-                // `maximize_progress` in scene; the manager mirror
-                // var waits (cleaned on the tick after it ends,
-                // when it samples settled at its goal).
+                // `maximize_progress` in scene; ticking the mirror
+                // var here would write a second, differently-clocked
+                // rect into the frame every present.
+                if client.maximize_anim.is_some() {
+                    continue;
+                }
                 let key = AnimKey::new(client.id, Leaf::WindowsMove);
                 let ticked = {
                     let Some(var) = self.anim.get_mut(key) else {
@@ -7610,43 +7605,105 @@ impl Kitwm {
     ) {
         use smithay::backend::renderer::{
             Bind as _, BufferType, ExportMem as _, Frame as _, ImportAll as _, Renderer as _,
-            buffer_type,
+            Texture as _, buffer_type,
         };
 
-        if self.pending_captures.is_empty() && self.pending_wlr_captures.is_empty() {
+        // A deferred SHM readback from an earlier present polls
+        // here first; its captures merge with any new ones below.
+        // While it is still in flight, new captures wait in their
+        // queues (the pacing gate keeps presents flowing), so the
+        // present path never blocks on a readback fence.
+        let mut held_ext: Vec<crate::handlers::screencopy::PendingCapture> = Vec::new();
+        let mut held_wlr: Vec<crate::handlers::screencopy::PendingWlrCapture> = Vec::new();
+        let mut deferred_pixels: Option<Vec<u8>> = None;
+        if let Some(mut pending_shm) = self.pending_shm.take() {
+            match pending_shm.readback.try_finish() {
+                Some(Ok(pixels)) => {
+                    deferred_pixels = Some(pixels);
+                    held_ext = pending_shm.ext;
+                    held_wlr = pending_shm.wlr;
+                }
+                Some(Err(err)) => {
+                    tracing::warn!(?err, "deferred shm capture readback failed");
+                    for capture in pending_shm.ext {
+                        capture.frame.buffer().release();
+                        capture.frame.fail(
+                            smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
+                        );
+                    }
+                    for capture in pending_shm.wlr {
+                        capture.buffer.release();
+                        capture.frame.failed();
+                    }
+                }
+                None => {
+                    pending_shm.attempts = pending_shm.attempts.saturating_add(1);
+                    if pending_shm.attempts >= 120 {
+                        for capture in pending_shm.ext {
+                            capture.frame.buffer().release();
+                            capture.frame.fail(
+                                smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
+                            );
+                        }
+                        for capture in pending_shm.wlr {
+                            capture.buffer.release();
+                            capture.frame.failed();
+                        }
+                    } else {
+                        self.pending_shm = Some(pending_shm);
+                    }
+                    return;
+                }
+            }
+        }
+        if self.pending_captures.is_empty()
+            && self.pending_wlr_captures.is_empty()
+            && held_ext.is_empty()
+            && held_wlr.is_empty()
+        {
             return;
         }
-        let pending = std::mem::take(&mut self.pending_captures);
-        let wlr_pending = std::mem::take(&mut self.pending_wlr_captures);
+        let mut pending = std::mem::take(&mut self.pending_captures);
+        let mut wlr_pending = std::mem::take(&mut self.pending_wlr_captures);
+        pending.splice(0..0, held_ext);
+        wlr_pending.splice(0..0, held_wlr);
         let target_w = target.width as i32;
         let target_h = target.height as i32;
 
-        // One CPU readback serves every shm capture this frame. This is
-        // the only blocking wait in capture fulfillment: the client
-        // reads CPU memory after `ready`, so pixels must be resident
-        // before the event. Dmabuf-only frames never reach it.
+        // One CPU readback serves every shm capture this frame,
+        // submitted without a fence wait and polled on a later
+        // present (above). Dmabuf-only frames never reach it.
         let needs_cpu = pending
             .iter()
             .any(|p| matches!(buffer_type(&p.frame.buffer()), Some(BufferType::Shm)))
             || wlr_pending
                 .iter()
                 .any(|p| matches!(buffer_type(&p.buffer), Some(BufferType::Shm)));
-        let mut pixels: Option<Vec<u8>> = None;
-        if needs_cpu {
+        let mut pixels: Option<Vec<u8>> = deferred_pixels;
+        if needs_cpu && pixels.is_none() {
             let region =
                 Rectangle::<i32, smithay::utils::Buffer>::from_size((target_w, target_h).into());
-            if let Ok(mapping) = renderer.copy_texture(
+            match renderer.enqueue_readback(
                 target,
                 region,
                 smithay::backend::allocator::Fourcc::Argb8888,
             ) {
-                if let Ok(data) = renderer.map_texture(&mapping) {
-                    pixels = Some(data.to_vec());
+                Ok(readback) => {
+                    self.pending_shm = Some(PendingShmReadback {
+                        readback,
+                        ext: pending,
+                        wlr: wlr_pending,
+                        attempts: 0,
+                    });
+                    return;
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "shm capture readback submit failed");
                 }
             }
         }
 
-        // DMA-BUF jobs are collected first, then copied GPU-to-GPU in a
+                // DMA-BUF jobs are collected first, then copied GPU-to-GPU in a
         // single batched capture submission (one bind/render/finish for
         // every pending dmabuf capture, ext and wlr alike): no CPU
         // readback, no intermediate texture, no fence wait, no
@@ -7689,7 +7746,9 @@ impl Kitwm {
                             None::<Vec<Rectangle<i32, smithay::utils::Buffer>>>,
                             self.start_time.elapsed(),
                         );
+                        buffer.release();
                     } else {
+                        buffer.release();
                         frame.fail(
                             smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
                         );
@@ -7701,6 +7760,12 @@ impl Kitwm {
                             if texture.width as i32 == target_w
                                 && texture.height as i32 == target_h =>
                         {
+                            tracing::debug!(
+                                format = ?texture.format(),
+                                width = texture.width,
+                                height = texture.height,
+                                "ext dmabuf capture import ok"
+                            );
                             ext_dma.push((
                                 crate::handlers::screencopy::PendingCapture {
                                     frame,
@@ -7718,18 +7783,21 @@ impl Kitwm {
                                 target_h,
                                 "ext dmabuf capture size mismatch"
                             );
+                            buffer.release();
                             frame.fail(
                                 smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
                             );
                         }
                         Some(Err(err)) => {
                             tracing::warn!(?err, "ext dmabuf capture buffer import failed");
+                            buffer.release();
                             frame.fail(
                                 smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
                             );
                         }
                         None => {
                             tracing::warn!("ext dmabuf capture buffer not importable");
+                            buffer.release();
                             frame.fail(
                                 smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
                             );
@@ -7737,6 +7805,7 @@ impl Kitwm {
                     }
                 }
                 _ => {
+                    buffer.release();
                     frame.fail(
                         smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
                     );
@@ -7781,7 +7850,9 @@ impl Kitwm {
                             time.as_secs() as u32,
                             time.subsec_nanos(),
                         );
+                        buffer.release();
                     } else {
+                        buffer.release();
                         frame.failed();
                     }
                 }
@@ -7791,6 +7862,12 @@ impl Kitwm {
                             if texture.width as i32 == region.size.w
                                 && texture.height as i32 == region.size.h =>
                         {
+                            tracing::debug!(
+                                format = ?texture.format(),
+                                width = texture.width,
+                                height = texture.height,
+                                "wlr dmabuf capture import ok"
+                            );
                             wlr_dma.push((
                                 crate::handlers::screencopy::PendingWlrCapture {
                                     frame,
@@ -7809,19 +7886,25 @@ impl Kitwm {
                                 height = texture.height,
                                 "wlr dmabuf capture size mismatch"
                             );
+                            buffer.release();
                             frame.failed();
                         }
                         Some(Err(err)) => {
                             tracing::warn!(?err, "wlr dmabuf capture buffer import failed");
+                            buffer.release();
                             frame.failed();
                         }
                         None => {
                             tracing::warn!("wlr dmabuf capture buffer not importable");
+                            buffer.release();
                             frame.failed();
                         }
                     }
                 }
-                _ => frame.failed(),
+                _ => {
+                    buffer.release();
+                    frame.failed();
+                }
             }
         }
 
@@ -7839,6 +7922,11 @@ impl Kitwm {
             // Per-job results, ext jobs first then wlr jobs.
             Submitted(Vec<bool>),
             Busy,
+            // Copy submitted but its fence had not landed within the
+            // bound: signaling now races the consumer against the
+            // copy (black frames), so the jobs defer and re-copy
+            // from the next present's target.
+            FencePending,
             Failed,
         }
         let total = ext_dma.len() + wlr_dma.len();
@@ -7897,7 +7985,8 @@ impl Kitwm {
                         std::thread::sleep(std::time::Duration::from_micros(50));
                     }
                     if !reached {
-                        tracing::debug!("dmabuf capture batch fence still pending; submitting");
+                        tracing::debug!("dmabuf capture batch fence pending; deferring");
+                        return Batch::FencePending;
                     }
                     Batch::Submitted(recorded)
                 }
@@ -7912,13 +8001,16 @@ impl Kitwm {
             Batch::Submitted(results) => {
                 for ((capture, _), ok) in ext_dma.into_iter().zip(results.iter()) {
                     let crate::handlers::screencopy::PendingCapture { frame, output, .. } = capture;
+                    let buffer = frame.buffer();
                     if *ok {
                         frame.success(
                             output.current_transform(),
                             None::<Vec<Rectangle<i32, smithay::utils::Buffer>>>,
                             self.start_time.elapsed(),
                         );
+                        buffer.release();
                     } else {
+                        buffer.release();
                         frame.fail(
                             smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
                         );
@@ -7931,6 +8023,7 @@ impl Kitwm {
                 {
                     let crate::handlers::screencopy::PendingWlrCapture {
                         frame,
+                        buffer,
                         region,
                         with_damage,
                         ..
@@ -7956,12 +8049,14 @@ impl Kitwm {
                             time.as_secs() as u32,
                             time.subsec_nanos(),
                         );
+                        buffer.release();
                     } else {
+                        buffer.release();
                         frame.failed();
                     }
                 }
             }
-            Batch::Busy => {
+            Batch::Busy | Batch::FencePending => {
                 // No events: the same frame objects retry on the next
                 // present (`frame_needed` stays true while they pend).
                 for (mut capture, _) in ext_dma {
@@ -7985,11 +8080,13 @@ impl Kitwm {
             }
             Batch::Failed => {
                 for (capture, _) in ext_dma {
+                    capture.frame.buffer().release();
                     capture.frame.fail(
                         smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
                     );
                 }
                 for (capture, _) in wlr_dma {
+                    capture.buffer.release();
                     capture.frame.failed();
                 }
             }

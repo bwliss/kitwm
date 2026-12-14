@@ -336,10 +336,11 @@ impl VulkanNested {
         Ok(())
     }
 
-    fn pace_log(&mut self) {
+    fn pace_log(&mut self, state: &mut Kitwm) {
         let now = std::time::Instant::now();
         let delta_ms = self.last_present_at.map(|t| t.elapsed().as_millis());
         self.last_present_at = Some(now);
+        state.last_present_at = now;
         if Kitwm::zdebug() {
             tracing::debug!(delta_ms = ?delta_ms, "present pace");
         }
@@ -379,7 +380,7 @@ impl VulkanNested {
             PresentResult::Presented => {
                 self.awaiting_present = false;
                 self.awaiting_cursor_only = false;
-                self.pace_log();
+                self.pace_log(state);
                 state.needs_redraw = false;
             }
             PresentResult::Pending => {
@@ -440,7 +441,7 @@ impl VulkanNested {
             match presented {
                 PresentResult::Presented => {
                     self.awaiting_present = false;
-                    self.pace_log();
+                    self.pace_log(state);
                     state.confirm_lock();
                     // Mirror drm.rs's present tail: clear the redraw
                     // request so the redraw chain stops re-presenting
@@ -495,7 +496,7 @@ impl VulkanNested {
                 {
                     PresentResult::Presented => {
                         self.awaiting_present = false;
-                        self.pace_log();
+                        self.pace_log(state);
                         state.present_feedback(_output);
                         state.send_layer_frames_paced(true);
                         // fall through: commits that arrived while the
@@ -661,6 +662,7 @@ impl VulkanNested {
             )?;
             layers_ms = frame_start.elapsed().as_millis();
             let phase = std::time::Instant::now();
+            let present_now = std::time::Instant::now();
             if state.settings.effects.blur_enabled {
                 crate::scene::draw_windows_local_blur(
                     &mut self.renderer,
@@ -669,9 +671,10 @@ impl VulkanNested {
                     xray_wall.as_ref(),
                     &mut self.blur,
                     scale,
+                    present_now,
                 )?;
             } else {
-                crate::scene::draw_windows(&mut self.renderer, target, state, scale)?;
+                crate::scene::draw_windows(&mut self.renderer, target, state, scale, present_now)?;
             }
             windows_ms = phase.elapsed().as_millis();
             if phase.elapsed() > std::time::Duration::from_millis(50) {
@@ -707,7 +710,7 @@ impl VulkanNested {
                 )?;
             }
             let phase = std::time::Instant::now();
-            crate::scene::draw_maximize(&mut self.renderer, target, state, scale)?;
+            crate::scene::draw_maximize(&mut self.renderer, target, state, scale, present_now)?;
             crate::scene::draw_chrome(&mut self.renderer, target, state, scale)?;
             chrome_ms = phase.elapsed().as_millis();
             if phase.elapsed() > std::time::Duration::from_millis(50) {
@@ -763,7 +766,7 @@ impl VulkanNested {
         match presented {
             PresentResult::Presented => {
                 self.awaiting_present = false;
-                self.pace_log();
+                self.pace_log(state);
                 state.present_feedback(_output);
                 // Layer frame callbacks belong to this present; send them
                 // here as well as in winit's finish_frame (smithay drains

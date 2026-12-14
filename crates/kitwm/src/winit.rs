@@ -234,6 +234,10 @@ fn init_gles(
 }
 
 fn make_output(state: &mut Kitwm, mode: Mode, transform: Transform) -> Output {
+    state.present_interval = std::time::Duration::from_nanos(
+        (1_000_000_000_000u64 / mode.refresh.max(1) as u64).min(100_000_000),
+    );
+    state.last_present_at = std::time::Instant::now();
     let output = Output::new(
         "winit".to_string(),
         PhysicalProperties {

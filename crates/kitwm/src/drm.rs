@@ -179,6 +179,10 @@ fn wait_flip(card: &Card) -> io::Result<()> {
 }
 
 fn make_output(state: &mut Kitwm, mode: Mode) -> Output {
+    state.present_interval = std::time::Duration::from_nanos(
+        (1_000_000_000_000u64 / mode.refresh.max(1) as u64).min(100_000_000),
+    );
+    state.last_present_at = std::time::Instant::now();
     let output = Output::new(
         "drm".to_string(),
         PhysicalProperties {
@@ -267,6 +271,70 @@ fn default_drm_path() -> String {
 /// (Intel ANV) made the native session sluggish and left custom
 /// shader programs pending. Preference: `KIT_RENDER_NODE`, then a
 /// NVIDIA render node, then amdgpu, then the Vulkan default.
+// `struct hdr_output_metadata` (drm_mode.h): static-metadata type 1
+// carrying an `hdr_metadata_infoframe` — PQ eotf, BT.2020 primaries
+// in 0.00002 units, luminance in 1 cd/m2 (min in 0.0001 cd/m2).
+#[repr(C)]
+struct HdrOutputMetadata {
+    metadata_type: u32,
+    eotf: u8,
+    infoframe_metadata_type: u8,
+    display_primaries: [[u16; 2]; 3],
+    white_point: [u16; 2],
+    max_display_mastering_luminance: u16,
+    min_display_mastering_luminance: u16,
+    max_cll: u16,
+    max_fall: u16,
+}
+
+fn setup_hdr_metadata(
+    card: &Card,
+    connector: connector::Handle,
+) -> Option<(smithay::reexports::drm::control::property::Handle, u64)> {
+    use smithay::reexports::drm::control::{Device as _, property};
+    let props = card.get_properties(connector).ok()?;
+    let map = props.as_hashmap(card).ok()?;
+    let handle = map.get("HDR_OUTPUT_METADATA")?.handle();
+    let metadata = HdrOutputMetadata {
+        metadata_type: 1,
+        eotf: 2,
+        infoframe_metadata_type: 0,
+        display_primaries: [[35400, 14600], [8500, 39850], [6550, 2300]],
+        white_point: [15635, 16450],
+        max_display_mastering_luminance: 1000,
+        min_display_mastering_luminance: 0,
+        max_cll: 1000,
+        max_fall: 400,
+    };
+    match card.create_property_blob(&metadata) {
+        Ok(property::Value::Blob(blob)) => {
+            tracing::info!(blob, "HDR static metadata blob created");
+            Some((handle, blob))
+        }
+        Ok(_) => {
+            tracing::warn!("unexpected HDR metadata blob value; skipping");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(?err, "HDR metadata blob creation failed; continuing without");
+            None
+        }
+    }
+}
+
+fn apply_hdr_metadata(
+    card: &Card,
+    connector: connector::Handle,
+    metadata: Option<(smithay::reexports::drm::control::property::Handle, u64)>,
+) {
+    use smithay::reexports::drm::control::Device as _;
+    if let Some((prop, blob)) = metadata
+        && let Err(err) = card.set_property(connector, prop, blob)
+    {
+        tracing::warn!(?err, "setting HDR output metadata failed");
+    }
+}
+
 fn preferred_render_node() -> Option<smithay::reexports::drm::node::DrmNode> {
     use smithay::reexports::drm::node::DrmNode;
     if let Ok(path) = std::env::var("KIT_RENDER_NODE") {
@@ -764,6 +832,14 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
         );
     }
     state.hdr_active = target_format == Fourcc::Xrgb2101010;
+    // Without connector metadata the panel stays in SDR range even
+    // on the 10-bit path; the blob is created once and re-applied
+    // after every modeset (initial + VT resume).
+    let hdr_metadata = if state.hdr_active {
+        setup_hdr_metadata(&card, connector_handle)
+    } else {
+        None
+    };
 
     // The path backend does not enumerate devices on its own; add every evdev
     // node explicitly.
@@ -826,6 +902,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
         Some(mode),
     )
     .context("setting CRTC")?;
+    apply_hdr_metadata(&card, connector_handle, hdr_metadata);
     tracing::info!("modeset done; entering render loop");
 
     // SIGTERM/SIGINT from the session manager or the user should leave the VT
@@ -918,6 +995,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 Some(mode),
             )
             .context("restoring the CRTC after session activation")?;
+            apply_hdr_metadata(&card, connector_handle, hdr_metadata);
             // The modeset supersedes any flip queued before the VT
             // switch; its completion event may never arrive, so do
             // not wait for it before the next flip.
@@ -1175,6 +1253,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             )?;
             ph_layers_lo = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
+            let present_now = std::time::Instant::now();
             if state.settings.effects.blur_enabled {
                 crate::scene::draw_windows_local_blur(
                     &mut renderer,
@@ -1183,9 +1262,10 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                     xray_wall.as_ref(),
                     &mut blur,
                     scale,
+                    present_now,
                 )?;
             } else {
-                crate::scene::draw_windows(&mut renderer, &mut target, state, scale)?;
+                crate::scene::draw_windows(&mut renderer, &mut target, state, scale, present_now)?;
             }
             ph_windows = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
@@ -1220,7 +1300,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             }
             ph_layers_top = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
-            crate::scene::draw_maximize(&mut renderer, &mut target, state, scale)?;
+            crate::scene::draw_maximize(&mut renderer, &mut target, state, scale, present_now)?;
             crate::scene::draw_chrome(&mut renderer, &mut target, state, scale)?;
             crate::scene::draw_overview(&mut renderer, &mut target, state, scale)?;
             crate::scene::draw_switcher(&mut renderer, &mut target, state, scale)?;
@@ -1396,6 +1476,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             tracing::debug!(delta_ms = ?delta_ms, "flip pace");
         }
         last_flip_at = Some(std::time::Instant::now());
+        state.last_present_at = last_flip_at.unwrap();
 
         // exactly one callback batch per queued flip, one timestamp
         // (sent at queue time now that the wait is deferred; the flip

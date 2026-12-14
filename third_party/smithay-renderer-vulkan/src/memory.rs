@@ -152,6 +152,22 @@ impl PendingReadback {
         self.copy_into(dst)
     }
 
+    /// Polls completion without waiting: `None` while the transfer
+    /// fence is still pending, `Some` once the pixels are resident.
+    pub(super) fn poll(&mut self) -> Option<Result<Vec<u8>, vk::Result>> {
+        let copy = self.copy.as_ref()?;
+        let ready = unsafe { copy.ctx.device.get_fence_status(copy.fence) } == Ok(true);
+        if !ready {
+            return None;
+        }
+        let mut pixels = Vec::new();
+        if pixels.try_reserve_exact(self.size).is_err() {
+            return Some(Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+        }
+        pixels.resize(self.size, 0);
+        Some(self.copy_into(&mut pixels).map(|()| pixels))
+    }
+
     fn copy_into(&mut self, dst: &mut [u8]) -> Result<(), vk::Result> {
         if dst.len() < self.size {
             return Err(vk::Result::ERROR_INITIALIZATION_FAILED);

@@ -362,7 +362,7 @@ fn transition_alpha(
     transition: Option<&crate::workspace::Transition>,
     tags: u32,
 ) -> f32 {
-    let Some(transition) = transition.filter(|t| t.fade && t.time() < 1.0) else {
+    let Some(transition) = transition.filter(|t| t.fade) else {
         return 1.0;
     };
     let p = transition.progress().clamp(0.0, 1.0);
@@ -497,7 +497,7 @@ fn refresh_window_chrome(
     let old_workspace = state
         .workspace_transition
         .as_ref()
-        .filter(|transition| transition.time() < 1.0 && !transition.fade)
+        .filter(|transition| !transition.fade)
         .map(|transition| transition.old_tags)
         .unwrap_or(0);
     // Refresh every bar in place first so its cache survives into the next
@@ -631,8 +631,17 @@ fn refresh_window_chrome(
                 .map_or((bar.size, bar.size, false), |frame| {
                     (frame.content.size, frame.outer().size, frame.bar.is_some())
                 });
+            // During a maximize flight the bar rasterizes at the
+            // visual width; the goal-width raster scaled to the
+            // visual width stretched title/glyphs horizontally.
+            let raster_w = crate::state::maximize_progress(
+                client,
+                settings,
+                std::time::Instant::now(),
+            )
+            .map_or(bar.size.w, |(_, rect)| rect.size.w.max(1));
             let title_sig = TitleSig {
-                bar_w: bar.size.w,
+                bar_w: raster_w,
                 title: sig_hash(&title),
                 app_id: sig_hash(&app_id),
                 focused: is_focused,
@@ -696,7 +705,7 @@ fn refresh_window_chrome(
                 let updated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     client.titlebar.update(
                         &bar_style,
-                        bar.size.w,
+                        raster_w,
                         &title,
                         &app_id,
                         is_focused,
@@ -712,7 +721,7 @@ fn refresh_window_chrome(
                             entry.bar_applied = None;
                         }
                     });
-                } else if client.titlebar.width == bar.size.w {
+                } else if client.titlebar.width == raster_w {
                     // Bar::update may have deferred the raster
                     // internally (frozen width hysteresis); only
                     // mark applied when the texture is current.
@@ -886,7 +895,7 @@ where
         let old_workspace = state
             .workspace_transition
             .as_ref()
-            .filter(|transition| transition.time() < 1.0 && !transition.fade)
+            .filter(|transition| !transition.fade)
             .map(|transition| transition.old_tags)
             .unwrap_or(0);
         let mut bars = Vec::new();
@@ -1053,7 +1062,7 @@ where
         let old_workspace = state
             .workspace_transition
             .as_ref()
-            .filter(|transition| transition.time() < 1.0 && !transition.fade)
+            .filter(|transition| !transition.fade)
             .map(|transition| transition.old_tags)
             .unwrap_or(0);
         refresh_shadows_gated(
@@ -1787,8 +1796,8 @@ pub fn draw_windows(
     target: &mut copland::vulkan::VulkanTexture,
     state: &mut Kitwm,
     scale: f64,
+    now: std::time::Instant,
 ) -> anyhow::Result<()> {
-    let now = std::time::Instant::now();
     use smithay::backend::renderer::element::AsRenderElements as _;
 
     let focused = state.focused.clone();
@@ -1903,19 +1912,31 @@ pub fn draw_windows(
             let b: Point<i32, Physical> = (g.loc + g.size).to_physical_precise_round(scale);
             Size::from(((b.x - a.x).max(1), (b.y - a.y).max(1)))
         };
-        let natural_visual = (max_visual.is_some()
-            && buffer_geo
-                == phys_rect(
-                    client
-                        .frame
-                        .as_ref()
-                        .map_or(Rectangle::from_size((1, 1).into()), |frame| frame.content),
+        let natural_visual = {
+            let content_rect = client.frame.as_ref().map_or(
+                Rectangle::from_size((1, 1).into()),
+                |frame| frame.content,
+            );
+            let visible_for = |rect: Rectangle<i32, smithay::utils::Logical>| {
+                let (ml, mt, mr, mb) = visible_margins(window, rect.size);
+                phys_rect(
+                    Rectangle::new(
+                        (rect.loc.x + ml, rect.loc.y + mt).into(),
+                        (
+                            (rect.size.w - (ml + mr)).max(1),
+                            (rect.size.h - (mt + mb)).max(1),
+                        )
+                            .into(),
+                    ),
                     scale,
                 )
-                .size)
-            || move_goal_rect(state, client)
-                .is_some_and(|goal| buffer_geo == phys_rect(goal, scale).size);
-        let goal_content = client
+                .size
+            };
+            (max_visual.is_some() && buffer_geo == visible_for(content_rect))
+                || move_goal_rect(state, client)
+                    .is_some_and(|goal| buffer_geo == visible_for(goal))
+        };
+                let goal_content = client
             .frame
             .as_ref()
             .map_or(Rectangle::from_size((1, 1).into()), |frame| frame.content);
@@ -2022,6 +2043,20 @@ pub fn draw_windows(
         );
         let titlebar = entry.titlebar.as_ref().and_then(|(buffer, location, size, src_size)| {
             let (loc, sz) = match entry.visual {
+                // Maximize morph: fixed bar height, visual width
+                // (texture_location already carries -pad, and
+                // size.w - content.w is 2*pad for a synced bar).
+                Some(visual) if entry.maximize_anim => {
+                    let pad2 = (size.w - entry.content.size.w).max(0);
+                    (
+                        (
+                            visual.loc.x + location.x - entry.content.loc.x,
+                            visual.loc.y + location.y - entry.content.loc.y,
+                        )
+                            .into(),
+                        Size::from(((visual.size.w + pad2).max(1), size.h)),
+                    )
+                }
                 Some(visual) => {
                     let rect = transform_rect(
                         Rectangle::new(*location, Size::from(((*size).w, (*size).h))),
@@ -2779,8 +2814,8 @@ pub fn draw_windows_local_blur(
     xray_pair: Option<&(copland::vulkan::VulkanTexture, copland::vulkan::VulkanTexture)>,
     blur: &mut copland::vulkan::NativeBlur,
     scale: f64,
+    now: std::time::Instant,
 ) -> anyhow::Result<()> {
-    let now = std::time::Instant::now();
     use smithay::backend::renderer::element::AsRenderElements as _;
 
     struct Entry {
@@ -2814,6 +2849,7 @@ pub fn draw_windows_local_blur(
         content_radii: [f32; 4],
         outer_radii: [f32; 4],
         alpha: f32,
+        patch_alpha: f32,
         id: u64,
         opaque: bool,
     }
@@ -2882,17 +2918,22 @@ pub fn draw_windows_local_blur(
             crate::decor::effective_light(settings, client);
         let attached_bar =
             client.titlebar_visible && frame.bar.is_some() && settings.titlebar.attached;
-        let alpha = (if is_focused {
+        let base_alpha = if is_focused {
             settings.appearance.active_opacity
         } else {
             settings.appearance.inactive_opacity
-        } * eff_opacity
-            * crate::state::open_animation_alpha(client, settings, now)
-            * client.fs_since.map_or(1.0, |since| {
-                leaf_fade_factor(state, crate::anim_tree::Leaf::FadeIn, since, now)
-            })
-            * transition_alpha(state.workspace_transition.as_ref(), client.tags))
-        .clamp(0.0, 1.0);
+        };
+        let open_alpha = crate::state::open_animation_alpha(client, settings, now);
+        let fs_alpha = client.fs_since.map_or(1.0, |since| {
+            leaf_fade_factor(state, crate::anim_tree::Leaf::FadeIn, since, now)
+        });
+        let trans_alpha = transition_alpha(state.workspace_transition.as_ref(), client.tags);
+        let alpha =
+            (base_alpha * eff_opacity * open_alpha * fs_alpha * trans_alpha).clamp(0.0, 1.0);
+        // The frost patch is not the client's transparency: mapped
+        // opacity must not dilute it, or the sharp scene below
+        // leaks through the glass. Only animation fades apply.
+        let patch_alpha = (base_alpha * open_alpha * fs_alpha * trans_alpha).clamp(0.0, 1.0);
         let max_visual = crate::state::maximize_progress(client, settings, now)
             .map(|(_, rect)| rect);
         let visual = max_visual.or_else(|| {
@@ -2945,8 +2986,8 @@ pub fn draw_windows_local_blur(
                         // factor is what vertically stretched the bar.
                         let pad = client.titlebar.pad;
                         let loc = (
-                            visual.loc.x + (bar.loc.x - frame.content.loc.x),
-                            visual.loc.y + (bar.loc.y - frame.content.loc.y),
+                            visual.loc.x + (bar.loc.x - frame.content.loc.x) - pad,
+                            visual.loc.y + (bar.loc.y - frame.content.loc.y) - pad,
                         );
                         let size: smithay::utils::Size<i32, smithay::utils::Logical> =
                             Size::from((
@@ -3062,6 +3103,7 @@ pub fn draw_windows_local_blur(
         // it onto the frame content rect so the single content draw
         // covers the whole window instead of leaving strips to the
         // patch/retained pixels.
+        let plan_margins = visible_margins(window, frame.content.size);
         let content_phys = phys_rect(frame.content, scale);
         let visual_phys = visual.map(|rect| phys_rect(rect, scale));
         let mut natural_visual = false;
@@ -3082,23 +3124,40 @@ pub fn draw_windows_local_blur(
             } else {
                 content_phys
             };
-            natural_visual = (max_visual.is_some() && buffer_geo == content_phys.size)
+            // Natural once the committed buffer matches the goal's
+            // visible (margin-inset) size. Comparing against the
+            // margin-inclusive size never matched CSD clients.
+            let visible_phys_size = |rect: Rectangle<i32, smithay::utils::Logical>| {
+                let (ml, mt, mr, mb) = plan_margins;
+                phys_rect(
+                    Rectangle::new(
+                        (rect.loc.x + ml, rect.loc.y + mt).into(),
+                        (
+                            (rect.size.w - (ml + mr)).max(1),
+                            (rect.size.h - (mt + mb)).max(1),
+                        )
+                            .into(),
+                    ),
+                    scale,
+                )
+                .size
+            };
+            natural_visual = (max_visual.is_some() && buffer_geo == visible_phys_size(frame.content))
                 || move_goal_rect(state, client)
-                    .is_some_and(|goal| buffer_geo == phys_rect(goal, scale).size);
+                    .is_some_and(|goal| buffer_geo == visible_phys_size(goal));
             let dst_rect = visual_phys.unwrap_or(content_phys);
-            // Interactive resize and maximize: natural buffer size,
-            // cropped by the visible clip (Hyprland squish), blur fills
-            // the exposed edge. Stretching the stale buffer to the new
-            // box is what showed full-size smeared content before the
-            // client committed its resize.
-            if (state.edge_resize_active && visual_phys.is_none()) || max_visual.is_some() {
+            // Interactive resize: natural, cropped by the clip.
+            // Maximize morph: anchored to the visual rect (natural
+            // after the goal buffer commits, stretched before it).
+            if state.edge_resize_active && visual_phys.is_none() {
                 None
+            } else if max_visual.is_some() {
+                Some((src_rect, visual_phys.unwrap_or(content_phys)))
             } else {
                 (src_rect != dst_rect).then_some((src_rect, dst_rect))
             }
         };
-        let plan_margins = visible_margins(window, frame.content.size);
-        let plan = crate::window_frame::plan_window_frame(&crate::window_frame::FrameInput {
+                let plan = crate::window_frame::plan_window_frame(&crate::window_frame::FrameInput {
             goal_outer: frame.outer(),
             goal_content: frame.content,
             current_outer: None,
@@ -3139,6 +3198,7 @@ pub fn draw_windows_local_blur(
             content_radii: plan.content_radii,
             outer_radii: plan.outer_radii,
             alpha: plan.alpha,
+            patch_alpha,
             id: client.id,
             opaque,
         });
@@ -3299,36 +3359,14 @@ pub fn draw_windows_local_blur(
      -> anyhow::Result<()> {
         let entry_started = std::time::Instant::now();
         frame.set_content_alpha(entry.alpha);
-        // Open/maximize visuals scale the content; chrome follows the
-        // same factor so the shadow and border grow with the window
-        // instead of sitting at full size around a small frame.
-        let visual_outer = entry.visual_phys.map(|visual| {
-            let f = f64::from(visual.size.w)
-                / f64::from(entry.content_phys.size.w.max(1));
-            Rectangle::new(
-                (
-                    (f64::from(visual.loc.x)
-                        - f64::from(entry.content_phys.loc.x - entry.outer_phys.loc.x) * f)
-                        .round() as i32,
-                    (f64::from(visual.loc.y)
-                        - f64::from(entry.content_phys.loc.y - entry.outer_phys.loc.y) * f)
-                        .round() as i32,
-                )
-                    .into(),
-                (
-                    (f64::from(entry.outer_phys.size.w) * f).round() as i32,
-                    (f64::from(entry.outer_phys.size.h) * f).round() as i32,
-                )
-                    .into(),
-            )
-        });
-        let visual_transform = entry
+        // entry.outer_phys is already visual-mapped at entry build;
+        // chrome transforms map goal -> visual exactly once.
+        let chrome_transform = entry
             .visual_phys
-            .map(|visual| (entry.content_phys, visual))
-            .or(entry.content_transform);
+            .map(|visual| (entry.content_phys, visual));
         if let Some(spec) = &entry.gpu_shadow {
             let sil = if spec.attached {
-                visual_outer.unwrap_or(entry.outer_phys)
+                entry.outer_phys
             } else {
                 entry.visual_phys.unwrap_or(entry.content_phys)
             };
@@ -3342,9 +3380,10 @@ pub fn draw_windows_local_blur(
                 full_damage,
                 draw_scale,
                 None,
-                visual_transform,
+                chrome_transform,
             )?;
         }
+        frame.set_content_alpha(entry.patch_alpha);
         if let Some((texture, captured, patch_dest)) = patch {
             // Two-piece patch: margin-inset main piece (visible-corner
             // arcs) + full-width top band (titlebar top arc at the
@@ -3362,16 +3401,31 @@ pub fn draw_windows_local_blur(
             };
             let (ml, mt, mr, mb) = entry.margins;
             let top_inset = if entry.titlebar.is_some() { 0 } else { mt };
-            let inset_phys = |v: i32| (f64::from(v) * draw_scale).round() as i32;
+            // Insets scale with the content transform, like the
+            // clip rect; unscaled insets seam during flights.
+            let (prx, pry) = match entry.visual_phys {
+                Some(visual) if !entry.natural_visual => {
+                    let src = entry
+                        .content_transform
+                        .map_or(entry.content_phys.size, |(src, _)| src.size);
+                    (
+                        f64::from(visual.size.w) / f64::from(src.w.max(1)),
+                        f64::from(visual.size.h) / f64::from(src.h.max(1)),
+                    )
+                }
+                _ => (1.0, 1.0),
+            };
+            let inset_x = |v: i32| (f64::from(v) * draw_scale * prx).round() as i32;
+            let inset_y = |v: i32| (f64::from(v) * draw_scale * pry).round() as i32;
             let main_dest = Rectangle::new(
                 (
-                    patch_dest.loc.x + inset_phys(ml),
-                    patch_dest.loc.y + inset_phys(top_inset),
+                    patch_dest.loc.x + inset_x(ml),
+                    patch_dest.loc.y + inset_y(top_inset),
                 )
                     .into(),
                 (
-                    (patch_dest.size.w - inset_phys(ml + mr)).max(1),
-                    (patch_dest.size.h - inset_phys(top_inset + mb)).max(1),
+                    (patch_dest.size.w - inset_x(ml + mr)).max(1),
+                    (patch_dest.size.h - inset_y(top_inset + mb)).max(1),
                 )
                     .into(),
             );
@@ -3443,15 +3497,19 @@ pub fn draw_windows_local_blur(
                 )?;
             }
         }
+        frame.set_content_alpha(entry.alpha);
         let clip_rect = match entry.visual_phys {
             Some(visual) => {
                 let (ml, mt, mr, mb) = entry.margins;
                 let (rx, ry) = if entry.natural_visual {
                     (1.0, 1.0)
                 } else {
+                    let src = entry
+                        .content_transform
+                        .map_or(entry.content_phys.size, |(src, _)| src.size);
                     (
-                        f64::from(visual.size.w) / f64::from(entry.content_phys.size.w.max(1)),
-                        f64::from(visual.size.h) / f64::from(entry.content_phys.size.h.max(1)),
+                        f64::from(visual.size.w) / f64::from(src.w.max(1)),
+                        f64::from(visual.size.h) / f64::from(src.h.max(1)),
                     )
                 };
                 let inset_x = |v: i32| (f64::from(v) * draw_scale * rx).round() as i32;
@@ -3503,7 +3561,7 @@ pub fn draw_windows_local_blur(
         }
         if let Some(spec) = &entry.gpu_border {
             let dst = if spec.include_titlebar {
-                visual_outer.unwrap_or(entry.outer_phys)
+                entry.outer_phys
             } else {
                 entry.visual_phys.unwrap_or(entry.content_phys)
             };
@@ -3511,14 +3569,8 @@ pub fn draw_windows_local_blur(
                 tracing::warn!(?err, "gpu border draw failed; skipping border");
             }
         } else if let Some(border) = &entry.border {
-            draw_element_scaled(
-                frame,
-                border,
-                full_damage,
-                draw_scale,
-                None,
-                visual_transform,
-            )?;
+            // Built at the visual rect; drawing unscaled.
+            draw_element_scaled(frame, border, full_damage, draw_scale, None, None)?;
         }
         // Popups render last within the window: above its own chrome.
         for element in &entry.popup_elements {
@@ -4884,13 +4936,30 @@ pub fn draw_closing(
         {
             let outer_phys = ghost.rect;
             let target_rect = Rectangle::from_size(size);
+            // Bake at the live mapped opacity, like the genie.
+            let live_alpha = state
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter())
+                .find(|client| client.window == ghost.window)
+                .map_or(1.0, |client| {
+                    let focused = state.focused.as_ref() == Some(&ghost.window);
+                    let base = if focused {
+                        state.settings.appearance.active_opacity
+                    } else {
+                        state.settings.appearance.inactive_opacity
+                    };
+                    let (_, eff_opacity, _) =
+                        crate::decor::effective_light(&state.settings, client);
+                    (base * eff_opacity).clamp(0.0, 1.0)
+                });
             let elements: Vec<
                 smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
                     copland::vulkan::NativeRenderer,
                 >,
             > = ghost
                 .window
-                .render_elements(renderer, ghost.origin, Scale::from(scale), 1.0);
+                .render_elements(renderer, ghost.origin, Scale::from(scale), live_alpha);
             let mut captured = false;
             if elements.is_empty()
                 && let Some(clean_tex) = clean
@@ -5136,19 +5205,72 @@ pub fn draw_closing(
                             1.0,
                         );
                     }
+                    frame.set_content_alpha(live_alpha);
                     if let Some(element) = &shadow_element {
                         draw_element(&mut frame, element, &capture_full, scale, None)?;
                     }
+                    frame.set_content_alpha(1.0);
                     for element in &elements {
                         draw_element(&mut frame, element, &capture_full, scale, None)?;
                     }
+                    frame.set_content_alpha(live_alpha);
                     if let Some(element) = &bar_element {
                         draw_element(&mut frame, element, &capture_full, scale, None)?;
                     }
                     if let Some(element) = &border_elem {
                         draw_element(&mut frame, element, &capture_full, scale, None)?;
                     }
+                    frame.set_content_alpha(1.0);
                     let _sync = frame.finish()?;
+                    // Final silhouette mask (see genie bake): no
+                    // square raster corners in the ghost.
+                    let base_r = client_ref.map_or(0, |client| {
+                        crate::decor::effective_light(&state.settings, client)
+                            .0
+                            .max(0)
+                    });
+                    let attached_r = client_ref.is_some_and(|client| {
+                        client.titlebar_visible
+                            && client
+                                .frame
+                                .as_ref()
+                                .is_some_and(|f| f.bar.is_some())
+                            && state.settings.titlebar.attached
+                    });
+                    let top_r = if attached_r {
+                        state.settings.titlebar.radius.max(0)
+                    } else {
+                        base_r
+                    };
+                    let radii = [top_r, top_r, base_r, base_r]
+                        .map(|r| r as f32 * scale as f32);
+                    let mut masked = renderer.create_buffer(
+                        capture_format,
+                        Size::<i32, Buffer>::from((render_size.w, render_size.h)),
+                    )?;
+                    let mut mfb = renderer.bind(&mut masked)?;
+                    let mut mframe = renderer.render(
+                        &mut mfb,
+                        render_size,
+                        smithay::utils::Transform::Normal,
+                    )?;
+                    mframe.set_corner_radii(radii);
+                    mframe.clear([0.0, 0.0, 0.0, 0.0].into(), &capture_full)?;
+                    mframe.render_texture_from_to(
+                        &texture,
+                        Rectangle::<f64, Buffer>::from_size((
+                            f64::from(render_size.w),
+                            f64::from(render_size.h),
+                        )
+                            .into()),
+                        Rectangle::from_size(render_size),
+                        &capture_full,
+                        &[],
+                        smithay::utils::Transform::Normal,
+                        1.0,
+                    )?;
+                    let _msync = mframe.finish()?;
+                    texture = masked;
                     Ok(())
                 })();
                 if result.is_ok() {
@@ -5276,6 +5398,33 @@ pub fn draw_closing(
                 Err(err) => return Err(err.into()),
             }
         };
+        let ghost_radii = {
+            let client = state
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter())
+                .find(|client| client.window == ghost.window);
+            let base = client.map_or(0, |client| {
+                crate::decor::effective_light(&state.settings, client)
+                    .0
+                    .max(0)
+            });
+            let attached = client.is_some_and(|client| {
+                client.titlebar_visible
+                    && client
+                        .frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.bar.is_some())
+                    && state.settings.titlebar.attached
+            });
+            let top = if attached {
+                state.settings.titlebar.radius.max(0)
+            } else {
+                base
+            };
+            [top, top, base, base].map(|r| r as f32 * scale as f32 * shrink as f32)
+        };
+        frame.set_corner_radii(ghost_radii);
         if let Some(blurred) = &live_blurred {
             let bsrc = Rectangle::<f64, Buffer>::from_size((
                 f64::from(blurred.width),
@@ -5301,6 +5450,7 @@ pub fn draw_closing(
             smithay::utils::Transform::Normal,
             alpha,
         )?;
+        frame.set_corner_radii([0.0; 4]);
         let _sync = frame.finish()?;
     }
     Ok(())
@@ -5313,8 +5463,8 @@ pub fn draw_maximize(
     _target: &mut copland::vulkan::VulkanTexture,
     state: &mut Kitwm,
     _scale: f64,
+    now: std::time::Instant,
 ) -> anyhow::Result<()> {
-    let now = std::time::Instant::now();
     if state.settings.effects.maximize_ms == 0 {
         // Never strand a maximize anim: content/titlebar draws skip
         // clients with a live anim, so a runtime-disable would hide
@@ -5332,6 +5482,10 @@ pub fn draw_maximize(
                 && crate::state::maximize_progress(client, &state.settings, now).is_none()
             {
                 client.maximize_anim = None;
+                state.anim.cancel(crate::anim_tree::AnimKey::new(
+                    client.id,
+                    crate::anim_tree::Leaf::WindowsMove,
+                ));
             }
         }
     }
