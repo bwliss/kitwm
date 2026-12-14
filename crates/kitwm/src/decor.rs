@@ -679,11 +679,22 @@ fn visible_margins(
     content: Size<i32, Logical>,
 ) -> (i32, i32, i32, i32) {
     let g = window.geometry();
-    let ml = (-g.loc.x).clamp(0, 256);
-    let mt = (-g.loc.y).clamp(0, 256);
-    let mr = (content.w - g.size.w - ml).clamp(0, 256);
-    let mb = (content.h - g.size.h - mt).clamp(0, 256);
-    (ml, mt, mr, mb)
+    // Clients reporting a real geometry location keep the classic
+    // derivation. (0,0)-geometry clients padding their buffer
+    // (Chromium/Electron) instead take half the buffer/geometry
+    // size delta on each side: the same delta placement offsets
+    // by (window_inset), so clip/shadow/frost agree with it.
+    if g.loc.x != 0 || g.loc.y != 0 {
+        let ml = (-g.loc.x).clamp(0, 256);
+        let mt = (-g.loc.y).clamp(0, 256);
+        let mr = (content.w - g.size.w - ml).clamp(0, 256);
+        let mb = (content.h - g.size.h - mt).clamp(0, 256);
+        return (ml, mt, mr, mb);
+    }
+    let bbox = window.bbox();
+    let dx = (bbox.size.w - g.size.w).max(0).min(128);
+    let dy = (bbox.size.h - g.size.h).max(0).min(128);
+    (dx / 2, dy / 2, dx - dx / 2, dy - dy / 2)
 }
 
 /// Frame content inset by the margins above. Falls back to the

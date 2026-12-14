@@ -1255,6 +1255,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             ph_layers_lo = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
             let present_now = std::time::Instant::now();
+            crate::scene::set_window_draw_filter(Some(false));
             if state.settings.effects.blur_enabled {
                 crate::scene::draw_windows_local_blur(
                     &mut renderer,
@@ -1268,6 +1269,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             } else {
                 crate::scene::draw_windows(&mut renderer, &mut target, state, scale, present_now)?;
             }
+            crate::scene::set_window_draw_filter(None);
             ph_windows = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
             // Input-method popups belong to their window's stack
@@ -1301,6 +1303,19 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             }
             ph_layers_top = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
+            if state.settings.effects.blur_enabled {
+                crate::scene::draw_overlay_windows_blur(
+                    &mut renderer,
+                    &mut target,
+                    state,
+                    xray_wall.as_ref(),
+                    &mut blur,
+                    scale,
+                    present_now,
+                )?;
+            } else {
+                crate::scene::draw_overlay_windows(&mut renderer, &mut target, state, scale, present_now)?;
+            }
             crate::scene::draw_maximize(&mut renderer, &mut target, state, scale, present_now)?;
             crate::scene::draw_chrome(&mut renderer, &mut target, state, scale)?;
             crate::scene::draw_overview(&mut renderer, &mut target, state, scale)?;

@@ -629,6 +629,10 @@ pub struct RuleConfig {
     pub maximized: Option<bool>,
     /// Start in game mode (no shadow/blur/rounding/border/animations).
     pub game_mode: Option<bool>,
+    /// Draw above overlay layer surfaces on every workspace.
+    pub overlay: Option<bool>,
+    /// Visible on every workspace.
+    pub global: Option<bool>,
 }
 
 /// One layer-shell rule. All specified matchers must match; the

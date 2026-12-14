@@ -666,6 +666,7 @@ impl VulkanNested {
             layers_ms = frame_start.elapsed().as_millis();
             let phase = std::time::Instant::now();
             let present_now = std::time::Instant::now();
+            crate::scene::set_window_draw_filter(Some(false));
             if state.settings.effects.blur_enabled {
                 crate::scene::draw_windows_local_blur(
                     &mut self.renderer,
@@ -679,6 +680,7 @@ impl VulkanNested {
             } else {
                 crate::scene::draw_windows(&mut self.renderer, target, state, scale, present_now)?;
             }
+            crate::scene::set_window_draw_filter(None);
             windows_ms = phase.elapsed().as_millis();
             if phase.elapsed() > std::time::Duration::from_millis(50) {
                 tracing::warn!(elapsed = ?phase.elapsed(), "slow windows phase");
@@ -713,6 +715,19 @@ impl VulkanNested {
                 )?;
             }
             let phase = std::time::Instant::now();
+            if state.settings.effects.blur_enabled {
+                crate::scene::draw_overlay_windows_blur(
+                    &mut self.renderer,
+                    target,
+                    state,
+                    xray_wall.as_ref(),
+                    &mut self.blur,
+                    scale,
+                    present_now,
+                )?;
+            } else {
+                crate::scene::draw_overlay_windows(&mut self.renderer, target, state, scale, present_now)?;
+            }
             crate::scene::draw_maximize(&mut self.renderer, target, state, scale, present_now)?;
             crate::scene::draw_chrome(&mut self.renderer, target, state, scale)?;
             chrome_ms = phase.elapsed().as_millis();

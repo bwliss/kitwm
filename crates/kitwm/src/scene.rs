@@ -329,11 +329,22 @@ fn window_has_buffer(window: &smithay::desktop::Window) -> bool {
 /// leaving visible corners square).
 fn visible_margins(window: &smithay::desktop::Window, content: smithay::utils::Size<i32, smithay::utils::Logical>) -> (i32, i32, i32, i32) {
     let g = window.geometry();
-    let ml = (-g.loc.x).clamp(0, 256);
-    let mt = (-g.loc.y).clamp(0, 256);
-    let mr = (content.w - g.size.w - ml).clamp(0, 256);
-    let mb = (content.h - g.size.h - mt).clamp(0, 256);
-    (ml, mt, mr, mb)
+    // Clients reporting a real geometry location keep the classic
+    // derivation. (0,0)-geometry clients padding their buffer
+    // (Chromium/Electron) instead take half the buffer/geometry
+    // size delta on each side: the same delta placement offsets
+    // by (window_inset), so clip/shadow/frost agree with it.
+    if g.loc.x != 0 || g.loc.y != 0 {
+        let ml = (-g.loc.x).clamp(0, 256);
+        let mt = (-g.loc.y).clamp(0, 256);
+        let mr = (content.w - g.size.w - ml).clamp(0, 256);
+        let mb = (content.h - g.size.h - mt).clamp(0, 256);
+        return (ml, mt, mr, mb);
+    }
+    let bbox = window.bbox();
+    let dx = (bbox.size.w - g.size.w).max(0).min(128);
+    let dy = (bbox.size.h - g.size.h).max(0).min(128);
+    (dx / 2, dy / 2, dx - dx / 2, dy - dy / 2)
 }
 
 /// Shrinks a logical rect toward its centre (open-zoom visual).
@@ -1792,6 +1803,20 @@ fn rect_union_phys(
     Rectangle::new((x0, y0).into(), ((x1 - x0).max(1), (y1 - y0).max(1)).into())
 }
 
+thread_local! {
+    /// Draw pass filter: `Some(true)` draws only overlay windows,
+    /// `Some(false)` draws everything else, `None` draws all.
+    /// Set per pass by the wrappers below (single-threaded draws).
+    static DRAW_OVERLAY_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets the window draw-pass filter (see DRAW_OVERLAY_ONLY); the
+/// main pass uses `Some(false)` so overlay windows draw only in
+/// the above-layers pass.
+pub fn set_window_draw_filter(only_overlay: Option<bool>) {
+    DRAW_OVERLAY_ONLY.with(|c| c.set(only_overlay));
+}
+
 pub fn draw_windows(
     renderer: &mut copland::vulkan::NativeRenderer,
     target: &mut copland::vulkan::VulkanTexture,
@@ -1875,6 +1900,11 @@ pub fn draw_windows(
             continue;
         }
         if client.closing_since.is_some() {
+            continue;
+        }
+        if let Some(only_overlay) = DRAW_OVERLAY_ONLY.with(|c| c.get())
+            && client.overlay != only_overlay
+        {
             continue;
         }
         let is_focused = focused.as_ref() == Some(window);
@@ -2818,6 +2848,21 @@ pub fn refresh_xray_blur(
 /// window itself.
 /// The blurred patch is clipped to the window outer rectangle, titlebar
 /// included, and drawn behind the client surface.
+pub fn draw_overlay_windows_blur(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    xray_pair: Option<&(copland::vulkan::VulkanTexture, copland::vulkan::VulkanTexture)>,
+    blur: &mut copland::vulkan::NativeBlur,
+    scale: f64,
+    now: std::time::Instant,
+) -> anyhow::Result<()> {
+    DRAW_OVERLAY_ONLY.with(|c| c.set(Some(true)));
+    let result = draw_windows_local_blur(renderer, target, state, xray_pair, blur, scale, now);
+    DRAW_OVERLAY_ONLY.with(|c| c.set(None));
+    result
+}
+
 pub fn draw_windows_local_blur(
     renderer: &mut copland::vulkan::NativeRenderer,
     target: &mut copland::vulkan::VulkanTexture,
@@ -2924,6 +2969,16 @@ pub fn draw_windows_local_blur(
         let Some(frame) = client.frame.as_ref() else {
             continue;
         };
+        if let Some(only_overlay) = DRAW_OVERLAY_ONLY.with(|c| c.get())
+            && client.overlay != only_overlay
+        {
+            continue;
+        }
+        if let Some(only_overlay) = DRAW_OVERLAY_ONLY.with(|c| c.get())
+            && client.overlay != only_overlay
+        {
+            continue;
+        }
         let is_focused = focused.as_ref() == Some(window);
         let (eff_radius, eff_opacity, eff_game) =
             crate::decor::effective_light(settings, client);
@@ -5487,6 +5542,22 @@ pub fn draw_closing(
         let _sync = frame.finish()?;
     }
     Ok(())
+}
+
+/// Draws overlay-flagged windows above the Overlay layer band
+/// (gsr-ui-style fullscreen overlays). The normal window pass
+/// skips them via DRAW_OVERLAY_ONLY.
+pub fn draw_overlay_windows(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    scale: f64,
+    now: std::time::Instant,
+) -> anyhow::Result<()> {
+    DRAW_OVERLAY_ONLY.with(|c| c.set(Some(true)));
+    let result = draw_windows(renderer, target, state, scale, now);
+    DRAW_OVERLAY_ONLY.with(|c| c.set(None));
+    result
 }
 
 /// Clears finished maximize animations (live morph happens in the

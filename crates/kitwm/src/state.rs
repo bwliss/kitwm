@@ -3297,6 +3297,10 @@ impl Kitwm {
                 }
                 client.maximized = rule.as_ref().and_then(|r| r.maximized).unwrap_or(false);
                 client.game_mode = rule.as_ref().and_then(|r| r.game_mode).unwrap_or(false);
+                client.overlay = rule.as_ref().and_then(|r| r.overlay).unwrap_or(false);
+                client.global = rule.as_ref().and_then(|r| r.global).unwrap_or(false);
+        client.overlay = rule.as_ref().and_then(|r| r.overlay).unwrap_or(false);
+        client.global = rule.as_ref().and_then(|r| r.global).unwrap_or(false);
                 // Titlebar visibility recomputes from defaults so
                 // removing a rule restores the decoration-mode
                 // decision instead of leaving the bar stuck. The
