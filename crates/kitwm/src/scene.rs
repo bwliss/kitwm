@@ -1364,6 +1364,7 @@ struct WindowDraw {
     gpu_border: Option<(crate::decor::GpuBorderSpec, Rectangle<i32, Physical>)>,
     radii: [f32; 4],
     content_alpha: f32,
+    popup_alpha: f32,
     content_phys: Rectangle<i32, Physical>,
     margins: (i32, i32, i32, i32),
     natural_visual: bool,
@@ -1832,6 +1833,7 @@ pub fn draw_windows(
         location: smithay::utils::Point<i32, smithay::utils::Logical>,
         radii: [f32; 4],
         content_alpha: f32,
+        popup_alpha: f32,
         shadow: Option<crate::decor::Decoration>,
         gpu_shadow: Option<crate::decor::GpuShadowSpec>,
         gpu_border: Option<crate::decor::GpuBorderSpec>,
@@ -1980,6 +1982,9 @@ pub fn draw_windows(
             outer_goal: goal_outer,
             radii: plan.content_radii,
             content_alpha: plan.alpha,
+            // plan.alpha folded in the mapped opacity; divide it
+            // back out so popups stay opaque (see blur path).
+            popup_alpha: (plan.alpha / eff_opacity.max(0.001)).clamp(0.0, 1.0),
             maximize_anim: client.maximize_anim.is_some(),
             shadow: {
                 let _ = visual;
@@ -2141,7 +2146,10 @@ pub fn draw_windows(
                 && content_phys.size.h > 0 =>
             {
                 Some((
-                    Rectangle::new(content_phys.loc, entry.buffer_geo),
+                    Rectangle::new(
+                        entry.location.to_physical_precise_round(scale),
+                        entry.buffer_geo,
+                    ),
                     content_phys,
                 ))
             }
@@ -2190,6 +2198,7 @@ pub fn draw_windows(
             natural_visual: entry.natural_visual,
             radii: entry.radii,
             content_alpha: entry.content_alpha,
+            popup_alpha: entry.popup_alpha,
             content_phys: entry
                 .visual
                 .map_or(content_phys, |visual| phys_rect(visual, scale)),
@@ -2278,7 +2287,9 @@ pub fn draw_windows(
         } else if let Some(border) = &draw.border {
             draw_element(&mut frame, border, &full, scale, None)?;
         }
-        // Popups render last within the window: above its own chrome.
+        // Popups render last within the window: above its own chrome,
+        // at animation alpha without the mapped client opacity.
+        frame.set_content_alpha(draw.popup_alpha);
         for element in &draw.popup_elements {
             draw_element(&mut frame, element, &full, scale, None)?;
         }
@@ -3120,7 +3131,7 @@ pub fn draw_windows_local_blur(
                 && content_phys.size.w > 0
                 && content_phys.size.h > 0
             {
-                Rectangle::new(content_phys.loc, buffer_geo)
+                Rectangle::new(location.to_physical_precise_round(scale), buffer_geo)
             } else {
                 content_phys
             };
@@ -3529,16 +3540,30 @@ pub fn draw_windows_local_blur(
             }
             None => {
                 let (ml, mt, mr, mb) = entry.margins;
-                let inset_phys = |v: i32| (f64::from(v) * draw_scale).round() as i32;
+                // Insets follow the content transform, like the
+                // visual branch and draw_windows; unscaled insets
+                // shifted content bottom-right while stretched.
+                let (rx, ry) = if entry.natural_visual {
+                    (1.0, 1.0)
+                } else if let Some((src, dst)) = entry.content_transform {
+                    (
+                        f64::from(dst.size.w) / f64::from(src.size.w.max(1)),
+                        f64::from(dst.size.h) / f64::from(src.size.h.max(1)),
+                    )
+                } else {
+                    (1.0, 1.0)
+                };
+                let inset_x = |v: i32| (f64::from(v) * draw_scale * rx).round() as i32;
+                let inset_y = |v: i32| (f64::from(v) * draw_scale * ry).round() as i32;
                 Rectangle::new(
                     (
-                        entry.content_phys.loc.x + inset_phys(ml),
-                        entry.content_phys.loc.y + inset_phys(mt),
+                        entry.content_phys.loc.x + inset_x(ml),
+                        entry.content_phys.loc.y + inset_y(mt),
                     )
                         .into(),
                     (
-                        (entry.content_phys.size.w - inset_phys(ml + mr)).max(1),
-                        (entry.content_phys.size.h - inset_phys(mt + mb)).max(1),
+                        (entry.content_phys.size.w - inset_x(ml + mr)).max(1),
+                        (entry.content_phys.size.h - inset_y(mt + mb)).max(1),
                     )
                         .into(),
                 )
@@ -3573,6 +3598,9 @@ pub fn draw_windows_local_blur(
             draw_element_scaled(frame, border, full_damage, draw_scale, None, None)?;
         }
         // Popups render last within the window: above its own chrome.
+        // They keep the animation fades but not the mapped client
+        // opacity: a translucent window's popups stay opaque.
+        frame.set_content_alpha(entry.patch_alpha);
         for element in &entry.popup_elements {
             draw_element(frame, element, full_damage, draw_scale, None)?;
         }
@@ -3874,6 +3902,27 @@ fn layer_mask_texture(
     // the mask render below and the caller's backdrop capture to the
     // region that actually has content (shell canvases are fullscreen
     // with small widgets). Failures fall back to a full-surface mask.
+    // Fresh cached bbox (<500ms, same geometry/scale): animated
+    // shell content (visualizers, clocks) commits every frame, and
+    // re-measuring is a synchronizing readback per commit. The
+    // mask texture still re-renders from current elements below;
+    // only bounds/peak reuse the recent measure.
+    let cached_fresh = state
+        .layer_mask_cache
+        .get(&id)
+        .and_then(|(_, cgeo, cscale, _, _, bbox, peak)| {
+            if *cgeo == geo && *cscale == scale_bits && bbox.is_some() {
+                let fresh = CHROME_GATE.with(|gate| {
+                    gate.borrow()
+                        .layer_mask_at
+                        .get(&id)
+                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500))
+                });
+                fresh.then_some((bbox.unwrap(), *peak))
+            } else {
+                None
+            }
+        });
     let (mask_rect, stored_bbox, max_alpha) = if huge {
         // Fullscreen overlay: bbox would be the whole surface anyway;
         // skip the quarter-res measure + readback sync per commit.
@@ -3885,6 +3934,8 @@ fn layer_mask_texture(
             None,
             1.0,
         )
+    } else if let Some((rect, peak)) = cached_fresh {
+        (rect, Some(rect), peak)
     } else {
         match mask_alpha_bbox(renderer, surface, geo, scale, format) {
         Some((Some(bbox), peak)) => {
@@ -4488,6 +4539,11 @@ pub fn draw_layers(
         let mask = if candidate {
             let huge = i64::from(entry.rect.size.w) * i64::from(entry.rect.size.h) * 100
                 > i64::from(full_rect.size.w) * i64::from(full_rect.size.h) * 85;
+            // Small surfaces (dock, bar widgets): the quarter-res
+            // measure is a synchronizing readback whose result is
+            // the full surface anyway; skip it per commit.
+            let small = i64::from(entry.rect.size.w) * i64::from(entry.rect.size.h) * 4
+                <= i64::from(full_rect.size.w) * i64::from(full_rect.size.h);
             layer_mask_texture(
                 renderer,
                 state,
@@ -4497,7 +4553,7 @@ pub fn draw_layers(
                 &entry.elements,
                 capture_format,
                 band,
-                huge,
+                huge || small,
             )
             .map(|(texture, bbox, max_alpha)| MaskInfo {
                 texture,

@@ -13,6 +13,7 @@ use smithay::{
 };
 
 use smithay::reexports::wayland_server::Resource as _;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 use smithay::wayland::xdg_toplevel_icon::XdgToplevelIconHandler;
 
@@ -114,7 +115,7 @@ fn ssd_forced_app(app_id: &str) -> bool {
 /// toggling titlebars re-negotiates live for running apps.
 fn is_gtk_app(app_id: &str) -> bool {
     let app_id = app_id.to_ascii_lowercase();
-    app_id.contains("gtk4")
+    app_id.contains("gtk")
         || app_id.starts_with("org.gnome.")
         || app_id.starts_with("org.gtk.")
 }
@@ -151,6 +152,8 @@ impl XdgDecorationHandler for Kitwm {
                 ssd_forced_list(&hay)
                     || ssd_forced_app(&app_id)
                     || (self.settings.titlebar.enabled && is_gtk_app(&app_id))
+                    || (self.settings.titlebar.enabled
+                        && self.is_gtk_surface(&toplevel.wl_surface()))
             })
             .unwrap_or(false);
         let mode = if force_ssd {
@@ -182,7 +185,14 @@ impl XdgDecorationHandler for Kitwm {
     }
 
     fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
-        self.decoration_requested.remove(&toplevel.wl_surface().id());
+        // Keep the last decision: clients destroy/recreate the
+        // decoration object during their lifetime, and forgetting
+        // the preference here hid compositor titlebars on reload.
+        // Pruned to live surfaces in refresh_decoration_modes.
+        let wants = toplevel.with_pending_state(|state| state.decoration_mode)
+            != Some(Mode::ClientSide);
+        self.decoration_requested
+            .insert(toplevel.wl_surface().id(), wants);
         toplevel.with_pending_state(|state| {
             state.decoration_mode = None;
         });
@@ -231,29 +241,73 @@ impl Kitwm {
         }
     }
 
+    /// True when the surface's client is linked against GTK: the
+    /// no-CSD shim hides headerbars in every GTK app we spawn, so
+    /// such clients must negotiate server decorations or they end
+    /// up with no titlebar at all (app-id heuristics miss apps
+    /// like com.pocoguy.Muse).
+    fn is_gtk_surface(&self, surface: &WlSurface) -> bool {
+        let Some(pid) = surface
+            .client()
+            .and_then(|client| client.get_credentials(&self.display_handle).ok())
+            .map(|cred| cred.pid)
+        else {
+            return false;
+        };
+        if pid == 0 {
+            return false;
+        }
+        let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else {
+            return false;
+        };
+        maps.contains("libgtk-4")
+            || maps.contains("libgtk-3")
+            || maps.contains("libadwaita")
+            || maps.contains("libgdk-4")
+            || maps.contains("libgdk-3")
+    }
+
+    /// The decoration decision for a window: the forced lists win,
+    /// then the client's last requested mode (default server-side).
+    /// Single source of truth for refresh and reload recompute.
+    pub fn desired_server_decoration(&self, window: &smithay::desktop::Window) -> bool {
+        let (title, app_id) = crate::state::window_title(window);
+        let hay = format!("{app_id} {title}").to_ascii_lowercase();
+        let forced = ssd_forced_list(&hay)
+            || ssd_forced_app(&app_id)
+            || (self.settings.titlebar.enabled && is_gtk_app(&app_id))
+            || (self.settings.titlebar.enabled
+                && crate::state::window_root_surface(window)
+                    .is_some_and(|surface| self.is_gtk_surface(&surface)));
+        let client_wants = window
+            .toplevel()
+            .and_then(|toplevel| {
+                self.decoration_requested
+                    .get(&toplevel.wl_surface().id())
+                    .copied()
+            })
+            .unwrap_or(true);
+        forced || client_wants
+    }
+
     /// Re-applies decoration decisions to every toplevel (called on
     /// config apply): GTK apps follow the titlebar enable switch
     /// live, without restarting. Sends a configure only when the
     /// decoration mode actually changes.
     pub fn refresh_decoration_modes(&mut self) {
-        let titlebars_on = self.settings.titlebar.enabled;
         let windows: Vec<smithay::desktop::Window> =
             self.space.elements().cloned().collect();
+        let live: std::collections::HashSet<_> = windows
+            .iter()
+            .filter_map(|window| window.toplevel())
+            .map(|toplevel| toplevel.wl_surface().id())
+            .collect();
+        self.decoration_requested.retain(|id, _| live.contains(id));
         for window in windows {
             let Some(toplevel) = window.toplevel() else {
                 continue;
             };
-            let client_wants_ssd = self
-                .decoration_requested
-                .get(&toplevel.wl_surface().id())
-                .copied()
-                .unwrap_or(true);
-            let (title, app_id) = crate::state::window_title(&window);
-            let hay = format!("{app_id} {title}").to_ascii_lowercase();
-            let forced = ssd_forced_list(&hay)
-                || ssd_forced_app(&app_id)
-                || (titlebars_on && is_gtk_app(&app_id));
-            let desired_server = forced || client_wants_ssd;
+            let desired_server = self.desired_server_decoration(&window);
             let desired = if desired_server {
                 Mode::ServerSide
             } else {

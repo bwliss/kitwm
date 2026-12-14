@@ -485,6 +485,7 @@ impl VulkanNested {
         let _ = state.anim.tick_all(std::time::Instant::now());
         state.ensure_dmabuf_global(&mut self.renderer);
         state.poll_dmabuf_imports(&mut self.renderer);
+        state.poll_pending_shm();
         if self.awaiting_present {
             if self.target.is_none() {
                 self.awaiting_present = false;

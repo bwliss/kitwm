@@ -844,7 +844,7 @@ fn wait_frame(renderer: &mut NativeRenderer, sync: &smithay::backend::renderer::
 #[allow(clippy::too_many_arguments)]
 fn build_warped_shadow(
     renderer: &mut NativeRenderer,
-    _blur: &mut NativeBlur,
+    blur: &mut NativeBlur,
     grid: &[[f32; 2]],
     segs: usize,
     scale: f64,
@@ -954,6 +954,26 @@ fn build_warped_shadow(
             .ok()?;
         let _ = frame.finish().ok()?;
     }
+    // Soften the silhouette with the realtime blur chain (same
+    // texture rect the mesh samples, so no banding or drift):
+    // a hard-edged solid shadow read as a flat cutout in flight.
+    let shadow_tex = match blur.render(
+        renderer,
+        &shadow_tex,
+        copland::vulkan::BlurOptions {
+            passes: 3,
+            offset: f64::from(spec.blur),
+            downsample: false,
+            noise: 0.0,
+            noise_mono: false,
+        },
+    ) {
+        Ok((output, _sync)) => output,
+        Err(err) => {
+            tracing::warn!(?err, "genie shadow blur failed; using hard silhouette");
+            shadow_tex
+        }
+    };
     Some((shadow_tex, dest, vertices))
 }
 

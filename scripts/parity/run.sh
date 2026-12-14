@@ -73,7 +73,7 @@ TRIPID=""; GTKPID=""; KITPID=""
 command -v "$TALKIT" >/dev/null 2>&1 || [ -x "$TALKIT" ] || { echo "talkit not found at $TALKIT (set --talkit)"; exit 2; }
 note "kit=$KIT talkit=$TALKIT socket=$SOCK host_display=${HOST_DISPLAY:-unset} host_ipc=${HOSTIPC:-none}"
 note "starting nested kitwm on $SOCK (log: $OUT/kitwm.log)"
-WAYLAND_DISPLAY=$HOST_DISPLAY "$KIT" --socket "$SOCK" --window-size 1280x800 \
+KIT_NO_AUTOSTART=1 WAYLAND_DISPLAY=$HOST_DISPLAY "$KIT" --socket "$SOCK" --window-size 1280x800 \
     >"$OUT/kitwm.log" 2>&1 &
 KITPID=$!
 cleanup() {

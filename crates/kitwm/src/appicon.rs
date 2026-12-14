@@ -361,7 +361,7 @@ pub fn downscale_for_slot(
     let new_h = ((f64::from(icon.h) * scale).round() as u32).max(1);
     let image = image::RgbaImage::from_raw(icon.w, icon.h, icon.rgba.clone())?;
     let resized =
-        image::imageops::resize(&image, new_w, new_h, image::imageops::FilterType::Lanczos3);
+        image::imageops::resize(&image, new_w, new_h, image::imageops::FilterType::Triangle);
     Some(std::sync::Arc::new(DecodedIcon {
         w: new_w,
         h: new_h,

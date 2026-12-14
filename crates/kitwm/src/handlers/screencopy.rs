@@ -127,7 +127,9 @@ impl ImageCopyCaptureHandler for Kitwm {
             output,
             attempts: 0,
         });
-        self.mark_dirty();
+        if let Some(ping) = &self.redraw_ping {
+            ping.ping();
+        }
     }
 
     fn session_destroyed(&mut self, session: SessionRef) {
@@ -418,7 +420,9 @@ impl ScreencopyHandler for Kitwm {
             with_damage,
             attempts: 0,
         });
-        self.mark_dirty();
+        if let Some(ping) = &self.redraw_ping {
+            ping.ping();
+        }
     }
 
     fn screencopy_dmabuf_supported(&mut self) -> bool {

@@ -56,6 +56,12 @@ impl CompositorHandler for Kitwm {
                 .cloned();
             if let Some(window) = found {
                 window.on_commit();
+                // Window content changed: glass frost below/above it
+                // must recapture next present (the scene stamp only
+                // folds geometry, so content-only commits otherwise
+                // left dock frost stale until the next move).
+                self.layer_backdrop_version =
+                    self.layer_backdrop_version.wrapping_add(1);
                 self.note_window_title(&window);
             }
             self.update_floating_geometry(&root);

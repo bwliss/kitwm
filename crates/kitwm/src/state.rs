@@ -66,6 +66,8 @@ pub struct PendingShmReadback {
     pub ext: Vec<crate::handlers::screencopy::PendingCapture>,
     pub wlr: Vec<crate::handlers::screencopy::PendingWlrCapture>,
     pub attempts: u8,
+    pub width: i32,
+    pub height: i32,
 }
 
 /// Maximize/unmaximize waiting for its old-appearance snapshot
@@ -78,6 +80,35 @@ pub struct PendingMaximize {
     pub old_outer: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
 }
 
+
+/// Writes an Xauth file with one wild-family MIT-MAGIC-COOKIE-1
+/// entry for `display`, so XWayland can run with `-auth` and
+/// clients (plus flatpak fallback-x11) present the cookie via
+/// XAUTHORITY. The wild family matches any address; the display
+/// number still has to match.
+fn write_xwayland_auth(path: &std::path::Path, display: u32) -> std::io::Result<()> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut cookie = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut cookie)?;
+    let mut rec = Vec::new();
+    rec.extend_from_slice(&65535u16.to_be_bytes());
+    let mut field = |bytes: &[u8]| {
+        rec.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        rec.extend_from_slice(bytes);
+    };
+    field(b"");
+    field(display.to_string().as_bytes());
+    field(b"MIT-MAGIC-COOKIE-1");
+    field(&cookie);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(&rec)
+}
 
 pub struct Kitwm {
     pub start_time: std::time::Instant,
@@ -115,6 +146,11 @@ pub struct Kitwm {
     pub loop_handle: Option<smithay::reexports::calloop::LoopHandle<'static, Kitwm>>,
     /// X11 display number assigned by XWayland.
     pub xdisplay: Option<u32>,
+    /// XWayland auth cookie file, exported as XAUTHORITY.
+    pub xauthority: Option<std::path::PathBuf>,
+    /// Autostart burst deferred until XWayland is ready, and when
+    /// it was armed (timeout fallback lives in maybe_run_autostart).
+    autostart_pending_since: Option<std::time::Instant>,
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<Kitwm>,
@@ -746,6 +782,7 @@ impl Kitwm {
             xwm: None,
             loop_handle: Some(event_loop.handle()),
             xdisplay: None,
+            xauthority: None,
             shm_state,
             output_manager_state,
             seat_state,
@@ -838,6 +875,7 @@ impl Kitwm {
             config_mtime: None,
             last_config_poll: std::time::Instant::now(),
             autostart_ran: false,
+            autostart_pending_since: None,
             workspace_transition: None,
             workspaces: crate::workspaces::WorkspaceManager::with_numbered_count(
                 settings.appearance.workspace_count,
@@ -1872,7 +1910,10 @@ impl Kitwm {
                 Ok(_) => {
                     let _ = notifier.successful::<Self>();
                 }
-                Err(_) => notifier.failed(),
+                Err(err) => {
+                    tracing::warn!(?err, "dmabuf import failed");
+                    notifier.failed();
+                }
             }
         }
     }
@@ -2615,22 +2656,61 @@ impl Kitwm {
         let requested_display = std::env::var("KIT_XWAYLAND_DISPLAY")
             .ok()
             .and_then(|value| value.parse::<u32>().ok());
-        let (xwayland, client) = match smithay::xwayland::XWayland::spawn(
-            &display_handle,
-            requested_display,
-            std::iter::empty::<(String, String)>(),
-            std::iter::empty::<String>(),
-            true,
-            Stdio::null(),
-            Stdio::null(),
-            |_| (),
-        ) {
+        // Pick the display ourselves so the auth file can name it
+        // (smithay would otherwise choose one we cannot predict),
+        // and run XWayland with a cookie: clients and flatpak
+        // fallback-x11 present it via XAUTHORITY instead of failing
+        // with "Authorization required".
+        let mut auth_path: Option<std::path::PathBuf> = None;
+        let mut display_arg = requested_display;
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let chosen = display_arg.or_else(|| {
+                (1..64u32).find(|n| {
+                    !std::path::Path::new(&format!("/tmp/.X11-unix/X{n}")).exists()
+                })
+            });
+            if let Some(n) = chosen {
+                let path = std::path::PathBuf::from(&runtime)
+                    .join(format!("kit-xwayland-{}.auth", std::process::id()));
+                if write_xwayland_auth(&path, n).is_ok() {
+                    auth_path = Some(path);
+                    display_arg = Some(n);
+                }
+            }
+        }
+        let extra_args: Vec<String> = match &auth_path {
+            Some(path) => vec!["-auth".to_string(), path.to_string_lossy().into_owned()],
+            None => Vec::new(),
+        };
+        let spawn_xwayland = |display_arg: Option<u32>, extra_args: Vec<String>| {
+            smithay::xwayland::XWayland::spawn(
+                &display_handle,
+                display_arg,
+                std::iter::empty::<(String, String)>(),
+                extra_args,
+                true,
+                Stdio::null(),
+                Stdio::null(),
+                |_| (),
+            )
+        };
+        let (xwayland, client) = match spawn_xwayland(display_arg, extra_args) {
             Ok(pair) => pair,
             Err(err) => {
-                tracing::warn!(?err, "XWayland is unavailable");
-                return;
+                tracing::warn!(?err, "XWayland spawn with auth failed; retrying without");
+                auth_path = None;
+                match spawn_xwayland(None, Vec::new()) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        tracing::warn!(?err, "XWayland is unavailable");
+                        return;
+                    }
+                }
             }
         };
+        if let Some(path) = &auth_path {
+            self.xauthority = Some(path.clone());
+        }
         let Some(loop_handle) = self.loop_handle.clone() else {
             tracing::warn!("XWayland has no event-loop handle");
             return;
@@ -2655,6 +2735,9 @@ impl Kitwm {
                             // X11 clients spawned later need the display.
                             unsafe {
                                 std::env::set_var("DISPLAY", format!(":{display_number}"));
+                                if let Some(auth) = &state.xauthority {
+                                    std::env::set_var("XAUTHORITY", auth);
+                                }
                             }
                             tracing::info!(display = display_number, "XWayland ready");
                         }
@@ -3157,19 +3240,32 @@ impl Kitwm {
         if let Some(message) = expression_error {
             self.set_config_error(message);
         }
-        if first || self.autostart_ran == false {
-            self.autostart_ran = true;
-            for command in self.settings.autostart.clone() {
-                let mut cmd = std::process::Command::new("sh");
-                cmd.arg("-c").arg(&command);
-                Self::kit_spawn_env(&mut cmd, self.settings.titlebar.enabled);
-                if let Err(err) = cmd.spawn() {
-                    tracing::error!(%command, ?err, "autostart failed");
-                }
+        if first || !self.autostart_ran {
+            if self.xdisplay.is_some() || std::env::var_os("KIT_NO_AUTOSTART").is_some() {
+                self.run_autostart();
+            } else if self.autostart_pending_since.is_none() {
+                // Defer until XWayland is ready so autostarted apps
+                // inherit DISPLAY/XAUTHORITY (the first-apply burst
+                // raced XWayland and left apps display-less, which
+                // made X11-first clients such as gsr-ui fall back to
+                // the greeter's :0 and die on auth). The tick runs
+                // the burst, with a timeout fallback.
+                self.autostart_pending_since = Some(std::time::Instant::now());
             }
         }
         // Existing windows follow the new rules where they match.
         let settings = self.settings.clone();
+        let desired_tb: std::collections::HashMap<u64, bool> = self
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .map(|client| {
+                (
+                    client.id,
+                    self.desired_server_decoration(&client.window),
+                )
+            })
+            .collect();
         for view in &mut self.views {
             let active = view.active_tags;
             for client in &mut view.clients {
@@ -3193,15 +3289,12 @@ impl Kitwm {
                 client.game_mode = rule.as_ref().and_then(|r| r.game_mode).unwrap_or(false);
                 // Titlebar visibility recomputes from defaults so
                 // removing a rule restores the decoration-mode
-                // decision instead of leaving the bar stuck.
-                let default_tb = client.window.toplevel().is_some_and(|t| {
-                    t.with_pending_state(|state| {
-                        state.decoration_mode
-                            == Some(
-                                smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode::ServerSide,
-                            )
-                    })
-                });
+                // decision instead of leaving the bar stuck. The
+                // decision is the same helper refresh uses; reading
+                // pending decoration state here lost bars whenever
+                // a client had destroyed its decoration object
+                // (pending mode None) before a reload.
+                let default_tb = desired_tb.get(&client.id).copied().unwrap_or(true);
                 client.titlebar_visible = rule
                     .as_ref()
                     .and_then(|r| r.titlebar)
@@ -3649,8 +3742,9 @@ impl Kitwm {
         // configure (intermediate size) would otherwise shrink the
         // frame back and re-configure the stale size, losing the
         // resize. Skipped when this commit brought no new
-        // surface/geometry (see `surface_changed` above), except to
-        // adopt a held client size once a guard expires.
+        // surface/geometry (see `surface_changed` above); an
+        // expired guard alone never adopts, or ack-only commits
+        // resurrect intermediate sizes and the frame creeps.
         if !self.edge_resize_active {
             let clamped = clamp_window_size(&window, size);
             let guard = self.geometry_configure_guard.get(&client_id).copied();
@@ -3663,7 +3757,7 @@ impl Kitwm {
             if guard_expired || guard_matched {
                 self.geometry_configure_guard.remove(&client_id);
             }
-            if (surface_changed || guard_expired) && !guard_active {
+            if surface_changed && !guard_active {
                 for view in &mut self.views {
                     for client in &mut view.clients {
                         if client.window == window
@@ -3678,6 +3772,15 @@ impl Kitwm {
                         }
                     }
                 }
+                // Re-arm so the client's next ack of an
+                // intermediate size cannot bounce the frame.
+                self.geometry_configure_guard.insert(
+                    client_id,
+                    (
+                        clamped,
+                        std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    ),
+                );
             }
         }
         self.remember_window_size(&window);
@@ -3915,8 +4018,7 @@ impl Kitwm {
             return true;
         }
         let capture_due = (!self.pending_captures.is_empty()
-            || !self.pending_wlr_captures.is_empty()
-            || self.pending_shm.is_some())
+            || !self.pending_wlr_captures.is_empty())
             && now.checked_duration_since(self.last_present_at).unwrap_or_default()
                 >= self.present_interval;
         if self.needs_redraw
@@ -5286,8 +5388,41 @@ impl Kitwm {
     /// before `anim.tick_all` for moves (drm) or after (winit_vk,
     /// where tick_all completion of a settled var is harmless:
     /// the frame was already written at the goal by this tick).
+    fn run_autostart(&mut self) {
+        // Nested/test instances must not inherit the session's
+        // autostart burst (shell, portals, VPN).
+        if std::env::var_os("KIT_NO_AUTOSTART").is_some() {
+            self.autostart_ran = true;
+            self.autostart_pending_since = None;
+            return;
+        }
+        self.autostart_ran = true;
+        self.autostart_pending_since = None;
+        for command in self.settings.autostart.clone() {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c").arg(&command);
+            Self::kit_spawn_env(&mut cmd, self.settings.titlebar.enabled);
+            if let Err(err) = cmd.spawn() {
+                tracing::error!(%command, ?err, "autostart failed");
+            }
+        }
+    }
+
+    /// Runs a deferred autostart burst once XWayland is ready (so
+    /// spawned apps inherit DISPLAY/XAUTHORITY), or after a 5s
+    /// fallback if XWayland never comes up.
+    fn maybe_run_autostart(&mut self) {
+        let due = self.autostart_pending_since.is_some_and(|since| {
+            self.xdisplay.is_some() || since.elapsed() > std::time::Duration::from_secs(5)
+        });
+        if due {
+            self.run_autostart();
+        }
+    }
+
     pub fn tick_move_animations(&mut self) {
         use crate::anim_tree::{AnimKey, Leaf};
+        self.maybe_run_autostart();
         self.begin_windows_in_for_newly_presented();
         let now = std::time::Instant::now();
         let leaf = self.anim.config_for(Leaf::WindowsMove);
@@ -7598,33 +7733,107 @@ impl Kitwm {
     /// Fulfills queued capture frames from the just-rendered target.
     /// Called after the frame is complete (cursor included) and before
     /// present, so captures always show a whole presented frame.
-    pub fn fulfill_captures(
-        &mut self,
-        renderer: &mut copland::vulkan::NativeRenderer,
-        target: &mut copland::vulkan::VulkanTexture,
-    ) {
-        use smithay::backend::renderer::{
-            Bind as _, BufferType, ExportMem as _, Frame as _, ImportAll as _, Renderer as _,
-            Texture as _, buffer_type,
+    /// Polls a deferred SHM readback without a present: on
+    /// completion the held SHM captures are written and signalled
+    /// immediately, so a capture frame costs one present (the
+    /// enqueue) instead of two. Dmabuf siblings from a mixed batch
+    /// go back to the queues for the present-time path. Returns
+    /// true when a batch was settled (fulfilled or failed).
+    pub fn poll_pending_shm(&mut self) -> bool {
+        use smithay::backend::renderer::{BufferType, buffer_type};
+        let Some(mut pending_shm) = self.pending_shm.take() else {
+            return false;
         };
-
-        // A deferred SHM readback from an earlier present polls
-        // here first; its captures merge with any new ones below.
-        // While it is still in flight, new captures wait in their
-        // queues (the pacing gate keeps presents flowing), so the
-        // present path never blocks on a readback fence.
-        let mut held_ext: Vec<crate::handlers::screencopy::PendingCapture> = Vec::new();
-        let mut held_wlr: Vec<crate::handlers::screencopy::PendingWlrCapture> = Vec::new();
-        let mut deferred_pixels: Option<Vec<u8>> = None;
-        if let Some(mut pending_shm) = self.pending_shm.take() {
-            match pending_shm.readback.try_finish() {
-                Some(Ok(pixels)) => {
-                    deferred_pixels = Some(pixels);
-                    held_ext = pending_shm.ext;
-                    held_wlr = pending_shm.wlr;
+        match pending_shm.readback.try_finish() {
+            Some(Ok(pixels)) => {
+                if std::env::var_os("KIT_CAPTURE_DUMP").is_some() {
+                    let _ = std::fs::write("/tmp/kit-capture-dump.raw", &pixels);
                 }
-                Some(Err(err)) => {
-                    tracing::warn!(?err, "deferred shm capture readback failed");
+                let (w, h) = (pending_shm.width, pending_shm.height);
+                for capture in pending_shm.ext {
+                    let buffer = capture.frame.buffer();
+                    match buffer_type(&buffer) {
+                        Some(BufferType::Shm) => {
+                            let ok = write_shm_region(
+                                &buffer,
+                                &pixels,
+                                w,
+                                Rectangle::new((0, 0).into(), (w, h).into()),
+                            );
+                            if ok {
+                                capture.frame.success(
+                                    capture.output.current_transform(),
+                                    None::<Vec<Rectangle<i32, smithay::utils::Buffer>>>,
+                                    self.start_time.elapsed(),
+                                );
+                                buffer.release();
+                            } else {
+                                buffer.release();
+                                capture.frame.fail(
+                                    smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
+                                );
+                            }
+                        }
+                        _ => self.pending_captures.push(capture),
+                    }
+                }
+                for capture in pending_shm.wlr {
+                    match buffer_type(&capture.buffer) {
+                        Some(BufferType::Shm) => {
+                            let ok =
+                                write_shm_region(&capture.buffer, &pixels, w, capture.region);
+                            if ok {
+                                {
+                                    use smithay::reexports::wayland_server::Resource as _;
+                                    if capture.with_damage && capture.frame.version() >= 2 {
+                                        capture.frame.damage(
+                                            0,
+                                            0,
+                                            capture.region.size.w.max(0) as u32,
+                                            capture.region.size.h.max(0) as u32,
+                                        );
+                                    }
+                                }
+                                capture.frame.flags(
+                                    wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_frame_v1::Flags::empty(),
+                                );
+                                let time = self.start_time.elapsed();
+                                capture.frame.ready(
+                                    (time.as_secs() >> 32) as u32,
+                                    time.as_secs() as u32,
+                                    time.subsec_nanos(),
+                                );
+                                capture.buffer.release();
+                            } else {
+                                capture.buffer.release();
+                                capture.frame.failed();
+                            }
+                        }
+                        _ => self.pending_wlr_captures.push(capture),
+                    }
+                }
+                let _ = self.display_handle.flush_clients();
+                true
+            }
+            Some(Err(err)) => {
+                tracing::warn!(?err, "deferred shm capture readback failed");
+                for capture in pending_shm.ext {
+                    capture.frame.buffer().release();
+                    capture.frame.fail(
+                        smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
+                    );
+                }
+                for capture in pending_shm.wlr {
+                    capture.buffer.release();
+                    capture.frame.failed();
+                }
+                let _ = self.display_handle.flush_clients();
+                true
+            }
+            None => {
+                pending_shm.attempts = pending_shm.attempts.saturating_add(1);
+                if pending_shm.attempts >= 120 {
+                    tracing::warn!("deferred shm capture readback timed out; failing batch");
                     for capture in pending_shm.ext {
                         capture.frame.buffer().release();
                         capture.frame.fail(
@@ -7635,52 +7844,54 @@ impl Kitwm {
                         capture.buffer.release();
                         capture.frame.failed();
                     }
-                }
-                None => {
-                    pending_shm.attempts = pending_shm.attempts.saturating_add(1);
-                    if pending_shm.attempts >= 120 {
-                        for capture in pending_shm.ext {
-                            capture.frame.buffer().release();
-                            capture.frame.fail(
-                                smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
-                            );
-                        }
-                        for capture in pending_shm.wlr {
-                            capture.buffer.release();
-                            capture.frame.failed();
-                        }
-                    } else {
-                        self.pending_shm = Some(pending_shm);
-                    }
-                    return;
+                    let _ = self.display_handle.flush_clients();
+                    true
+                } else {
+                    self.pending_shm = Some(pending_shm);
+                    false
                 }
             }
         }
-        if self.pending_captures.is_empty()
-            && self.pending_wlr_captures.is_empty()
-            && held_ext.is_empty()
-            && held_wlr.is_empty()
-        {
+    }
+
+    pub fn fulfill_captures(
+        &mut self,
+        renderer: &mut copland::vulkan::NativeRenderer,
+        target: &mut copland::vulkan::VulkanTexture,
+    ) {
+        use smithay::backend::renderer::{
+            Bind as _, BufferType, ExportMem as _, Frame as _, ImportAll as _, Renderer as _,
+            Texture as _, buffer_type,
+        };
+
+        // A deferred SHM readback polls here first (the backend
+        // loops also poll it present-free); while it is in flight
+        // new captures wait in their queues.
+        if self.pending_shm.is_some() {
+            self.poll_pending_shm();
+            if self.pending_shm.is_some() {
+                return;
+            }
+        }
+        if self.pending_captures.is_empty() && self.pending_wlr_captures.is_empty() {
             return;
         }
-        let mut pending = std::mem::take(&mut self.pending_captures);
-        let mut wlr_pending = std::mem::take(&mut self.pending_wlr_captures);
-        pending.splice(0..0, held_ext);
-        wlr_pending.splice(0..0, held_wlr);
+        let pending = std::mem::take(&mut self.pending_captures);
+        let wlr_pending = std::mem::take(&mut self.pending_wlr_captures);
         let target_w = target.width as i32;
         let target_h = target.height as i32;
 
         // One CPU readback serves every shm capture this frame,
-        // submitted without a fence wait and polled on a later
-        // present (above). Dmabuf-only frames never reach it.
+        // submitted without a fence wait and polled present-free
+        // by the backend loops. Dmabuf-only frames never reach it.
         let needs_cpu = pending
             .iter()
             .any(|p| matches!(buffer_type(&p.frame.buffer()), Some(BufferType::Shm)))
             || wlr_pending
                 .iter()
                 .any(|p| matches!(buffer_type(&p.buffer), Some(BufferType::Shm)));
-        let mut pixels: Option<Vec<u8>> = deferred_pixels;
-        if needs_cpu && pixels.is_none() {
+        let pixels: Option<Vec<u8>> = None;
+        if needs_cpu {
             let region =
                 Rectangle::<i32, smithay::utils::Buffer>::from_size((target_w, target_h).into());
             match renderer.enqueue_readback(
@@ -7694,6 +7905,8 @@ impl Kitwm {
                         ext: pending,
                         wlr: wlr_pending,
                         attempts: 0,
+                        width: target_w,
+                        height: target_h,
                     });
                     return;
                 }
@@ -7703,7 +7916,7 @@ impl Kitwm {
             }
         }
 
-                // DMA-BUF jobs are collected first, then copied GPU-to-GPU in a
+        // DMA-BUF jobs are collected first, then copied GPU-to-GPU in a
         // single batched capture submission (one bind/render/finish for
         // every pending dmabuf capture, ext and wlr alike): no CPU
         // readback, no intermediate texture, no fence wait, no
@@ -8062,6 +8275,8 @@ impl Kitwm {
                 for (mut capture, _) in ext_dma {
                     capture.attempts = capture.attempts.saturating_add(1);
                     if capture.attempts >= MAX_CAPTURE_ATTEMPTS {
+                        tracing::warn!("ext dmabuf capture attempts exhausted; failing");
+                        capture.frame.buffer().release();
                         capture.frame.fail(
                             smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
                         );
@@ -8072,6 +8287,8 @@ impl Kitwm {
                 for (mut capture, _) in wlr_dma {
                     capture.attempts = capture.attempts.saturating_add(1);
                     if capture.attempts >= MAX_CAPTURE_ATTEMPTS {
+                        tracing::warn!("wlr dmabuf capture attempts exhausted; failing");
+                        capture.buffer.release();
                         capture.frame.failed();
                     } else {
                         self.pending_wlr_captures.push(capture);
@@ -8111,6 +8328,7 @@ fn write_shm_region(
         let rows = region.size.h.min(meta.height) as usize;
         let stride = meta.stride as usize;
         let src_stride = target_width as usize * 4;
+        let mut written = 0usize;
         for y in 0..rows {
             let dst = y * stride;
             let src =
@@ -8119,6 +8337,10 @@ fn write_shm_region(
                 break;
             }
             data[dst..dst + row].copy_from_slice(&pixels[src..src + row]);
+            written += 1;
+        }
+        if written < rows {
+            tracing::warn!(written, rows, "shm capture write truncated");
         }
         true
     })

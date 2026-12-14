@@ -2159,7 +2159,7 @@ impl Bar {
                 // sampling a 256px raster at ~26px skips texels and
                 // the artwork's own edges come out jagged. The bar
                 // raster is cached, so this runs once per style.
-                let slot = (icon_size.max(1) as u32).saturating_mul(2);
+                let slot = (icon_size.max(1) as u32).saturating_mul(4);
                 let filtered = if icon_arc.w > slot || icon_arc.h > slot {
                     crate::appicon::downscale_for_slot(icon_arc, slot)
                 } else {
@@ -2220,6 +2220,47 @@ impl Bar {
                     }
                     out
                 };
+                // Monochrome basis from a ring just inside the
+                // icon, decided once: mostly-transparent ring =
+                // symbolic (alpha is the glyph); otherwise
+                // full-bleed art, whose glyph is whatever differs
+                // from the tile background color sampled on the
+                // ring. (Exact-edge samples miss rounded tiles,
+                // whose corners and margins are transparent.)
+                let (bg_rgb, symbolic) = {
+                    let px = |x: usize, y: usize| -> [f32; 4] {
+                        let i = (y * icon.w as usize + x) * 4;
+                        [
+                            icon.rgba[i] as f32,
+                            icon.rgba[i + 1] as f32,
+                            icon.rgba[i + 2] as f32,
+                            icon.rgba[i + 3] as f32,
+                        ]
+                    };
+                    let iw = icon.w as usize;
+                    let ih = icon.h as usize;
+                    let inset = (iw.min(ih) / 10).max(1);
+                    let ring = [
+                        px(inset, inset),
+                        px(iw / 2, inset),
+                        px(iw - 1 - inset, inset),
+                        px(inset, ih / 2),
+                        px(iw - 1 - inset, ih / 2),
+                        px(inset, ih - 1 - inset),
+                        px(iw / 2, ih - 1 - inset),
+                        px(iw - 1 - inset, ih - 1 - inset),
+                    ];
+                    let opaque: Vec<[f32; 4]> =
+                        ring.iter().filter(|p| p[3] > 200.0).copied().collect();
+                    let bg = if opaque.is_empty() {
+                        [0, 1, 2].map(|c| ring.iter().map(|p| p[c]).sum::<f32>() / 8.0)
+                    } else {
+                        [0, 1, 2].map(|c| {
+                            opaque.iter().map(|p| p[c]).sum::<f32>() / opaque.len() as f32
+                        })
+                    };
+                    (bg, opaque.len() <= 2)
+                };
                 for py in 0..icon_size {
                     for px in 0..icon_size {
                         let sdf = rounded_sdf(
@@ -2259,20 +2300,20 @@ impl Bar {
                                 accent = style.foreground;
                             }
                             if style.icon_monochrome {
-                                let symbolic = icon
-                                    .rgba
-                                    .chunks_exact(4)
-                                    .any(|p| p[3] < 250);
                                 let mask = if symbolic {
                                     src[3] / 255.0
                                 } else {
-                                    // Never let a dark full-bleed icon
-                                    // disappear; keep an accent floor.
-                                    let lum = (0.2126 * src[0]
-                                        + 0.7152 * src[1]
-                                        + 0.0722 * src[2])
+                                    // Full-bleed art: ink is whatever
+                                    // differs from the corner color, so
+                                    // the background stays transparent
+                                    // instead of filling the whole slot.
+                                    let d = (((src[0] - bg_rgb[0]).powi(2)
+                                        + (src[1] - bg_rgb[1]).powi(2)
+                                        + (src[2] - bg_rgb[2]).powi(2))
+                                        / 3.0)
+                                        .sqrt()
                                         / 255.0;
-                                    0.55 + 0.45 * lum
+                                    (d * 1.8).clamp(0.0, 1.0)
                                 };
                                 let alpha = if symbolic {
                                     fa * mask / (src[3] / 255.0).max(0.001)
@@ -2280,7 +2321,7 @@ impl Bar {
                                     fa * mask
                                 };
                                 for c in 0..3 {
-                                    let contribution = accent[c] * alpha;
+                                    let contribution = accent[c] * 255.0 * alpha;
                                     let dst_v = pixels[index + c] as f32;
                                     pixels[index + c] = (contribution
                                         + dst_v * (1.0 - alpha))
