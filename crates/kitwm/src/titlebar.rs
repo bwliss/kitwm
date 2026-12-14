@@ -2243,17 +2243,21 @@ impl Bar {
                             shadow_pad + icon_x + px,
                             icon_y + py,
                         ) {
-                            // Monochromeize, then tint with the accent:
-                            // luminance keeps the artwork's shape, the
-                            // floor keeps dark glyphs readable, and the
-                            // result reads as part of the bar instead of
-                            // a pasted colourful badge.
-                            let accent = style.buttons[MAXIMIZE].color;
-                            let lum = (0.2126 * src[0] + 0.7152 * src[1] + 0.0722 * src[2])
-                                / 255.0;
-                            let ink = 0.65 + 0.35 * lum.clamp(0.0, 1.0);
+                            // Duotone: keep the artwork's own shading,
+                            // pull it toward the accent. A luminance-only
+                            // mask turned dark artwork into a black fill;
+                            // blending never loses the shape. If the
+                            // configured button colour is effectively
+                            // black, fall back to the titlebar ink.
+                            let mut accent = style.buttons[MAXIMIZE].color;
+                            if accent[0] + accent[1] + accent[2] < 0.08 {
+                                accent = style.foreground;
+                            }
+                            const ACCENT_MIX: f32 = 0.55;
                             for c in 0..3 {
-                                let contribution = accent[c] * ink * fa;
+                                let val = src[c] * (1.0 - ACCENT_MIX)
+                                    + accent[c] * 255.0 * ACCENT_MIX;
+                                let contribution = val * fa;
                                 let dst_v = pixels[index + c] as f32;
                                 pixels[index + c] =
                                     (contribution + dst_v * (1.0 - fa)).round().clamp(0.0, 255.0) as u8;

@@ -2814,6 +2814,16 @@ pub fn draw_windows_local_blur(
         let pointer = state.pointer_location;
         for view in &mut state.views {
             for client in &mut view.clients {
+        // The genie window is drawn as a warped sheet in the window
+        // plane; drawing it live here too left its un-warped shadow (and
+        // titlebar) as a rectangle behind the fold.
+        if state
+            .genie
+            .as_ref()
+            .is_some_and(|genie| &genie.window == &client.window)
+        {
+            continue;
+        }
                 if client.fullscreen {
                     fullscreen_bar_slide(client, pointer, bar_h);
                 }
@@ -5096,15 +5106,17 @@ pub fn draw_closing(
         }
         let t = (ghost.started.elapsed().as_secs_f64() * 1000.0 / close_ms).clamp(0.0, 1.0);
         let e = crate::workspace::bezier(curve, t);
-        let alpha = if just_captured.contains(&ghost.window) {
-            1.0
+        let fade_begin = f64::from(state.settings.effects.fade_out_begin.clamp(0.0, 1.0));
+        let alpha = (if just_captured.contains(&ghost.window) {
+            fade_begin
         } else if fade_ms > 0 {
             let ft = (ghost.started.elapsed().as_secs_f64() * 1000.0 / fade_ms as f64)
                 .clamp(0.0, 1.0);
-            (1.0 - crate::workspace::bezier(fade_curve, ft)).clamp(0.0, 1.0) as f32
+            fade_begin * (1.0 - crate::workspace::bezier(fade_curve, ft))
         } else {
-            (1.0 - e).clamp(0.0, 1.0) as f32
-        };
+            fade_begin * (1.0 - e)
+        })
+        .clamp(0.0, 1.0) as f32;
         let Some((_, snapshot)) = state
             .closing_snapshots
             .iter()

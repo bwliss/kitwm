@@ -1715,22 +1715,11 @@ impl Kitwm {
         if self.dmabuf_global_created {
             return;
         }
-        // Linear client buffers only: the compositor's Vulkan sampler
-        // renders NVIDIA block-linear imports black (OBS's EGL
-        // swapchain picks that modifier from this list). Linear is
-        // importable everywhere; the client's own GPU still renders
-        // into it normally.
-        let all_formats: Vec<_> = renderer.dmabuf_formats().into_iter().collect();
-        let mut formats: Vec<_> = all_formats
-            .iter()
-            .filter(|format| {
-                format.modifier == smithay::backend::allocator::Modifier::Linear
-            })
-            .cloned()
-            .collect();
-        if formats.is_empty() {
-            formats = all_formats;
-        }
+        // Client buffers keep the renderer's full format/modifier set:
+        // forcing linear broke Serein's tiled swapchain into corrupted
+        // rows. Capture constraints below are filtered to linear
+        // separately, because the portal consumer imports those.
+        let formats: Vec<_> = renderer.dmabuf_formats().into_iter().collect();
         // Prefer the render node of the GPU the renderer actually
         // selected. Scanning /dev/dri for the first renderD* picks the
         // wrong GPU on multi-GPU systems (e.g. Intel iGPU renderD128
@@ -7130,7 +7119,9 @@ pub fn open_animation_alpha(
         return 1.0;
     }
     let eased = eased_progress_at(curve, elapsed, ms);
-    crate::anim_tree::fade_in_alpha(&crate::anim_tree::AnimStyle::default(), eased)
+    let faded = crate::anim_tree::fade_in_alpha(&crate::anim_tree::AnimStyle::default(), eased);
+    let begin = settings.effects.fade_in_begin.clamp(0.0, 1.0);
+    (begin + (1.0 - begin) * faded).clamp(0.0, 1.0)
 }
 
 /// Open zoom (mango zoom_initial_ratio 0.85): scale follows the

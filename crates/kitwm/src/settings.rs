@@ -477,6 +477,12 @@ pub struct Effects {
     /// Separate fade-out duration (Hyprland fadeOut leaf); 0 = follow close.
     pub fade_out_ms: u64,
     pub fade_out_curve: [f64; 4],
+    /// Opacity at which an opening window starts (mango
+    /// fade_in_begin_opacity; 0 = fully transparent).
+    pub fade_in_begin: f32,
+    /// Opacity at which a closing window starts fading down (mango
+    /// fade_out_begin_opacity; 1 = fully opaque).
+    pub fade_out_begin: f32,
     /// Blur the desktop backdrop.
     pub blur_enabled: bool,
     /// Number of Kawase down/up pass pairs.
@@ -515,6 +521,8 @@ impl Default for Effects {
             fade_in_ms: 0,
             fade_in_curve: [0.05, 0.7, 0.1, 1.0],
             fade_out_ms: 0,
+            fade_in_begin: 0.0,
+            fade_out_begin: 1.0,
             fade_out_curve: [0.3, 0.0, 0.8, 0.15],
             blur_enabled: false,
             blur_passes: 3,
@@ -1130,6 +1138,14 @@ impl Settings {
         self.effects.move_ms = self.effects.move_ms.min(60_000);
         self.effects.fade_in_ms = self.effects.fade_in_ms.min(60_000);
         self.effects.fade_out_ms = self.effects.fade_out_ms.min(60_000);
+        if !self.effects.fade_in_begin.is_finite() {
+            self.effects.fade_in_begin = 0.0;
+        }
+        self.effects.fade_in_begin = self.effects.fade_in_begin.clamp(0.0, 1.0);
+        if !self.effects.fade_out_begin.is_finite() {
+            self.effects.fade_out_begin = 1.0;
+        }
+        self.effects.fade_out_begin = self.effects.fade_out_begin.clamp(0.0, 1.0);
         if !self.effects.open_zoom.is_finite() {
             self.effects.open_zoom = 0.85;
         }
