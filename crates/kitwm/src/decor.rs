@@ -732,9 +732,6 @@ pub fn gpu_shadow_spec(
     }
     let appearance = &settings.appearance;
     let margins = visible_margins(&client.window, frame.content.size);
-    if margins != (0, 0, 0, 0) {
-        return None;
-    }
     let mut enabled = appearance.shadow.enabled;
     let mut blur = appearance.shadow.blur;
     let mut offset_x = appearance.shadow.offset_x;
@@ -798,7 +795,30 @@ pub fn gpu_shadow_spec(
     let attached = client.titlebar_visible
         && frame.bar.is_some()
         && settings.titlebar.attached;
-    let sil = if attached { frame.outer() } else { frame.content };
+    // Visible silhouette: client margins are CSD shadow padding, not
+    // part of the window; deflate them so the GPU shadow hugs the
+    // window instead of the old CPU texture's padded rect.
+    let (ml, mt, mr, mb) = margins;
+    let sil = if attached {
+        let outer = frame.outer();
+        Rectangle::new(
+            (outer.loc.x + ml, outer.loc.y).into(),
+            (
+                (outer.size.w - ml - mr).max(1),
+                (outer.size.h - mb).max(1),
+            )
+                .into(),
+        )
+    } else {
+        Rectangle::new(
+            (frame.content.loc.x + ml, frame.content.loc.y + mt).into(),
+            (
+                (frame.content.size.w - ml - mr).max(1),
+                (frame.content.size.h - mt - mb).max(1),
+            )
+                .into(),
+        )
+    };
     let r = radius.max(0) as f32;
     let radii = if attached {
         let t = settings.titlebar.radius.max(0) as f32;

@@ -133,6 +133,8 @@ pub struct Style {
     pub icon_size: i32,
     /// Badge corner radius.
     pub icon_radius: i32,
+    /// Monochromeize the resolved icon before the accent tint.
+    pub icon_monochrome: bool,
     /// Whether glyphs are always drawn.
     pub glyph_always: bool,
     /// Whether a double click on the bar toggles maximize.
@@ -217,6 +219,7 @@ impl Default for Style {
             icon: true,
             icon_size: 22,
             icon_radius: 6,
+            icon_monochrome: true,
             glyph_always: false,
             double_click_maximize: false,
             bottom_outline: false,
@@ -2243,24 +2246,51 @@ impl Bar {
                             shadow_pad + icon_x + px,
                             icon_y + py,
                         ) {
-                            // Duotone: keep the artwork's own shading,
-                            // pull it toward the accent. A luminance-only
-                            // mask turned dark artwork into a black fill;
-                            // blending never loses the shape. If the
-                            // configured button colour is effectively
-                            // black, fall back to the titlebar ink.
+                            // Monochrome: symbolic icons (transparent
+                            // background) use their alpha as the mask;
+                            // full-bleed art uses luminance so the logo
+                            // survives. The result is then tinted with
+                            // the accent. With the option off the
+                            // artwork keeps its colours.
                             let mut accent = style.buttons[MAXIMIZE].color;
                             if accent[0] + accent[1] + accent[2] < 0.08 {
                                 accent = style.foreground;
                             }
-                            const ACCENT_MIX: f32 = 0.55;
-                            for c in 0..3 {
-                                let val = src[c] * (1.0 - ACCENT_MIX)
-                                    + accent[c] * 255.0 * ACCENT_MIX;
-                                let contribution = val * fa;
-                                let dst_v = pixels[index + c] as f32;
-                                pixels[index + c] =
-                                    (contribution + dst_v * (1.0 - fa)).round().clamp(0.0, 255.0) as u8;
+                            if style.icon_monochrome {
+                                let symbolic = icon
+                                    .rgba
+                                    .chunks_exact(4)
+                                    .any(|p| p[3] < 250);
+                                let mask = if symbolic {
+                                    src[3] / 255.0
+                                } else {
+                                    (0.2126 * src[0]
+                                        + 0.7152 * src[1]
+                                        + 0.0722 * src[2])
+                                        / 255.0
+                                };
+                                let alpha = if symbolic {
+                                    fa * mask / (src[3] / 255.0).max(0.001)
+                                } else {
+                                    fa * mask
+                                };
+                                for c in 0..3 {
+                                    let contribution = accent[c] * alpha;
+                                    let dst_v = pixels[index + c] as f32;
+                                    pixels[index + c] = (contribution
+                                        + dst_v * (1.0 - alpha))
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                }
+                            } else {
+                                for c in 0..3 {
+                                    let contribution = src[c] * fa;
+                                    let dst_v = pixels[index + c] as f32;
+                                    pixels[index + c] = (contribution
+                                        + dst_v * (1.0 - fa))
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8;
+                                }
                             }
                             let dst_a = pixels[index + 3] as f32;
                             pixels[index + 3] =

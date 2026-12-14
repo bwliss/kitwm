@@ -1067,6 +1067,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             did_cursor_only = cursor_only_enabled
                 && state.motion_pure_cursor
                 && clean_scene.is_some()
+                && state.dnd_icon.is_none()
                 && !animating
                 && state.pending_maximize.is_none()
                 && state.pending_workspace_switch.is_none()
@@ -1232,6 +1233,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             }
             } // !did_cursor_only
             if !did_cursor_only {
+            crate::scene::draw_dnd_icon(&mut renderer, &mut target, state, scale)?;
             crate::cursor::draw_cursor(&mut renderer, &mut target, state, scale)?;
             state.fulfill_captures(&mut renderer, &mut target);
             state.fulfill_exports(&mut renderer, &mut target);

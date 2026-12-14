@@ -2634,12 +2634,18 @@ pub(crate) fn draw_gpu_shadow(
         sil.size.w as f32,
         sil.size.h as f32,
     ];
-    // Filled shadow: keep window_geometry zero so the shader does not
-    // carve a hole. The window (and its frost patch) draws over the
-    // interior afterwards, so only the outside remains visible — and
-    // the outline/hole math that drifted during resizes and offset
-    // shadows is gone entirely.
-    pc.window_geometry = [0.0; 4];
+    // Hole at the window's real silhouette, NOT at the offset shadow
+    // ring: shifting the hole with the drop left a dark slab visible
+    // through translucent windows and outside the frame. The shadow
+    // mass is still the filled silhouette; the hole just keeps it
+    // outside the window itself.
+    pc.window_geometry = [
+        left as f32,
+        top as f32,
+        sil.size.w as f32,
+        sil.size.h as f32,
+    ];
+    pc.window_radius = spec.radii.map(|r| r * s);
     pc.params = [sigma, 1.0, spec.opacity * alpha, 0.0];
     frame.draw_shadow_direct(canvas, &[Rectangle::from_size(canvas.size)], pc)
 }
@@ -2933,15 +2939,31 @@ pub fn draw_windows_local_blur(
             let (loc, size) = match frame.bar {
                 Some(bar) => match visual {
                     Some(visual) => {
-                        let texture_rect = Rectangle::new(
-                            client.titlebar.texture_location(bar.loc),
-                            Size::from((
-                                bar.size.w + client.titlebar.pad * 2,
-                                bar.size.h + client.titlebar.pad * 2,
-                            )),
+                        // Size from the VISUAL, not the goal bar: after
+                        // a maximize the bar rect is already the new
+                        // width, so using it stretched the old raster
+                        // before the animation started.
+                        let f = f64::from(visual.size.w)
+                            / f64::from(frame.content.size.w.max(1));
+                        let pad = client.titlebar.pad;
+                        let loc = (
+                            (f64::from(visual.loc.x)
+                                + f64::from(bar.loc.x - frame.content.loc.x) * f)
+                                .round() as i32,
+                            (f64::from(visual.loc.y)
+                                + f64::from(bar.loc.y - frame.content.loc.y) * f)
+                                .round() as i32,
                         );
-                        let rect = transform_rect(texture_rect, frame.content, visual);
-                        (rect.loc, rect.size)
+                        let size: smithay::utils::Size<i32, smithay::utils::Logical> =
+                            Size::from((
+                                ((f64::from(bar.size.w) + f64::from(pad * 2)) * f)
+                                    .max(1.0)
+                                    .round() as i32,
+                                ((f64::from(bar.size.h) + f64::from(pad * 2)) * f)
+                                    .max(1.0)
+                                    .round() as i32,
+                            ));
+                        (loc.into(), size)
                     }
                     None => (
                         client.titlebar.texture_location(bar.loc),
@@ -3464,7 +3486,14 @@ pub fn draw_windows_local_blur(
                 tracing::warn!(?err, "gpu border draw failed; skipping border");
             }
         } else if let Some(border) = &entry.border {
-            draw_element(frame, border, full_damage, draw_scale, None)?;
+            draw_element_scaled(
+                frame,
+                border,
+                full_damage,
+                draw_scale,
+                None,
+                visual_transform,
+            )?;
         }
         // Popups render last within the window: above its own chrome.
         for element in &entry.popup_elements {
@@ -5697,5 +5726,60 @@ pub fn draw_im_popups(
     }
     let sync = frame.finish()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    Ok(())
+}
+
+/// Draws the Wayland drag-and-drop icon at the pointer, above the window
+/// and layer planes (Hyprland draws the drag icon on top of everything
+/// except the cursor).
+pub fn draw_dnd_icon(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    scale: f64,
+) -> anyhow::Result<()> {
+    use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
+    use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+    use smithay::reexports::wayland_server::Resource as _;
+    let Some(icon) = state.dnd_icon.clone() else {
+        return Ok(());
+    };
+    if !icon.is_alive() {
+        state.dnd_icon = None;
+        return Ok(());
+    }
+    let size: smithay::utils::Size<i32, Physical> =
+        (target.width as i32, target.height as i32).into();
+    let full = [Rectangle::from_size(size)];
+    let loc: Point<i32, Physical> = state.pointer_location.to_physical_precise_round(scale);
+    let elements = render_elements_from_surface_tree::<
+        copland::vulkan::NativeRenderer,
+        WaylandSurfaceRenderElement<copland::vulkan::NativeRenderer>,
+    >(
+        renderer,
+        &icon,
+        loc,
+        smithay::utils::Scale::from(scale),
+        1.0,
+        smithay::backend::renderer::element::Kind::Unspecified,
+    );
+    if elements.is_empty() {
+        return Ok(());
+    }
+    let mut framebuffer = renderer.bind(target)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+    let mut frame = loop {
+        match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
+            Ok(frame) => break frame,
+            Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    for element in &elements {
+        draw_element(&mut frame, element, &full, scale, None)?;
+    }
+    let _ = frame.finish()?;
     Ok(())
 }

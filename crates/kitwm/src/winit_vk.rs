@@ -730,6 +730,7 @@ impl VulkanNested {
                 .map(|()| clean),
                 Err(_) => None,
             };
+            crate::scene::draw_dnd_icon(&mut self.renderer, target, state, scale)?;
             crate::cursor::draw_cursor(&mut self.renderer, target, state, scale)?;
             state.fulfill_captures(&mut self.renderer, target);
             state.fulfill_exports(&mut self.renderer, target);

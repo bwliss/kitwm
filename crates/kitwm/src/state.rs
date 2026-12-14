@@ -110,6 +110,8 @@ pub struct Kitwm {
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<Kitwm>,
     pub data_device_state: DataDeviceState,
+    /// Drag-and-drop icon surface published by the source client.
+    pub dnd_icon: Option<WlSurface>,
     pub layer_shell_state: WlrLayerShellState,
     pub popups: PopupManager,
     /// wp-fractional-scale-v1 manager.
@@ -729,6 +731,7 @@ impl Kitwm {
             output_manager_state,
             seat_state,
             data_device_state,
+            dnd_icon: None,
             layer_shell_state,
             popups,
             fractional_scale_state,

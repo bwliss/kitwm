@@ -75,16 +75,40 @@ impl DataDeviceHandler for Kitwm {
     }
 }
 
-impl DndGrabHandler for Kitwm {}
+impl DndGrabHandler for Kitwm {
+    fn dropped(
+        &mut self,
+        _target: Option<smithay::input::dnd::DndTarget<'_, Self>>,
+        _validated: bool,
+        _seat: Seat<Self>,
+        _location: smithay::utils::Point<f64, smithay::utils::Logical>,
+    ) {
+        self.dnd_icon = None;
+        self.mark_dirty();
+    }
+
+    fn cancelled(
+        &mut self,
+        _seat: Seat<Self>,
+        _location: smithay::utils::Point<f64, smithay::utils::Logical>,
+    ) {
+        self.dnd_icon = None;
+        self.mark_dirty();
+    }
+}
 impl WaylandDndGrabHandler for Kitwm {
     fn dnd_requested<S: Source>(
         &mut self,
         source: S,
-        _icon: Option<WlSurface>,
+        icon: Option<WlSurface>,
         seat: Seat<Self>,
         serial: Serial,
         type_: GrabType,
     ) {
+        // The DnDGrab in this smithay version does not composite the
+        // icon; keep it on the state and draw it above the window plane.
+        self.dnd_icon = icon;
+        self.mark_dirty();
         match type_ {
             GrabType::Pointer => {
                 let ptr = seat.get_pointer().unwrap();
