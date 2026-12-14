@@ -3950,6 +3950,7 @@ impl Kitwm {
             || !self.pending_exports.is_empty()
             || self.overview.is_some()
             || self.switcher.is_some()
+            || self.dnd_icon.is_some()
             || self.pending_maximize.is_some()
             || self.pending_workspace_switch.is_some()
             || self.workspace_transition.is_some()
