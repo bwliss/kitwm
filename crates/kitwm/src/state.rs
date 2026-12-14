@@ -728,8 +728,18 @@ impl Kitwm {
             smithay::wayland::image_capture_source::OutputCaptureSourceState::new::<Self>(&dh);
         let toplevel_capture_source_state =
             smithay::wayland::image_capture_source::ToplevelCaptureSourceState::new::<Self>(&dh);
+        // KIT_NO_EXT_CAPTURE hides the ext manager global (clients
+        // fall back to wlr-screencopy); workaround hatch while
+        // portal-wlr's ext SHM path is diagnosed.
         let image_copy_capture_state =
-            smithay::wayland::image_copy_capture::ImageCopyCaptureState::new::<Self>(&dh);
+            if std::env::var_os("KIT_NO_EXT_CAPTURE").is_some() {
+                smithay::wayland::image_copy_capture::ImageCopyCaptureState::new_with_filter::<
+                    Self,
+                    _,
+                >(&dh, |_| false)
+            } else {
+                smithay::wayland::image_copy_capture::ImageCopyCaptureState::new::<Self>(&dh)
+            };
         let screencopy_state = crate::handlers::screencopy::ScreencopyState::new::<Self>(&dh);
         let focus_grab_state = crate::handlers::hyprland::FocusGrabManagerState::new::<Self>(&dh);
         let export_manager_state = crate::handlers::hyprland::ExportManagerState::new::<Self>(&dh);
@@ -4017,10 +4027,23 @@ impl Kitwm {
         {
             return true;
         }
-        let capture_due = (!self.pending_captures.is_empty()
-            || !self.pending_wlr_captures.is_empty())
-            && now.checked_duration_since(self.last_present_at).unwrap_or_default()
-                >= self.present_interval;
+        // Only dmabuf captures still need a present (GPU-to-GPU
+        // copy into the freshly rendered target); SHM captures are
+        // serviced from the retained target between presents.
+        let capture_due = {
+            use smithay::backend::renderer::{BufferType, buffer_type};
+            let dmabuf_pending = self
+                .pending_captures
+                .iter()
+                .any(|p| matches!(buffer_type(&p.frame.buffer()), Some(BufferType::Dma)))
+                || self
+                    .pending_wlr_captures
+                    .iter()
+                    .any(|p| matches!(buffer_type(&p.buffer), Some(BufferType::Dma)));
+            dmabuf_pending
+                && now.checked_duration_since(self.last_present_at).unwrap_or_default()
+                    >= self.present_interval
+        };
         if self.needs_redraw
             || capture_due
             || !self.pending_exports.is_empty()
@@ -7382,8 +7405,20 @@ pub fn maximize_progress(
 
 #[must_use]
 pub fn window_inset(window: &Window) -> Point<i32, Logical> {
-    let inset = window.geometry().loc;
-    Point::from((inset.x.clamp(-256, 256), inset.y.clamp(-256, 256)))
+    let g = window.geometry();
+    if g.loc.x != 0 || g.loc.y != 0 {
+        let inset = g.loc;
+        return Point::from((inset.x.clamp(-256, 256), inset.y.clamp(-256, 256)));
+    }
+    // Clients reporting (0,0) geometry but padding their buffer
+    // with shadow margins (Chromium/Electron): the visible area
+    // sits inside the buffer, so offset placement by half the
+    // buffer/geometry size delta. Without this the content draws
+    // shifted bottom-right inside the frame (frost strip top-left).
+    let bbox = window.bbox();
+    let dx = ((bbox.size.w - g.size.w).max(0) / 2).min(64);
+    let dy = ((bbox.size.h - g.size.h).max(0) / 2).min(64);
+    Point::from((dx, dy))
 }
 
 /// Reads a window's size constraints. Zero on an axis means unbounded.
@@ -7733,6 +7768,80 @@ impl Kitwm {
     /// Fulfills queued capture frames from the just-rendered target.
     /// Called after the frame is complete (cursor included) and before
     /// present, so captures always show a whole presented frame.
+    /// Loop-side SHM capture service: polls any deferred readback,
+    /// then enqueues a fresh one from the retained target texture
+    /// without forcing a present. Screencast clients (portal/OBS)
+    /// then cost one readback per frame instead of a full scene
+    /// render per frame. Dmabuf captures stay on the present-time
+    /// batched path.
+    pub fn service_shm_captures(
+        &mut self,
+        renderer: &mut copland::vulkan::NativeRenderer,
+        target: &mut copland::vulkan::VulkanTexture,
+    ) {
+        use smithay::backend::renderer::{BufferType, buffer_type};
+        self.poll_pending_shm();
+        if self.pending_shm.is_some() {
+            return;
+        }
+        let mut ext_shm = Vec::new();
+        let mut keep_ext = Vec::new();
+        for p in std::mem::take(&mut self.pending_captures) {
+            if matches!(buffer_type(&p.frame.buffer()), Some(BufferType::Shm)) {
+                ext_shm.push(p);
+            } else {
+                keep_ext.push(p);
+            }
+        }
+        self.pending_captures = keep_ext;
+        let mut wlr_shm = Vec::new();
+        let mut keep_wlr = Vec::new();
+        for p in std::mem::take(&mut self.pending_wlr_captures) {
+            if matches!(buffer_type(&p.buffer), Some(BufferType::Shm)) {
+                wlr_shm.push(p);
+            } else {
+                keep_wlr.push(p);
+            }
+        }
+        self.pending_wlr_captures = keep_wlr;
+        if ext_shm.is_empty() && wlr_shm.is_empty() {
+            return;
+        }
+        let target_w = target.width as i32;
+        let target_h = target.height as i32;
+        let region =
+            Rectangle::<i32, smithay::utils::Buffer>::from_size((target_w, target_h).into());
+        match renderer.enqueue_readback(
+            target,
+            region,
+            smithay::backend::allocator::Fourcc::Argb8888,
+        ) {
+            Ok(readback) => {
+                self.pending_shm = Some(PendingShmReadback {
+                    readback,
+                    ext: ext_shm,
+                    wlr: wlr_shm,
+                    attempts: 0,
+                    width: target_w,
+                    height: target_h,
+                });
+            }
+            Err(err) => {
+                tracing::warn!(?err, "loop-side shm capture enqueue failed; failing batch");
+                for capture in ext_shm {
+                    capture.frame.buffer().release();
+                    capture.frame.fail(
+                        smithay::wayland::image_copy_capture::CaptureFailureReason::BufferConstraints,
+                    );
+                }
+                for capture in wlr_shm {
+                    capture.buffer.release();
+                    capture.frame.failed();
+                }
+            }
+        }
+    }
+
     /// Polls a deferred SHM readback without a present: on
     /// completion the held SHM captures are written and signalled
     /// immediately, so a capture frame costs one present (the
@@ -7746,7 +7855,9 @@ impl Kitwm {
         };
         match pending_shm.readback.try_finish() {
             Some(Ok(pixels)) => {
-                if std::env::var_os("KIT_CAPTURE_DUMP").is_some() {
+                if std::env::var_os("KIT_CAPTURE_DUMP").is_some()
+                    && !std::path::Path::new("/tmp/kit-capture-dump.raw").exists()
+                {
                     let _ = std::fs::write("/tmp/kit-capture-dump.raw", &pixels);
                 }
                 let (w, h) = (pending_shm.width, pending_shm.height);
@@ -7763,7 +7874,10 @@ impl Kitwm {
                             if ok {
                                 capture.frame.success(
                                     capture.output.current_transform(),
-                                    None::<Vec<Rectangle<i32, smithay::utils::Buffer>>>,
+                                    Some(vec![Rectangle::new(
+                                        (0, 0).into(),
+                                        (w, h).into(),
+                                    )]),
                                     self.start_time.elapsed(),
                                 );
                                 buffer.release();
@@ -7956,7 +8070,10 @@ impl Kitwm {
                     if ok {
                         frame.success(
                             output.current_transform(),
-                            None::<Vec<Rectangle<i32, smithay::utils::Buffer>>>,
+                            Some(vec![Rectangle::new(
+                                (0, 0).into(),
+                                (target_w, target_h).into(),
+                            )]),
                             self.start_time.elapsed(),
                         );
                         buffer.release();
@@ -8218,7 +8335,10 @@ impl Kitwm {
                     if *ok {
                         frame.success(
                             output.current_transform(),
-                            None::<Vec<Rectangle<i32, smithay::utils::Buffer>>>,
+                            Some(vec![Rectangle::new(
+                                (0, 0).into(),
+                                (target_w, target_h).into(),
+                            )]),
                             self.start_time.elapsed(),
                         );
                         buffer.release();

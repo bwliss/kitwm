@@ -1004,7 +1004,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
         let _ = renderer.poll_shader_preparation();
         state.ensure_dmabuf_global(&mut renderer);
         state.poll_dmabuf_imports(&mut renderer);
-        state.poll_pending_shm();
+        state.service_shm_captures(&mut renderer, &mut target);
         let scale = output.current_scale().fractional_scale();
         state.poll_config();
         state.poll_lock();

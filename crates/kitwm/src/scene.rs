@@ -3902,27 +3902,6 @@ fn layer_mask_texture(
     // the mask render below and the caller's backdrop capture to the
     // region that actually has content (shell canvases are fullscreen
     // with small widgets). Failures fall back to a full-surface mask.
-    // Fresh cached bbox (<500ms, same geometry/scale): animated
-    // shell content (visualizers, clocks) commits every frame, and
-    // re-measuring is a synchronizing readback per commit. The
-    // mask texture still re-renders from current elements below;
-    // only bounds/peak reuse the recent measure.
-    let cached_fresh = state
-        .layer_mask_cache
-        .get(&id)
-        .and_then(|(_, cgeo, cscale, _, _, bbox, peak)| {
-            if *cgeo == geo && *cscale == scale_bits && bbox.is_some() {
-                let fresh = CHROME_GATE.with(|gate| {
-                    gate.borrow()
-                        .layer_mask_at
-                        .get(&id)
-                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500))
-                });
-                fresh.then_some((bbox.unwrap(), *peak))
-            } else {
-                None
-            }
-        });
     let (mask_rect, stored_bbox, max_alpha) = if huge {
         // Fullscreen overlay: bbox would be the whole surface anyway;
         // skip the quarter-res measure + readback sync per commit.
@@ -3934,8 +3913,6 @@ fn layer_mask_texture(
             None,
             1.0,
         )
-    } else if let Some((rect, peak)) = cached_fresh {
-        (rect, Some(rect), peak)
     } else {
         match mask_alpha_bbox(renderer, surface, geo, scale, format) {
         Some((Some(bbox), peak)) => {

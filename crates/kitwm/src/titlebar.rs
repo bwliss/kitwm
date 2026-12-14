@@ -2159,7 +2159,10 @@ impl Bar {
                 // sampling a 256px raster at ~26px skips texels and
                 // the artwork's own edges come out jagged. The bar
                 // raster is cached, so this runs once per style.
-                let slot = (icon_size.max(1) as u32).saturating_mul(4);
+                // Prefilter to exactly the slot size: the blit then
+                // samples ~1:1 (no spaced bilinear taps aliasing the
+                // glyph edges), and the triangle kernel is the AA.
+                let slot = icon_size.max(1) as u32;
                 let filtered = if icon_arc.w > slot || icon_arc.h > slot {
                     crate::appicon::downscale_for_slot(icon_arc, slot)
                 } else {
