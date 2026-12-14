@@ -799,20 +799,32 @@ impl Kitwm {
                         );
                         tracing::debug!(%who, on_layer, x = position.x, y = position.y, button, "PointerButton hit");
                     }
-                    // Super+drag moves/resizes the focused window
-                    // (Hyprland-style), regardless of pointer target.
+                    // Super+drag moves/resizes the window under the
+                    // pointer (Hyprland-style), focusing it first; the
+                    // old code always dragged the focused window even
+                    // when the click landed on a different one.
                     if !on_layer && self.kb_modifiers.0 {
                         const BTN_LEFT: u32 = 0x110;
                         const BTN_RIGHT: u32 = 0x111;
-                        let focused_live = self.focused.clone().filter(|window| {
-                            !self
-                                .views
-                                .iter()
-                                .flat_map(|view| view.clients.iter())
-                                .any(|client| &client.window == window && client.minimized)
-                        });
+                        let under = hit
+                            .as_ref()
+                            .and_then(|(surface, _)| self.window_for_surface(surface))
+                            .or_else(|| {
+                                self.space.element_under(position).map(|(w, _)| w.clone())
+                            })
+                            .or_else(|| self.focused.clone())
+                            .filter(|window| {
+                                !self
+                                    .views
+                                    .iter()
+                                    .flat_map(|view| view.clients.iter())
+                                    .any(|client| &client.window == window && client.minimized)
+                            });
+                        if let Some(window) = under.clone() {
+                            self.focus_window(Some(window));
+                        }
                         if button == BTN_LEFT
-                            && let Some(window) = focused_live.clone()
+                            && let Some(window) = under.clone()
                         {
                             self.float_window(&window);
                             let start_content = self
@@ -826,7 +838,7 @@ impl Kitwm {
                             return;
                         }
                         if button == BTN_RIGHT
-                            && let Some(window) = focused_live
+                            && let Some(window) = under
                         {
                             self.float_window(&window);
                             let start_data = GrabStartData {

@@ -179,6 +179,8 @@ pub struct Appearance {
     /// Encode the output as HDR10 (BT.2020 primaries, PQ transfer).
     /// Requires a renderer with colour management and a 10-bit path.
     pub hdr: bool,
+    /// Per-app icon overrides: app id -> icon name/path.
+    pub icon_overrides: std::collections::HashMap<String, String>,
 }
 
 /// Drop-shadow parameters, modelled on Hyprland's shadow options.
@@ -326,6 +328,7 @@ impl Default for Appearance {
             scale: None,
             icon_theme_priority: Vec::new(),
             hdr: false,
+            icon_overrides: std::collections::HashMap::new(),
         }
     }
 }

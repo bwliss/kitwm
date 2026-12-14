@@ -369,10 +369,8 @@ pub fn downscale_for_slot(
     }))
 }
 
-/// Full resolution: app id -> decoded icon (cached by callers).
-/// `preferred` is the configured theme priority list.
-pub fn resolve(app_id: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>> {
-    let icon_name = desktop_icon_name(app_id)?;
+/// Decodes an icon by name/path through the theme roots.
+pub fn resolve_name(name: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>> {
     let mut prefs: Vec<String> = preferred.to_vec();
     if let Some(gtk_theme) = gtk_icon_theme() {
         if !prefs.iter().any(|p| p == &gtk_theme) {
@@ -384,6 +382,12 @@ pub fn resolve(app_id: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>> {
             prefs.push(kde_theme);
         }
     }
-    let path = icon_path_for_name(&icon_name, &prefs)?;
+    let path = icon_path_for_name(name, &prefs)?;
     load_icon_file(&path).map(Arc::new)
+}
+
+/// Full resolution: app id -> decoded icon (cached by callers).
+pub fn resolve(app_id: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>> {
+    let icon_name = desktop_icon_name(app_id)?;
+    resolve_name(&icon_name, preferred)
 }

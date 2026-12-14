@@ -1760,14 +1760,17 @@ impl Kitwm {
         }
         self.dmabuf_global_created = true;
 
-        // Cache dmabuf capture constraints for ext-image-copy-capture:
-        // the render node a portal backend opens with GBM must be the
-        // compositor's render node, and the advertised format/modifier
-        // pairs must be ones this renderer can import (its sample
-        // FormatSet). Only the two alpha 8-bit formats are advertised:
-        // the presented target is an alpha format, and
-        // `capture_into` rejects alpha->opaque copies.
-        self.capture_dmabuf = render_node_dev.and_then(|dev| {
+        // Capture defaults to SHM. The dmabuf copy/fence path renders
+        // OBS's program canvas black while its SHM preview works even
+        // with linear-only constraints, so the reliable mode is CPU
+        // readback. KIT_CAPTURE_DMABUF=1 opts back into zero-copy for
+        // experiments; everything else still sees the full dmabuf
+        // global for normal client buffers.
+        let capture_dmabuf_opt_in = std::env::var_os("KIT_CAPTURE_DMABUF").is_some();
+        self.capture_dmabuf = if !capture_dmabuf_opt_in {
+            None
+        } else {
+        render_node_dev.and_then(|dev| {
             let node = smithay::backend::drm::DrmNode::from_dev_id(dev).ok()?;
             let mut grouped: Vec<(
                 smithay::backend::allocator::Fourcc,
@@ -1806,7 +1809,8 @@ impl Kitwm {
                     formats: grouped,
                 },
             )
-        });
+        })
+        };
         // Sessions created before the first render advertised SHM
         // only; update them in place so a portal that already latched
         // onto SHM-only constraints can renegotiate to dmabuf.

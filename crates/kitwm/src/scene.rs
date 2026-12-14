@@ -549,10 +549,26 @@ fn refresh_window_chrome(
                         state.protocol_icons.get(&surface.id()).cloned()
                     })
                 };
-                let resolved = match (&proto_buffers, renderer.as_deref_mut()) {
-                    (Some(bufs), Some(r)) => decode_protocol_icon(r, bufs),
-                    _ => None,
-                }
+                // Per-app override wins over the client's protocol
+                // icon and the desktop entry (openchamber -> ai.opencode
+                // is configured in config.py, not hardcoded here).
+                let override_name = state
+                    .settings
+                    .appearance
+                    .icon_overrides
+                    .get(&app_id)
+                    .cloned();
+                let resolved = override_name
+                    .and_then(|name| {
+                        crate::appicon::resolve_name(
+                            &name,
+                            &state.settings.appearance.icon_theme_priority,
+                        )
+                    })
+                    .or_else(|| match (&proto_buffers, renderer.as_deref_mut()) {
+                        (Some(bufs), Some(r)) => decode_protocol_icon(r, bufs),
+                        _ => None,
+                    })
                 .or_else(|| {
                         let cached = state.icon_cache.get(&app_id).cloned();
                         match cached {
@@ -5324,6 +5340,7 @@ pub fn draw_overview(
     scale: f64,
 ) -> anyhow::Result<()> {
     use smithay::backend::renderer::Texture as _;
+    use smithay::backend::renderer::element::AsRenderElements as _;
     if state.overview.is_none() {
         return Ok(());
     }
@@ -5384,67 +5401,51 @@ pub fn draw_overview(
             overview.captured = vec![false; count];
         }
     }
-    // Let the grid's own open animation settle first; capturing on the
-    // first frames competed with it.
-    let opening = state
+    // Live thumbnails: no offscreen captures at all. Each window's
+    // elements are collected once and drawn scaled into its cell, which
+    // removes the capture pass (and its busy-queue stalls) entirely.
+    let windows = state
         .overview
         .as_ref()
-        .is_some_and(|overview| overview.started.elapsed() < std::time::Duration::from_millis(120));
-    // Fill one missing thumbnail this present.
-    let pending = (!opening).then(|| state.overview.as_ref()).flatten().and_then(|overview| {
-        overview
-            .captured
-            .iter()
-            .position(|captured| !*captured)
-            .map(|index| (index, overview.windows[index].clone()))
-    });
-    if let Some((index, window)) = pending {
-        let cell = state
-            .overview
-            .as_ref()
-            .and_then(|overview| overview.cell_rects.get(index).copied())
-            .map(|cell| (cell.size.w.max(1), cell.size.h.max(1)))
-            .unwrap_or((1, 1));
-        let content_w = state
+        .map(|overview| overview.windows.clone())
+        .unwrap_or_default();
+    let cell_rects = state
+        .overview
+        .as_ref()
+        .map(|overview| overview.cell_rects.clone())
+        .unwrap_or_default();
+    let mut live: Vec<(
+        usize,
+        Rectangle<i32, Physical>,
+        Vec<
+            smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+                copland::vulkan::NativeRenderer,
+            >,
+        >,
+    )> = Vec::new();
+    for (i, window) in windows.iter().enumerate() {
+        let Some(client) = state
             .views
             .iter()
             .flat_map(|view| view.clients.iter())
-            .find(|client| client.window == window)
-            .map(|client| {
-                client
-                    .frame
-                    .as_ref()
-                    .map(|frame| frame.content.size.w)
-                    .unwrap_or_else(|| window.geometry().size.w)
-                    .max(1)
-            })
-            .unwrap_or(1);
-        // Render the thumbnail at cell size instead of full window
-        // size: a 1080p Electron window used to cost a full-size pass
-        // per present while the grid filled.
-        let thumb_scale = if content_w > 0 {
-            f64::from(cell.0) / f64::from(content_w)
-        } else {
-            scale
+            .find(|client| &client.window == window)
+        else {
+            continue;
         };
-        let captured =
-            capture_window_texture(renderer, target, &window, cell.0, cell.1, thumb_scale);
-        if let Some(texture) = captured {
-            if let Some(overview) = state.overview.as_mut() {
-                overview.snapshots[index] = texture;
-                overview.captured[index] = true;
-            }
-        }
+        let Some(frame_data) = client.frame.as_ref() else {
+            continue;
+        };
+        let content_phys = phys_rect(frame_data.content, scale);
+        let location: smithay::utils::Point<i32, Physical> =
+            frame_data.content.loc.to_physical_precise_round(scale);
+        let elements = window
+            .render_elements::<
+                smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+                    copland::vulkan::NativeRenderer,
+                >,
+            >(renderer, location, smithay::utils::Scale::from(scale), 1.0);
+        live.push((i, content_phys, elements));
     }
-
-    let (windows, snapshots, cell_rects) = {
-        let overview = state.overview.as_ref().unwrap();
-        (
-            overview.windows.clone(),
-            overview.snapshots.clone(),
-            overview.cell_rects.clone(),
-        )
-    };
     let focused = state.focused.clone();
 
     let mut framebuffer = renderer.bind(target)?;
@@ -5463,23 +5464,21 @@ pub fn draw_overview(
         &full,
         smithay::backend::renderer::Color32F::new(0.0, 0.0, 0.0, 0.55),
     )?;
-    for (i, texture) in snapshots.iter().enumerate() {
-        let Some(cell) = cell_rects.get(i) else {
+    for (i, content_phys, elements) in &live {
+        let Some(cell) = cell_rects.get(*i) else {
             continue;
         };
-        let source = Rectangle::<f64, Buffer>::from_size(
-            (f64::from(texture.width), f64::from(texture.height)).into(),
-        );
-        frame.render_texture_from_to(
-            texture,
-            source,
-            *cell,
-            &full,
-            &[],
-            smithay::utils::Transform::Normal,
-            1.0,
-        )?;
-        if focused.as_ref() == windows.get(i) {
+        for element in elements {
+            draw_element_scaled(
+                &mut frame,
+                element,
+                &full,
+                scale,
+                Some(*cell),
+                Some((*content_phys, *cell)),
+            )?;
+        }
+        if focused.as_ref() == windows.get(*i) {
             let t = ((3.0 * scale).round() as i32).max(2);
             let color = smithay::backend::renderer::Color32F::new(0.4, 0.7, 1.0, 1.0);
             for rect in [
