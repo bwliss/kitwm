@@ -53,15 +53,15 @@ use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1;
 const APP_ID: &str = "kit-picker";
 const TITLE: &str = "Share screen";
 const SUBTITLE: &str = "Choose a screen or window to share";
-const HINT: &str = "\u{2191} \u{2193} navigate  \u{b7}  Enter select  \u{b7}  Esc cancel";
 
-const LOGICAL_W: i32 = 420;
-const PAD: f64 = 20.0;
-const ROW_H: f64 = 56.0;
-const ROW_GAP: f64 = 6.0;
-const HEADER_H: f64 = 30.0;
-const FOOTER_H: f64 = 52.0;
-const LIST_TOP: f64 = PAD + 62.0;
+const LOGICAL_W: i32 = 460;
+const PAD: f64 = 24.0;
+const ROW_H: f64 = 72.0;
+const ROW_GAP: f64 = 8.0;
+const FOOTER_H: f64 = 68.0;
+const TAB_BAR_Y: f64 = PAD + 62.0;
+const TAB_BAR_H: f64 = 40.0;
+const LIST_TOP: f64 = PAD + 118.0;
 
 type Rgba = [f32; 4];
 
@@ -310,7 +310,10 @@ fn load_font_file(path: &Path) -> Option<Arc<Font>> {
 
 struct Fonts {
     regular: Option<Arc<Font>>,
+    medium: Option<Arc<Font>>,
     bold: Option<Arc<Font>>,
+    symbols: Option<Arc<Font>>,
+    symbols_filled: Option<Arc<Font>>,
 }
 
 impl Fonts {
@@ -324,30 +327,45 @@ impl Fonts {
             dirs.push(home.join(".local/share/fonts"));
             dirs.push(home.join(".fonts"));
         }
-        let regular = find_font(
-            &dirs,
-            &[
-                "DejaVuSans.ttf",
-                "NotoSans-Regular.ttf",
-                "LiberationSans-Regular.ttf",
-                "Cantarell-Regular.ttf",
-            ],
-        )
-        .and_then(|p| load_font_file(&p));
-        let bold_names = [
-            "DejaVuSans-Bold.ttf",
-            "NotoSans-Bold.ttf",
-            "LiberationSans-Bold.ttf",
-        ];
-        let bold = find_font(&dirs, &bold_names)
-            .and_then(|p| load_font_file(&p))
+        let embedded = |bytes: &[u8]| {
+            Font::from_bytes(bytes.to_vec(), FontSettings::default())
+                .ok()
+                .map(Arc::new)
+        };
+        // Bundled kit fonts first (Roboto Flex + Material Symbols),
+        // system faces only as fallback.
+        let regular = embedded(include_bytes!("../../assets/fonts/RobotoFlex-Regular.ttf"))
+            .or_else(|| {
+                find_font(
+                    &dirs,
+                    &[
+                        "RobotoFlex-Regular.ttf",
+                        "DejaVuSans.ttf",
+                        "NotoSans-Regular.ttf",
+                        "LiberationSans-Regular.ttf",
+                        "Cantarell-Regular.ttf",
+                    ],
+                )
+                .and_then(|p| load_font_file(&p))
+            });
+        let medium = embedded(include_bytes!("../../assets/fonts/RobotoFlex-Medium.ttf"))
             .or_else(|| regular.clone());
+        let bold = embedded(include_bytes!("../../assets/fonts/RobotoFlex-Bold.ttf"))
+            .or_else(|| medium.clone())
+            .or_else(|| regular.clone());
+        let symbols =
+            embedded(include_bytes!("../../assets/fonts/MaterialSymbolsRounded-Outlined.ttf"));
+        let symbols_filled =
+            embedded(include_bytes!("../../assets/fonts/MaterialSymbolsRounded-Filled.ttf"));
         eprintln!(
-            "kit-picker: fonts regular={} bold={}",
+            "kit-picker: fonts regular={} medium={} bold={} symbols={}/{}",
             regular.is_some(),
-            bold.is_some()
+            medium.is_some(),
+            bold.is_some(),
+            symbols.is_some(),
+            symbols_filled.is_some()
         );
-        Self { regular, bold }
+        Self { regular, bold, medium, symbols, symbols_filled }
     }
 }
 
@@ -359,6 +377,59 @@ struct Canvas<'a> {
     w: i32,
     h: i32,
     s: f64,
+}
+
+/// M3 expressive springs (ExpressiveMotionTokens): spatial specs are
+/// underdamped (default zeta 0.8/stiffness 380, fast 0.6/800), effects
+/// critically damped (1.0/1600). Semi-implicit Euler substeps.
+fn spring_step(x: &mut f64, v: &mut f64, target: f64, dt: f64, zeta: f64, stiffness: f64) {
+    let steps = ((dt / (1.0 / 240.0)).ceil() as u32).clamp(1, 64);
+    let h = dt / steps as f64;
+    let w = stiffness.sqrt();
+    for _ in 0..steps {
+        let a = -stiffness * (*x - target) - 2.0 * zeta * w * *v;
+        *v += a * h;
+        *x += *v * h;
+    }
+    if spring_settled(*x, *v, target) {
+        *x = target;
+        *v = 0.0;
+    }
+}
+
+fn spring_settled(x: f64, v: f64, target: f64) -> bool {
+    (x - target).abs() < 0.05 && v.abs() < 0.5
+}
+
+/// M3 emphasized easing: cubic-bezier(0.2, 0, 0, 1), Newton-solved.
+fn emphasized(t: f64) -> f64 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let (x1, y1, x2, y2) = (0.2f64, 0.0f64, 0.0f64, 1.0f64);
+    let bez = |a: f64, b: f64, u: f64| {
+        let m = 1.0 - u;
+        3.0 * m * m * u * a + 3.0 * m * u * u * b + u * u * u
+    };
+    let mut u = t;
+    for _ in 0..8 {
+        let x = bez(x1, x2, u) - t;
+        if x.abs() < 1e-6 {
+            break;
+        }
+        // d/du of x(u): 3(1-u)^2 x1 + 6(1-u)u (x2-x1) + 3u^2 (1-x2)
+        let d = 3.0 * (1.0 - u) * (1.0 - u) * x1
+            + 6.0 * (1.0 - u) * u * (x2 - x1)
+            + 3.0 * u * u * (1.0 - x2);
+        if d.abs() < 1e-9 {
+            break;
+        }
+        u = (u - x / d).clamp(0.0, 1.0);
+    }
+    bez(y1, y2, u)
 }
 
 fn rounded_sdf(x: f64, y: f64, w: f64, h: f64, r: f64) -> f64 {
@@ -670,6 +741,32 @@ struct App {
     result: Option<Option<String>>,
     /// On-screen row rects from the last layout (logical px): (entry, x, y, w, h).
     row_rects: Vec<(usize, f64, f64, f64, f64)>,
+    cancel_rect: Option<(f64, f64, f64, f64)>,
+    share_rect: Option<(f64, f64, f64, f64)>,
+    /// Active tab: 0 = Screens, 1 = Windows.
+    tab: usize,
+    tab_keys: [Option<String>; 2],
+    tab_rects: [(f64, f64, f64, f64); 2],
+    tab_switch_at: Option<Instant>,
+    shown_at: Option<Instant>,
+    last_draw_at: Option<Instant>,
+    /// Tab indicator spring (fast spatial: zeta 0.6, stiffness 800).
+    ind_x: f64,
+    ind_w: f64,
+    ind_vx: f64,
+    ind_vw: f64,
+    ind_tx: f64,
+    ind_tw: f64,
+    ind_init: bool,
+    /// Selection pill spring (default spatial: zeta 0.8, stiffness 380).
+    hl_y: f64,
+    hl_h: f64,
+    hl_vy: f64,
+    hl_vh: f64,
+    hl_ty: f64,
+    hl_th: f64,
+    hl_init: bool,
+    last_scroll: f64,
     content_height: f64,
 }
 
@@ -710,6 +807,29 @@ impl App {
             dirty: true,
             result: None,
             row_rects: Vec::new(),
+            cancel_rect: None,
+            share_rect: None,
+            tab: 0,
+            tab_keys: [None, None],
+            tab_rects: [(0.0, 0.0, 0.0, 0.0); 2],
+            tab_switch_at: None,
+            shown_at: None,
+            last_draw_at: None,
+            ind_x: 0.0,
+            ind_w: 0.0,
+            ind_vx: 0.0,
+            ind_vw: 0.0,
+            ind_tx: 0.0,
+            ind_tw: 0.0,
+            ind_init: false,
+            hl_y: 0.0,
+            hl_h: 0.0,
+            hl_vy: 0.0,
+            hl_vh: 0.0,
+            hl_ty: 0.0,
+            hl_th: 0.0,
+            hl_init: false,
+            last_scroll: 0.0,
             content_height: 0.0,
         }
     }
@@ -767,6 +887,21 @@ impl App {
         if !self.entries.is_empty() && self.selected >= self.entries.len() {
             self.selected = self.entries.len() - 1;
         }
+        // Selection must live in the active tab; flip tabs if the
+        // current one is empty but the other has entries.
+        let in_tab = |e: &Entry, tab: usize| {
+            matches!(e.kind, EntryKind::Monitor { .. }) == (tab == 0)
+        };
+        if !self.entries.iter().any(|e| in_tab(e, self.tab))
+            && self.entries.iter().any(|e| in_tab(e, 1 - self.tab))
+        {
+            self.tab = 1 - self.tab;
+        }
+        if self.entries.get(self.selected).is_none_or(|e| !in_tab(e, self.tab))
+            && let Some(pos) = self.entries.iter().position(|e| in_tab(e, self.tab))
+        {
+            self.selected = pos;
+        }
         if let Some(entry) = self.entries.get(self.selected) {
             self.selected_key = Some(entry.key.clone());
         }
@@ -812,13 +947,46 @@ impl App {
         }
     }
 
-    fn move_selection(&mut self, delta: i32) {
-        if self.entries.is_empty() {
+    fn switch_tab(&mut self, tab: usize) {
+        if tab == self.tab {
             return;
         }
-        let len = self.entries.len() as i32;
-        let next = (self.selected as i32 + delta).rem_euclid(len);
-        self.selected = next as usize;
+        self.tab_keys[self.tab] = self.selected_key.clone();
+        self.tab = tab;
+        self.selected_key = self.tab_keys[tab].clone();
+        self.scroll = 0.0;
+        self.tab_switch_at = Some(Instant::now());
+        self.rebuild_entries();
+        self.dirty = true;
+    }
+
+    fn animating(&self) -> bool {
+        let timed = |at: &Option<Instant>, ms: u128| {
+            at.is_some_and(|t| t.elapsed().as_millis() < ms)
+        };
+        timed(&self.shown_at, 300)
+            || timed(&self.tab_switch_at, 600)
+            || !spring_settled(self.ind_x, self.ind_vx, self.ind_tx)
+            || !spring_settled(self.ind_w, self.ind_vw, self.ind_tw)
+            || self.hl_init
+                && (!spring_settled(self.hl_y, self.hl_vy, self.hl_ty)
+                    || !spring_settled(self.hl_h, self.hl_vh, self.hl_th))
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        let visible: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.kind, EntryKind::Monitor { .. }) == (self.tab == 0))
+            .map(|(i, _)| i)
+            .collect();
+        if visible.is_empty() {
+            return;
+        }
+        let pos = visible.iter().position(|&i| i == self.selected).unwrap_or(0) as i32;
+        let next = (pos + delta).rem_euclid(visible.len() as i32) as usize;
+        self.selected = visible[next];
         if let Some(entry) = self.entries.get(self.selected) {
             self.selected_key = Some(entry.key.clone());
         }
@@ -837,22 +1005,15 @@ fn chip_initial_for(app_id: &str, title: &str) -> Option<char> {
 
 /// Height (logical px) the content needs at zero scroll, including footer.
 fn sections_height(entries: &[Entry]) -> f64 {
-    let mut h = LIST_TOP;
+    // Tabbed: the window fits the taller tab; the list scrolls.
     let n_monitors = entries
         .iter()
         .filter(|e| matches!(e.kind, EntryKind::Monitor { .. }))
         .count();
     let n_windows = entries.len() - n_monitors;
-    if n_monitors > 0 {
-        h += HEADER_H + n_monitors as f64 * (ROW_H + ROW_GAP);
-    }
-    if n_windows > 0 {
-        if n_monitors > 0 {
-            h += ROW_GAP;
-        }
-        h += HEADER_H + n_windows as f64 * (ROW_H + ROW_GAP);
-    }
-    if h == LIST_TOP {
+    let n = n_monitors.max(n_windows);
+    let mut h = LIST_TOP + n as f64 * (ROW_H + ROW_GAP);
+    if n == 0 {
         h += ROW_H + ROW_GAP;
     }
     h + FOOTER_H
@@ -1208,8 +1369,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
             match key {
                 1 | 9 => state.cancel(),                 // Esc
                 28 | 36 | 96 | 104 => state.confirm_selected(), // Enter / KpEnter
-                103 | 111 => state.move_selection(-1),   // Up
-                108 | 116 | 15 | 23 => state.move_selection(1), // Down / Tab
+                103 | 111 => state.move_selection(-1), // Up
+                108 | 116 => state.move_selection(1),   // Down
+                15 | 23 => state.switch_tab(1 - state.tab), // Tab
+                105 | 106 => state.switch_tab(1 - state.tab), // Left/Right
                 _ => {}
             }
         }
@@ -1253,11 +1416,34 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 ..
             } => {
                 if button == 272 {
-                    // BTN_LEFT: select + confirm.
-                    if let Some(idx) = state.hover.or(Some(state.selected)) {
-                        state.selected = idx;
+                    let (surface_x, surface_y) = state.pointer.unwrap_or((-1.0, -1.0));
+                    let in_rect = |r: &Option<(f64, f64, f64, f64)>| {
+                        r.is_some_and(|(rx, ry, rw, rh)| {
+                            surface_x >= rx && surface_x < rx + rw && surface_y >= ry && surface_y < ry + rh
+                        })
+                    };
+                    let tab_hit = state
+                        .tab_rects
+                        .iter()
+                        .position(|(rx, ry, rw, rh)| {
+                            surface_x >= *rx
+                                && surface_x < *rx + *rw
+                                && surface_y >= *ry
+                                && surface_y < *ry + *rh
+                        });
+                    if let Some(tab) = tab_hit {
+                        state.switch_tab(tab);
+                    } else if in_rect(&state.share_rect) {
+                        state.confirm_selected();
+                    } else if in_rect(&state.cancel_rect) {
+                        state.cancel();
+                    } else {
+                        // BTN_LEFT: select + confirm.
+                        if let Some(idx) = state.hover.or(Some(state.selected)) {
+                            state.selected = idx;
+                        }
+                        state.confirm_selected();
                     }
-                    state.confirm_selected();
                 }
             }
             wl_pointer::Event::Axis {
@@ -1412,40 +1598,26 @@ fn compute_layout(
     // Returns (rows on screen, section headers (label, x, baseline_y) in
     // unscrolled content coords, content bottom in unscrolled coords).
     let mut rows = Vec::new();
-    let mut headers = Vec::new();
     let mut cursor = LIST_TOP;
     let row_w = width - PAD * 2.0;
-    for (kind_mon, label) in [(true, "Displays"), (false, "Windows")] {
-        if !app.entries.iter().any(|e| {
-            if kind_mon {
-                matches!(e.kind, EntryKind::Monitor { .. })
-            } else {
-                matches!(e.kind, EntryKind::Window { .. })
-            }
-        }) {
+    for (idx, entry) in app.entries.iter().enumerate() {
+        let is_mon = matches!(entry.kind, EntryKind::Monitor { .. });
+        if is_mon != (app.tab == 0) {
             continue;
         }
-        headers.push((label.to_owned(), PAD, cursor + HEADER_H - 12.0));
-        cursor += HEADER_H;
-        for (idx, entry) in app.entries.iter().enumerate() {
-            let is_mon = matches!(entry.kind, EntryKind::Monitor { .. });
-            if is_mon != kind_mon {
-                continue;
-            }
-            rows.push(LayoutRow {
-                entry: idx,
-                x: PAD,
-                y: cursor - scroll,
-                w: row_w,
-                h: ROW_H,
-            });
-            cursor += ROW_H + ROW_GAP;
-        }
-    }
-    if app.entries.is_empty() {
+        rows.push(LayoutRow {
+            entry: idx,
+            x: PAD,
+            y: cursor - scroll,
+            w: row_w,
+            h: ROW_H,
+        });
         cursor += ROW_H + ROW_GAP;
     }
-    (rows, headers, cursor)
+    if rows.is_empty() {
+        cursor += ROW_H + ROW_GAP;
+    }
+    (rows, Vec::new(), cursor)
 }
 
 impl App {
@@ -1557,9 +1729,45 @@ impl App {
         let pixels: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) };
         pixels.fill(0);
 
-        let pal = self.palette.clone();
+        let mut pal = self.palette.clone();
         let width = f64::from(lw);
         let height = f64::from(lh);
+        let now = Instant::now();
+        if self.shown_at.is_none() {
+            self.shown_at = Some(now);
+        }
+        let entrance_p = self.shown_at.map_or(1.0, |at| {
+            emphasized((now.duration_since(at).as_millis() as f64) / 300.0)
+        }) as f32;
+        if entrance_p < 1.0 {
+            for c in [
+                &mut pal.surface,
+                &mut pal.surface_container,
+                &mut pal.surface_container_high,
+                &mut pal.surface_container_low,
+                &mut pal.on_surface,
+                &mut pal.on_surface_variant,
+                &mut pal.primary,
+                &mut pal.primary_container,
+                &mut pal.on_primary_container,
+                &mut pal.secondary_container,
+                &mut pal.outline,
+                &mut pal.outline_variant,
+            ] {
+                c[3] *= entrance_p;
+            }
+        }
+        let dt = self
+            .last_draw_at
+            .map_or(0.016, |at| now.duration_since(at).as_secs_f64().clamp(0.0, 0.05));
+        self.last_draw_at = Some(now);
+        {
+            let seg_w = (width - PAD * 2.0) * 0.5;
+            self.ind_tx = PAD + 4.0 + self.tab as f64 * seg_w;
+            self.ind_tw = seg_w - 8.0;
+            spring_step(&mut self.ind_x, &mut self.ind_vx, self.ind_tx, dt, 0.6, 800.0);
+            spring_step(&mut self.ind_w, &mut self.ind_vw, self.ind_tw, dt, 0.6, 800.0);
+        }
         let viewport_bottom = height - FOOTER_H;
         let clip_all = (0.0, 0.0, width, height);
         let clip_list = (0.0, LIST_TOP, width, viewport_bottom);
@@ -1587,23 +1795,113 @@ impl App {
             s,
         };
         let full = (0.0, 0.0, width, height);
-        canvas.fill_rounded(0.0, 0.0, width, height, 28.0, pal.surface, full);
+        canvas.fill_rounded(0.0, 0.0, width, height, 28.0, pal.surface_container_high, full);
+        {
+            let mut edge = pal.outline_variant;
+            edge[3] = 0.8;
+            canvas.stroke_rounded(0.75, 0.75, width - 1.5, height - 1.5, 28.0, 1.5, edge, full);
+        }
 
         let regular = self.fonts.regular.clone();
+        let medium = self.fonts.medium.clone();
         let bold = self.fonts.bold.clone();
-        if let Some(font) = &bold {
-            canvas.draw_text(font, TITLE, 21.0, PAD, PAD + 24.0, pal.on_surface, clip_all);
+        let symbols = self.fonts.symbols.clone();
+        let symbols_filled = self.fonts.symbols_filled.clone();
+        // Header: tonal icon chip beside the headline (kit card language).
+        {
+            let chip = 44.0;
+            canvas.fill_rounded(PAD, PAD, chip, chip, 16.0, pal.primary_container, full);
+            let ink = pal.on_primary_container;
+            let cx = PAD + chip * 0.5;
+            let cy = PAD + chip * 0.5;
+            if let Some(f) = &symbols {
+                draw_symbol(&mut canvas, f, '\u{ec08}', 28.0, cx, cy, ink, full);
+            }
+        }
+        let title_x = PAD + 58.0;
+        if let Some(font) = &regular {
+            canvas.draw_text(font, TITLE, 24.0, title_x, PAD + 30.0, pal.on_surface, clip_all);
         }
         if let Some(font) = &regular {
             canvas.draw_text(
                 font,
                 SUBTITLE,
-                13.5,
-                PAD,
-                PAD + 44.0,
+                14.0,
+                title_x,
+                PAD + 50.0,
                 pal.on_surface_variant,
                 clip_all,
             );
+        }
+
+        // Tab bar: segmented pill with a spring-driven indicator.
+        {
+            let seg_w = (width - PAD * 2.0) * 0.5;
+            let tab_y = TAB_BAR_Y;
+            self.tab_rects = [
+                (PAD, tab_y, seg_w, TAB_BAR_H),
+                (PAD + seg_w, tab_y, seg_w, TAB_BAR_H),
+            ];
+            canvas.stroke_rounded(
+                PAD + 0.5,
+                tab_y + 0.5,
+                width - PAD * 2.0 - 1.0,
+                TAB_BAR_H - 1.0,
+                (TAB_BAR_H - 1.0) * 0.5,
+                1.0,
+                pal.outline_variant,
+                full,
+            );
+            canvas.fill_rounded(
+                PAD + seg_w - 0.5,
+                tab_y + 8.0,
+                1.0,
+                TAB_BAR_H - 16.0,
+                0.5,
+                pal.outline_variant,
+                full,
+            );
+            if !self.ind_init {
+                self.ind_x = PAD + 4.0 + (1 - self.tab) as f64 * seg_w;
+                self.ind_w = self.ind_tw;
+                self.ind_vx = 0.0;
+                self.ind_vw = 0.0;
+                self.ind_init = true;
+            }
+            canvas.fill_rounded(
+                self.ind_x,
+                tab_y + 4.0,
+                self.ind_w,
+                TAB_BAR_H - 8.0,
+                (TAB_BAR_H - 8.0) * 0.5,
+                pal.secondary_container,
+                full,
+            );
+            for i in 0..2 {
+                let (rx, _, rw, _) = self.tab_rects[i];
+                let label = if i == 0 { "Screens" } else { "Windows" };
+                let selected_tab = i == self.tab;
+                let ink = if selected_tab {
+                    on_color_for(pal.secondary_container)
+                } else {
+                    pal.on_surface_variant
+                };
+                let font = if selected_tab { &bold } else { &medium };
+                if let Some(font) = font {
+                    let tw = canvas.text_width(font, label, 14.0);
+                    let glyph = 18.0;
+                    let total = glyph + 8.0 + tw;
+                    let gx = rx + (rw - total) * 0.5;
+                    let lx = gx + glyph + 8.0;
+                    let cy = tab_y + TAB_BAR_H * 0.5;
+                    let glyph_ch = if i == 0 { '\u{ef5b}' } else { '\u{e069}' };
+                    let glyph_font = &symbols;
+                    if let Some(f) = glyph_font {
+                        draw_symbol(&mut canvas, f, glyph_ch, 22.0, gx + glyph * 0.5, cy, ink, full);
+                    }
+                    canvas.draw_text(font, label, 14.0, lx, cy + 5.0, ink, full);
+                }
+            }
         }
 
         // Section headers (shift with scroll).
@@ -1611,8 +1909,8 @@ impl App {
             if let Some(font) = &bold {
                 canvas.draw_text(
                     font,
-                    label,
-                    13.0,
+                    &label.to_uppercase(),
+                    12.5,
                     *hx,
                     hy - self.scroll,
                     pal.on_surface_variant,
@@ -1622,65 +1920,77 @@ impl App {
         }
 
         self.row_rects.clear();
-        for row in &rows {
-            self.row_rects.push((row.entry, row.x, row.y, row.w, row.h));
+        // Selection pill: springs between rows (default spatial).
+        if let Some(sel) = rows.iter().find(|r| r.entry == self.selected) {
+            if !self.hl_init || (self.scroll - self.last_scroll).abs() > 0.01 {
+                self.hl_y = sel.y;
+                self.hl_h = sel.h;
+                self.hl_vy = 0.0;
+                self.hl_vh = 0.0;
+                self.hl_init = true;
+            }
+            self.hl_ty = sel.y;
+            self.hl_th = sel.h;
+            spring_step(&mut self.hl_y, &mut self.hl_vy, self.hl_ty, dt, 0.8, 380.0);
+            spring_step(&mut self.hl_h, &mut self.hl_vh, self.hl_th, dt, 0.8, 380.0);
+            let pill_fade = match self.tab_switch_at {
+                Some(at) => {
+                    emphasized((now.duration_since(at).as_millis() as f64) / 300.0) as f32
+                }
+                None => 1.0,
+            };
+            let mut pill = pal.primary_container;
+            pill[3] *= pill_fade;
+            canvas.fill_rounded(PAD, self.hl_y, width - PAD * 2.0, self.hl_h, 20.0, pill, clip_list);
+        }
+        self.last_scroll = self.scroll;
+        for (pos, row) in rows.iter().enumerate() {
+            // Tab-switch stagger: rows fade/rise in, emphasized ease.
+            let (dy, row_alpha) = match self.tab_switch_at {
+                Some(at) => {
+                    let elapsed = now.duration_since(at).as_millis() as f64 - pos as f64 * 30.0;
+                    let p = emphasized((elapsed / 300.0).clamp(0.0, 1.0));
+                    ((1.0 - p) * 10.0, p as f32)
+                }
+                None => (0.0, 1.0),
+            };
+            let draw_y = row.y + dy;
+            self.row_rects.push((row.entry, row.x, draw_y, row.w, row.h));
             let Some(entry) = self.entries.get(row.entry) else {
                 continue;
             };
             let selected = row.entry == self.selected;
             let hovered = self.hover == Some(row.entry);
-            let cy = row.y + row.h * 0.5;
-            if selected {
-                canvas.fill_rounded(
-                    row.x,
-                    row.y,
-                    row.w,
-                    row.h,
-                    16.0,
-                    pal.primary_container,
-                    clip_list,
-                );
-                canvas.stroke_rounded(
-                    row.x + 0.75,
-                    row.y + 0.75,
-                    row.w - 1.5,
-                    row.h - 1.5,
-                    16.0,
-                    1.5,
-                    pal.primary,
-                    clip_list,
-                );
-            } else if hovered {
-                canvas.fill_rounded(
-                    row.x,
-                    row.y,
-                    row.w,
-                    row.h,
-                    16.0,
-                    pal.surface_container_high,
-                    clip_list,
-                );
-            } else {
+            let cy = draw_y + row.h * 0.5;
+            if !selected && hovered {
+                let mut c = pal.surface_container_high;
+                c[3] *= row_alpha;
+                canvas.fill_rounded(row.x, draw_y, row.w, row.h, 20.0, c, clip_list);
+            } else if !selected {
                 let mut bg = pal.surface_container_low;
-                bg[3] = 0.55;
-                canvas.fill_rounded(row.x, row.y, row.w, row.h, 16.0, bg, clip_list);
+                bg[3] = 0.55 * row_alpha;
+                canvas.fill_rounded(row.x, draw_y, row.w, row.h, 20.0, bg, clip_list);
             }
-            let title_color = if selected {
+            let mut title_color = if selected {
                 pal.on_primary_container
             } else {
                 pal.on_surface
             };
-            let sub_color = if selected {
+            title_color[3] *= row_alpha;
+            let mut sub_color = if selected {
                 let mut c = pal.on_primary_container;
                 c[3] = 0.75;
                 c
             } else {
                 pal.on_surface_variant
             };
+            sub_color[3] *= row_alpha;
             draw_row_contents(
                 &mut canvas,
                 &regular,
                 &bold,
+                &symbols,
+                &symbols_filled,
                 entry,
                 row.x,
                 cy,
@@ -1690,20 +2000,39 @@ impl App {
                 sub_color,
                 title_color,
                 clip_list,
+                row_alpha,
             );
-            let _ = cy;
         }
 
-        if self.entries.is_empty() {
+        if rows.is_empty() {
+            let cx = width * 0.5;
+            let cy = LIST_TOP + 56.0;
+            canvas.fill_rounded(
+                cx - 32.0,
+                cy - 32.0,
+                64.0,
+                64.0,
+                32.0,
+                pal.secondary_container,
+                clip_all,
+            );
+            let ink = on_color_for(pal.secondary_container);
+            if let Some(f) = &symbols {
+                draw_symbol(&mut canvas, f, '\u{ec08}', 38.0, cx, cy, ink, clip_all);
+            }
             if let Some(font) = &regular {
-                let text = "No displays or windows found";
+                let text = if self.tab == 0 {
+                    "No displays found"
+                } else {
+                    "No windows found"
+                };
                 let tw = canvas.text_width(font, text, 14.0);
                 canvas.draw_text(
                     font,
                     text,
                     14.0,
                     (width - tw) * 0.5,
-                    LIST_TOP + 60.0,
+                    cy + 58.0,
                     pal.on_surface_variant,
                     clip_all,
                 );
@@ -1744,17 +2073,53 @@ impl App {
         let mut div = pal.outline_variant;
         div[3] = 0.6;
         canvas.fill_rounded(PAD, footer_y, width - PAD * 2.0, 1.0, 0.5, div, clip_all);
-        if let Some(font) = &regular {
-            let hint_w = canvas.text_width(font, HINT, 12.5);
-            canvas.draw_text(
-                font,
-                HINT,
-                12.5,
-                (width - hint_w) * 0.5,
-                height - 16.0,
-                pal.on_surface_variant,
-                clip_all,
-            );
+        // Dialog actions: tonal Cancel + filled Share, bottom-right.
+        {
+            let btn_h = 40.0;
+            let btn_y = height - FOOTER_H + (FOOTER_H - btn_h) * 0.5 + 4.0;
+            let share_w = 112.0;
+            let cancel_w = 96.0;
+            let share_x = width - PAD - share_w;
+            let cancel_x = share_x - 8.0 - cancel_w;
+            self.share_rect = Some((share_x, btn_y, share_w, btn_h));
+            self.cancel_rect = Some((cancel_x, btn_y, cancel_w, btn_h));
+            let in_btn = |x: f64, w: f64| {
+                self.pointer
+                    .is_some_and(|(px, py)| px >= x && px < x + w && py >= btn_y && py < btn_y + btn_h)
+            };
+            let share_hover = in_btn(share_x, share_w);
+            let cancel_hover = in_btn(cancel_x, cancel_w);
+            let share_fill = if share_hover { pal.primary } else { pal.primary_container };
+            let share_ink = on_color_for(share_fill);
+            canvas.fill_rounded(share_x, btn_y, share_w, btn_h, btn_h * 0.5, share_fill, clip_all);
+            let cancel_fill = if cancel_hover {
+                let mut c = pal.primary;
+                c[3] *= 0.08;
+                c
+            } else {
+                let mut c = pal.primary;
+                c[3] = 0.0;
+                c
+            };
+            canvas.fill_rounded(cancel_x, btn_y, cancel_w, btn_h, btn_h * 0.5, cancel_fill, clip_all);
+            let cancel_ink = pal.primary;
+            if let Some(font) = &medium {
+                for (label, bx, bw, ink) in [
+                    ("Cancel", cancel_x, cancel_w, cancel_ink),
+                    ("Share", share_x, share_w, share_ink),
+                ] {
+                    let tw = canvas.text_width(font, label, 14.0);
+                    canvas.draw_text(
+                        font,
+                        label,
+                        14.0,
+                        bx + (bw - tw) * 0.5,
+                        btn_y + btn_h * 0.5 + 5.0,
+                        ink,
+                        clip_all,
+                    );
+                }
+            }
         }
         drop(canvas);
 
@@ -1771,15 +2136,35 @@ impl App {
         surface.attach(Some(&buffer_proxy), 0, 0);
         surface.frame(qh, ());
         surface.commit();
-        self.dirty = false;
+        self.dirty = self.animating();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_symbol(
+    canvas: &mut Canvas<'_>,
+    font: &Font,
+    ch: char,
+    size: f64,
+    cx: f64,
+    cy: f64,
+    ink: Rgba,
+    clip: (f64, f64, f64, f64),
+) {
+    let text = ch.to_string();
+    let tw = canvas.text_width(font, &text, size);
+    let (metrics, _) = font.rasterize(ch, (size * canvas.s) as f32);
+    let baseline = cy + (f64::from(metrics.ymin) + metrics.height as f64 * 0.5) / canvas.s;
+    canvas.draw_text(font, &text, size, cx - tw * 0.5, baseline, ink, clip);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_row_contents(
     canvas: &mut Canvas<'_>,
     regular: &Option<Arc<Font>>,
-    _bold: &Option<Arc<Font>>,
+    bold: &Option<Arc<Font>>,
+    symbols: &Option<Arc<Font>>,
+    symbols_filled: &Option<Arc<Font>>,
     entry: &Entry,
     row_x: f64,
     cy: f64,
@@ -1789,49 +2174,36 @@ fn draw_row_contents(
     sub_color: Rgba,
     title_color: Rgba,
     clip: (f64, f64, f64, f64),
+    fade: f32,
 ) {
-    let chip = 38.0;
+    let chip = 40.0;
     let chip_x = row_x + 12.0;
     let chip_y = cy - chip * 0.5;
-    let chip_fill = if selected {
+    let mut chip_fill = if selected {
         pal.primary
     } else {
         pal.secondary_container
     };
-    let chip_ink = on_color_for(chip_fill);
-    canvas.fill_rounded(chip_x, chip_y, chip, chip, 12.0, chip_fill, clip);
+    chip_fill[3] *= fade;
+    let mut chip_ink = on_color_for(chip_fill);
+    chip_ink[3] = fade;
+    canvas.fill_rounded(chip_x, chip_y, chip, chip, chip * 0.5, chip_fill, clip);
 
     match &entry.kind {
         EntryKind::Monitor { .. } => {
-            // Monitor glyph: screen outline, stand, base.
-            canvas.stroke_rounded(
-                row_x + 12.0 + 9.0,
-                cy - 10.0,
-                20.0,
-                14.0,
-                3.0,
-                1.8,
-                chip_ink,
-                clip,
-            );
-            canvas.fill_rounded(
-                row_x + 12.0 + 18.1,
-                cy + 4.0,
-                1.8,
-                3.5,
-                0.9,
-                chip_ink,
-                clip,
-            );
-            canvas.fill_rounded(
-                row_x + 12.0 + 13.0,
-                cy + 7.5,
-                12.0,
-                1.8,
-                0.9,
-                chip_ink,
-                clip,
-            );
+            let glyph_font = if selected { symbols_filled } else { symbols };
+            if let Some(f) = glyph_font {
+                draw_symbol(
+                    canvas,
+                    f,
+                    '\u{ef5b}',
+                    24.0,
+                    chip_x + chip * 0.5,
+                    cy,
+                    chip_ink,
+                    clip,
+                );
+            }
         }
         EntryKind::Window { .. } => {
             if let (Some(font), Some(initial)) = (regular, entry.chip_initial) {
@@ -1854,11 +2226,16 @@ fn draw_row_contents(
     let text_x = chip_x + chip + 12.0;
     let avail = row_w - (text_x - row_x) - 14.0;
     if let Some(font) = regular {
-        let title = canvas.ellipsize(font, &entry.title, 15.0, avail);
-        canvas.draw_text(font, &title, 15.0, text_x, cy - 1.0, title_color, clip);
+        let title_font = if selected {
+            bold.as_deref().unwrap_or(font)
+        } else {
+            font
+        };
+        let title = canvas.ellipsize(title_font, &entry.title, 16.0, avail);
+        canvas.draw_text(title_font, &title, 16.0, text_x, cy - 3.0, title_color, clip);
         if !entry.subtitle.is_empty() {
-            let sub = canvas.ellipsize(font, &entry.subtitle, 12.5, avail);
-            canvas.draw_text(font, &sub, 12.5, text_x, cy + 16.0, sub_color, clip);
+            let sub = canvas.ellipsize(font, &entry.subtitle, 12.0, avail);
+            canvas.draw_text(font, &sub, 12.0, text_x, cy + 19.0, sub_color, clip);
         }
     }
 }
@@ -1907,6 +2284,42 @@ fn pump_for(
 }
 
 // ── main ───────────────────────────────────────────────────────────────────
+
+fn dispatch_timeout(
+    queue: &mut wayland_client::EventQueue<App>,
+    app: &mut App,
+    timeout_ms: i32,
+) {
+    match queue.prepare_read() {
+        Some(guard) => {
+            let fd = guard.connection_fd().as_raw_fd();
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: pfd points to valid stack storage for the call.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                match guard.read() {
+                    Ok(_) | Err(_) => {}
+                }
+            }
+        }
+        None => loop {
+            match queue.dispatch_pending(app) {
+                Ok(_) => break,
+                Err(e) => {
+                    eprintln!("kit-picker: dispatch error {e:?}");
+                    break;
+                }
+            }
+        },
+    }
+    if let Err(e) = queue.dispatch_pending(app) {
+        eprintln!("kit-picker: dispatch error {e:?}");
+    }
+}
 
 fn main() {
     let palette = load_palette();
@@ -2002,16 +2415,21 @@ fn main() {
     app.toplevel = Some(toplevel);
     surface.commit();
 
-    // Frame loop: block on events, redraw when dirty.
+    // Frame loop: block on events when idle; while an animation
+    // runs, wake on a short timer so springs/eases advance at 120Hz.
     while app.result.is_none() {
         if app.dirty && app.configured {
             app.draw(&qh);
         }
-        match queue.blocking_dispatch(&mut app) {
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("kit-picker: dispatch error {e:?}");
-                break;
+        if app.animating() {
+            dispatch_timeout(&mut queue, &mut app, 8);
+        } else {
+            match queue.blocking_dispatch(&mut app) {
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("kit-picker: dispatch error {e:?}");
+                    break;
+                }
             }
         }
         if app.result.is_none() && app.dirty && app.configured {
