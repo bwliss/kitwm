@@ -672,6 +672,25 @@ fn capture_window(
             f64::from(src_size.h),
         )
             .into());
+        // Clip the baked frost to the window silhouette: the backdrop
+        // capture is a square rect and its top corners reappeared
+        // outside the rounded titlebar once the sheet was warped.
+        let bar_present = state.settings.titlebar.enabled
+            && state
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter())
+                .find(|client| client.window == animation.window)
+                .is_some_and(|client| client.titlebar_visible);
+        let top = if bar_present {
+            state.settings.titlebar.radius.max(0)
+        } else {
+            state.settings.appearance.border_radius.max(0)
+        };
+        let bottom = state.settings.appearance.border_radius.max(0);
+        frame.set_corner_radii(
+            [top, top, bottom, bottom].map(|r| r as f32 * scale.x as f32),
+        );
         let _ = frame.render_texture_from_to(
             backdrop,
             source,
@@ -681,6 +700,7 @@ fn capture_window(
             Transform::Normal,
             1.0,
         );
+        frame.set_corner_radii([0.0; 4]);
     }
     if let Some(element) = &shadow_element {
         let geometry = element.geometry(scale);

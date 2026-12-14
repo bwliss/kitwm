@@ -2264,10 +2264,13 @@ impl Bar {
                                 let mask = if symbolic {
                                     src[3] / 255.0
                                 } else {
-                                    (0.2126 * src[0]
+                                    // Never let a dark full-bleed icon
+                                    // disappear; keep an accent floor.
+                                    let lum = (0.2126 * src[0]
                                         + 0.7152 * src[1]
                                         + 0.0722 * src[2])
-                                        / 255.0
+                                        / 255.0;
+                                    0.35 + 0.65 * lum
                                 };
                                 let alpha = if symbolic {
                                     fa * mask / (src[3] / 255.0).max(0.001)

@@ -2938,11 +2938,26 @@ pub fn draw_windows_local_blur(
         let titlebar = client.frame.as_ref().and_then(|frame| {
             let (loc, size) = match frame.bar {
                 Some(bar) => match visual {
+                    Some(visual) if max_visual.is_some() => {
+                        // Maximize is a rect morph, not a uniform pop-in:
+                        // keep the bar height fixed and let its width
+                        // follow the visual. Scaling height by the width
+                        // factor is what vertically stretched the bar.
+                        let pad = client.titlebar.pad;
+                        let loc = (
+                            visual.loc.x + (bar.loc.x - frame.content.loc.x),
+                            visual.loc.y + (bar.loc.y - frame.content.loc.y),
+                        );
+                        let size: smithay::utils::Size<i32, smithay::utils::Logical> =
+                            Size::from((
+                                (visual.size.w + pad * 2).max(1),
+                                (bar.size.h + pad * 2).max(1),
+                            ));
+                        (loc.into(), size)
+                    }
                     Some(visual) => {
-                        // Size from the VISUAL, not the goal bar: after
-                        // a maximize the bar rect is already the new
-                        // width, so using it stretched the old raster
-                        // before the animation started.
+                        // Open pop-in is a uniform scale; the bar's
+                        // width/height follow the same factor.
                         let f = f64::from(visual.size.w)
                             / f64::from(frame.content.size.w.max(1));
                         let pad = client.titlebar.pad;
@@ -3016,8 +3031,13 @@ pub fn draw_windows_local_blur(
         // Full-coverage opaque region (corner+center samples)? Apps
         // with opaque content set one (GTK/Qt); anything else keeps
         // the blurred backdrop patch.
+        // A translucent terminal advertises an opaque region but its
+        // buffer carries alpha; don't skip the frost behind it.
+        let (_, force_app_id) = crate::state::window_title(window);
+        let force_frost = force_app_id.eq_ignore_ascii_case("com.mitchellh.ghostty");
         let opaque = alpha > 0.999
             && !eff_game
+            && !force_frost
             && crate::state::window_root_surface(window).is_some_and(|surface| {
             smithay::wayland::compositor::with_states(&surface, |states| {
                 let mut guard = states
