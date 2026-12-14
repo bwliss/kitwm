@@ -3034,7 +3034,12 @@ pub fn draw_windows_local_blur(
         // A translucent terminal advertises an opaque region but its
         // buffer carries alpha; don't skip the frost behind it.
         let (_, force_app_id) = crate::state::window_title(window);
-        let force_frost = force_app_id.eq_ignore_ascii_case("com.mitchellh.ghostty");
+        let force_frost = force_app_id.eq_ignore_ascii_case("com.mitchellh.ghostty")
+            || settings
+                .appearance
+                .window_opacity
+                .get(&force_app_id)
+                .is_some_and(|v| *v < 0.999);
         let opaque = alpha > 0.999
             && !eff_game
             && !force_frost

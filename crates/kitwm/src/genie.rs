@@ -772,21 +772,21 @@ fn wait_frame(renderer: &mut NativeRenderer, sync: &smithay::backend::renderer::
 #[allow(clippy::too_many_arguments)]
 fn build_warped_shadow(
     renderer: &mut NativeRenderer,
-    blur: &mut NativeBlur,
+    _blur: &mut NativeBlur,
     grid: &[[f32; 2]],
     segs: usize,
     scale: f64,
     spec: &crate::decor::GpuShadowSpec,
-    format: Fourcc,
+    _format: Fourcc,
 ) -> Option<(
     copland::vulkan::VulkanTexture,
     Rectangle<i32, Physical>,
+    Vec<copland::vulkan::MeshGpuVertex>,
 )> {
     use smithay::backend::renderer::Frame as _;
     let ox = f64::from(spec.offset_x) * scale;
     let oy = f64::from(spec.offset_y) * scale;
-    let blur_px = f64::from(spec.blur) * scale;
-    let pad = (blur_px * 3.0).ceil() as i32 + 2;
+    let pad = 2;
     let padx = pad + ox.abs().ceil() as i32;
     let pady = pad + oy.abs().ceil() as i32;
     // Union of the warped vertices, rounded out and expanded for the
@@ -863,42 +863,7 @@ fn build_warped_shadow(
             .ok()?;
         let _ = frame.finish().ok()?;
     }
-    let mut silhouette = renderer
-        .create_buffer(
-            format,
-            Size::<i32, Buffer>::from((dest.size.w, dest.size.h)),
-        )
-        .ok()?;
-    {
-        let mut fb = renderer.bind(&mut silhouette).ok()?;
-        let mut frame = renderer
-            .render(&mut fb, dest.size, Transform::Normal)
-            .ok()?;
-        let full = [Rectangle::from_size(dest.size)];
-        frame.clear([0.0; 4].into(), &full).ok()?;
-        frame
-            .draw_mesh_texture(
-                &solid,
-                Rectangle::from_size(dest.size),
-                &full,
-                vertices,
-                [1.0, 1.0],
-                1.0,
-            )
-            .ok()?;
-        let _ = frame.finish().ok()?;
-    }
-    renderer.recycle_offscreen(solid);
-    let options = copland::vulkan::BlurOptions {
-        passes: 2,
-        offset: (f64::from(spec.blur) * scale * 0.6).max(1.0),
-        downsample: true,
-        noise: 0.0,
-        noise_mono: true,
-    };
-    let (blurred, _sync) = blur.render(renderer, &silhouette, options).ok()?;
-    renderer.recycle_offscreen(silhouette);
-    Some((blurred, dest))
+    Some((solid, dest, vertices))
 }
 
 pub fn draw(
@@ -1068,22 +1033,17 @@ pub fn draw(
                 Err(err) => return Err(err).context("starting the genie frame"),
             }
         };
-        // The shadow is a blurred copy of the warped silhouette, drawn
-        // behind the sheet so it folds with it.
-        if let Some((shadow, dest)) = &warped_shadow {
-            let full_src = Rectangle::<f64, Buffer>::from_size((
-                f64::from(shadow.width),
-                f64::from(shadow.height),
-            )
-                .into());
+        // The shadow is the same warped mesh rendered with a solid
+        // shadow colour. No offscreen blur, so it cannot band or drift;
+        // it folds exactly with the sheet.
+        if let Some((solid, dest, shadow_vertices)) = &warped_shadow {
             frame
-                .render_texture_from_to(
-                    shadow,
-                    full_src,
+                .draw_mesh_texture(
+                    solid,
                     *dest,
-                    &[Rectangle::from_size(destination.size)],
-                    &[],
-                    Transform::Normal,
+                    &[Rectangle::from_size(dest.size)],
+                    shadow_vertices.clone(),
+                    [1.0, 1.0],
                     shadow_alpha,
                 )
                 .context("drawing the genie shadow")?;

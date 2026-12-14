@@ -169,6 +169,12 @@ pub fn effective(settings: &Settings, client: &ClientEntry, _focused: bool) -> E
         opacity: 1.0,
         game_mode: false,
     };
+    {
+        let (_, app_id) = crate::state::window_title(&client.window);
+        if let Some(v) = appearance.window_opacity.get(&app_id) {
+            effective.opacity = effective.opacity.min(v.clamp(0.0, 1.0));
+        }
+    }
 
     if maximized {
         if appearance.maximized.radius_enabled {
@@ -298,6 +304,12 @@ pub fn effective_light(settings: &Settings, client: &ClientEntry) -> (i32, f32, 
         }
         if let Some(o) = layer.opacity {
             opacity = o;
+        }
+    }
+    {
+        let (_, app_id) = crate::state::window_title(&client.window);
+        if let Some(v) = settings.appearance.window_opacity.get(&app_id) {
+            opacity = opacity.min(v.clamp(0.0, 1.0));
         }
     }
     let game_mode = resolve_game_mode(client.game_mode, &game_layers);

@@ -181,6 +181,9 @@ pub struct Appearance {
     pub hdr: bool,
     /// Per-app icon overrides: app id -> icon name/path.
     pub icon_overrides: std::collections::HashMap<String, String>,
+    /// Per-app compositor opacity (compositor-side glass for apps whose
+    /// own background opacity is unsupported): app id -> 0..=1.
+    pub window_opacity: std::collections::HashMap<String, f32>,
 }
 
 /// Drop-shadow parameters, modelled on Hyprland's shadow options.
@@ -329,6 +332,7 @@ impl Default for Appearance {
             icon_theme_priority: Vec::new(),
             hdr: false,
             icon_overrides: std::collections::HashMap::new(),
+            window_opacity: std::collections::HashMap::new(),
         }
     }
 }

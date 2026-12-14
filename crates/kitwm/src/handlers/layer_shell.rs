@@ -90,9 +90,19 @@ impl WlrLayerShellHandler for Kitwm {
 
     fn ack_configure(
         &mut self,
-        _surface: wl_surface::WlSurface,
+        surface: wl_surface::WlSurface,
         _configure: LayerSurfaceConfigure,
     ) {
+        // Exclusive overlays (screenshot/lock UI) get keyboard focus as
+        // soon as they are configured: waiting for the pointer to move
+        // meant Escape did nothing until a motion event arrived.
+        use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
+        if self.layer_keyboard_interactivity(&surface) == Some(KeyboardInteractivity::Exclusive)
+            && let Some(keyboard) = self.seat.get_keyboard()
+        {
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            keyboard.set_focus(self, Some(surface), serial);
+        }
         self.arrange_layers();
     }
 
