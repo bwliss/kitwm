@@ -1006,8 +1006,12 @@ impl Kitwm {
                         )
                     })
                     .unwrap_or_else(|| "content=none".into());
+                let elem_loc = self
+                    .space
+                    .element_location(&client.window)
+                    .map_or("none".to_string(), |p| format!("{},{},{}x{}", p.x, p.y, client.window.bbox().size.w, client.window.bbox().size.h));
                 out.push_str(&format!(
-                    "{} | title={:?} geo={}x{}+{}+{} bbox={}x{}+{}+{} inset={},{} {} titlebar={} overlay={} global={}\n",
+                    "{} | title={:?} geo={}x{}+{}+{} bbox={}x{}+{}+{} inset={},{} elem={} {} titlebar={} overlay={} global={}\n",
                     app_id,
                     title,
                     g.size.w,
@@ -1020,6 +1024,7 @@ impl Kitwm {
                     bbox.loc.y,
                     inset.x,
                     inset.y,
+                    elem_loc,
                     frame,
                     client.titlebar_visible,
                     client.overlay,
