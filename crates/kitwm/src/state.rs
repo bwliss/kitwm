@@ -21,6 +21,7 @@ use smithay::{
         output::OutputManagerState,
         selection::data_device::DataDeviceState,
         shell::{
+            kde::decoration::KdeDecorationState,
             wlr_layer::{Layer, WlrLayerShellState},
             xdg::{XdgShellState, XdgToplevelSurfaceData, decoration::XdgDecorationState},
         },
@@ -122,6 +123,11 @@ pub struct Kitwm {
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
+    /// KDE legacy server-decoration global. GTK4/GTK3 ignore
+    /// xdg-decoration and pick CSD vs SSD from this global's presence.
+    /// Advertised only while titlebars are enabled; toggled live.
+    pub kde_decoration_state: KdeDecorationState,
+    kde_decoration_enabled: bool,
     /// xdg-toplevel-icon manager (protocol-supplied window icons).
     pub toplevel_icon_manager:
         smithay::wayland::xdg_toplevel_icon::XdgToplevelIconManager,
@@ -672,6 +678,14 @@ impl Kitwm {
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
+        let kde_decoration_state = KdeDecorationState::new::<Self>(
+            &dh,
+            smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server,
+        );
+        let kde_decoration_enabled = settings.titlebar.enabled;
+        if !kde_decoration_enabled {
+            dh.disable_global::<Self>(kde_decoration_state.global());
+        }
         let mut toplevel_icon_manager =
             smithay::wayland::xdg_toplevel_icon::XdgToplevelIconManager::new::<Self>(&dh);
         toplevel_icon_manager.add_icon_size(64);
@@ -786,6 +800,8 @@ impl Kitwm {
             compositor_state,
             xdg_shell_state,
             xdg_decoration_state,
+            kde_decoration_state,
+            kde_decoration_enabled,
             toplevel_icon_manager,
             protocol_icons: std::collections::HashMap::new(),
             icon_cache: std::collections::HashMap::new(),
@@ -973,66 +989,6 @@ impl Kitwm {
                 None
             }
         }
-    }
-
-    /// Debug: dumps per-window surface geometry, bbox, inset and
-    /// frame rect to the path in `KIT_GEOM_DUMP` (diagnoses the
-    /// margin-model mismatches behind Chromium/Electron shift).
-    pub fn dump_window_geometries(&self) {
-        let Ok(path) = std::env::var("KIT_GEOM_DUMP") else {
-            return;
-        };
-        let mut out = String::new();
-        for view in &self.views {
-            for client in &view.clients {
-                let (title, app_id) = window_title(&client.window);
-                let g = client.window.geometry();
-                let bbox = client.window.bbox();
-                let inset = window_inset(&client.window);
-                let frame = client
-                    .frame
-                    .as_ref()
-                    .map(|f| {
-                        format!(
-                            "content={}x{}+{}+{} outer={}x{}+{}+{}",
-                            f.content.size.w,
-                            f.content.size.h,
-                            f.content.loc.x,
-                            f.content.loc.y,
-                            f.outer().size.w,
-                            f.outer().size.h,
-                            f.outer().loc.x,
-                            f.outer().loc.y
-                        )
-                    })
-                    .unwrap_or_else(|| "content=none".into());
-                let elem_loc = self
-                    .space
-                    .element_location(&client.window)
-                    .map_or("none".to_string(), |p| format!("{},{},{}x{}", p.x, p.y, client.window.bbox().size.w, client.window.bbox().size.h));
-                out.push_str(&format!(
-                    "{} | title={:?} geo={}x{}+{}+{} bbox={}x{}+{}+{} inset={},{} elem={} {} titlebar={} overlay={} global={}\n",
-                    app_id,
-                    title,
-                    g.size.w,
-                    g.size.h,
-                    g.loc.x,
-                    g.loc.y,
-                    bbox.size.w,
-                    bbox.size.h,
-                    bbox.loc.x,
-                    bbox.loc.y,
-                    inset.x,
-                    inset.y,
-                    elem_loc,
-                    frame,
-                    client.titlebar_visible,
-                    client.overlay,
-                    client.global
-                ));
-            }
-        }
-        let _ = std::fs::write(path, out);
     }
 
     /// The IPC socket path, when the server is running.
@@ -3308,6 +3264,7 @@ impl Kitwm {
         }
         self.settings = settings;
         self.config_error = None;
+        self.sync_kde_decoration();
         self.refresh_output_scale();
         self.apply_config();
         if let Some(message) = expression_error {
@@ -3385,6 +3342,27 @@ impl Kitwm {
             }
         }
         self.arrange_views();
+    }
+
+    /// Shows/hides the KDE server-decoration global to match the
+    /// titlebars setting, live. GTK picks CSD vs SSD from it.
+    pub fn sync_kde_decoration(&mut self) {
+        let want = self.settings.titlebar.enabled;
+        if want == self.kde_decoration_enabled {
+            return;
+        }
+        if want {
+            self.kde_decoration_state = KdeDecorationState::new::<Self>(
+                &self.display_handle,
+                smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server,
+            );
+            self.kde_decoration_enabled = true;
+        } else {
+            self.display_handle
+                .disable_global::<Self>(self.kde_decoration_state.global());
+            self.kde_decoration_enabled = false;
+        }
+        tracing::info!(enabled = want, "KDE server decoration global toggled");
     }
 
     /// Re-applies the current settings to live state.
