@@ -99,11 +99,16 @@ impl Drop for Server {
 }
 
 fn bind(path: &Path) -> io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt as _;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let _ = std::fs::remove_file(path);
-    UnixListener::bind(path)
+    let listener = UnixListener::bind(path)?;
+    // Input injection and dispatchers are user-permissioned: only the
+    // owning user may connect to the IPC socket.
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    Ok(listener)
 }
 
 fn accept_loop(

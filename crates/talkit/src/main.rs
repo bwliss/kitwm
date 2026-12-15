@@ -16,6 +16,19 @@ examples:
   talkit dispatch view,2
   talkit dispatch spawn,gtk3-demo
 
+input injection (same-user IPC socket only):
+  talkit input move 960 540
+  talkit input moveby -20 0
+  talkit input click left
+  talkit input down left
+  talkit input up left
+  talkit input key super+return
+  talkit input keydown alt
+  talkit input keyup alt
+  talkit input type hello world
+  talkit input scroll down 3
+  talkit input scroll right 2
+
 The socket is read from KIT_INSTANCE_SIGNATURE (or MANGO_INSTANCE_SIGNATURE).
 ";
 

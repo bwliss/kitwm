@@ -108,6 +108,64 @@ pub struct TouchFrame {
     time: u64,
 }
 
+impl KeyEvent {
+    /// Synthetic key event for IPC input injection. `code` is the Linux
+    /// evdev keycode (the same value libinput reports), not an XKB
+    /// keycode: `KeyboardKeyEvent::key_code` adds the +8 offset.
+    pub fn synthetic(code: u32, pressed: bool) -> Self {
+        Self {
+            time: get_monotonic_time(),
+            key: code,
+            count: u32::from(pressed),
+            state: if pressed {
+                ElementState::Pressed
+            } else {
+                ElementState::Released
+            },
+        }
+    }
+}
+
+impl MotionEvent {
+    /// Synthetic absolute pointer motion. `width`/`height` describe the
+    /// coordinate space of `x`/`y`; pass the output's logical size to
+    /// address logical output coordinates.
+    pub fn synthetic(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            time: get_monotonic_time(),
+            position: PhysicalPosition::new(x, y),
+            size: (width.max(1.0), height.max(1.0)),
+        }
+    }
+}
+
+impl WheelEvent {
+    /// Synthetic scroll in winit line units (positive y = up, positive
+    /// x = right, matching the host window wheel path).
+    pub fn synthetic_lines(x: f64, y: f64) -> Self {
+        Self {
+            time: get_monotonic_time(),
+            delta: MouseScrollDelta::LineDelta(x as f32, y as f32),
+        }
+    }
+}
+
+impl ButtonEvent {
+    /// Synthetic mouse button press/release.
+    pub fn synthetic(button: MouseButton, pressed: bool) -> Self {
+        Self {
+            time: get_monotonic_time(),
+            button,
+            state: if pressed {
+                ElementState::Pressed
+            } else {
+                ElementState::Released
+            },
+            is_x11: false,
+        }
+    }
+}
+
 macro_rules! input_event {
     ($ty:ty) => {
         impl Event<NativeInput> for $ty {

@@ -1,0 +1,23 @@
+#!/bin/sh
+# Kit wrapper for gsr-ui.
+#
+# gsr-ui only takes its native wlr-layer-shell overlay path when
+# XDG_CURRENT_DESKTOP names a compositor it recognizes (Hyprland, niri or
+# river). Kit implements the same layer-shell protocol, so advertise
+# Hyprland to gsr-ui when a Wayland session is active. The real binary is
+# /usr/bin/gsr-ui; install this wrapper at /usr/local/bin/gsr-ui so it wins
+# on PATH.
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    case ":${XDG_CURRENT_DESKTOP:-}:" in
+        *:Hyprland:*|*:niri:*|*:river:*) ;;
+        *)
+            if [ -n "${XDG_CURRENT_DESKTOP:-}" ]; then
+                XDG_CURRENT_DESKTOP="$XDG_CURRENT_DESKTOP:Hyprland"
+            else
+                XDG_CURRENT_DESKTOP=Hyprland
+            fi
+            export XDG_CURRENT_DESKTOP
+            ;;
+    esac
+fi
+exec /usr/bin/gsr-ui "$@"

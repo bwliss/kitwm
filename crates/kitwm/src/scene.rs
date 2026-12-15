@@ -2977,6 +2977,13 @@ pub fn draw_windows_local_blur(
     now: std::time::Instant,
 ) -> anyhow::Result<()> {
     let _guest_skip = begin_draw_pass(state, now);
+    // The primary pass owns the retry deadline: an earlier failed
+    // backdrop capture must be retried even when nothing else dirties
+    // the desktop. The overlay pass runs after it in the same present
+    // and would otherwise clear a failure recorded by the primary pass.
+    if DRAW_OVERLAY_ONLY.with(|c| c.get()) != Some(true) {
+        state.backdrop_retry_at = None;
+    }
     use smithay::backend::renderer::element::AsRenderElements as _;
 
     struct Entry {
@@ -3074,11 +3081,6 @@ pub fn draw_windows_local_blur(
         let Some(frame) = client.frame.as_ref() else {
             continue;
         };
-        if let Some(only_overlay) = DRAW_OVERLAY_ONLY.with(|c| c.get())
-            && client.overlay != only_overlay
-        {
-            continue;
-        }
         if let Some(only_overlay) = DRAW_OVERLAY_ONLY.with(|c| c.get())
             && client.overlay != only_overlay
         {
@@ -3245,6 +3247,11 @@ pub fn draw_windows_local_blur(
         // the blurred backdrop patch.
         // A translucent terminal advertises an opaque region but its
         // buffer carries alpha; don't skip the frost behind it.
+        // Sample inset pixels (w-1/h-1): a region covering the full
+        // surface does not contain (w, h), so the old corner check
+        // rejected exact regions; Chromium instead advertises a region
+        // a pixel larger than the visible content, and (w, h) then
+        // fell inside, marking the whole window opaque.
         let (_, force_app_id) = crate::state::window_title(window);
         let force_frost = force_app_id.eq_ignore_ascii_case("com.mitchellh.ghostty")
             || settings
@@ -3263,9 +3270,18 @@ pub fn draw_windows_local_blur(
                 let attrs = guard.current();
                 attrs.opaque_region.as_ref().is_some_and(|region| {
                     let (w, h) = (frame.content.size.w, frame.content.size.h);
-                    [(0, 0), (w, 0), (0, h), (w, h), (w / 2, h / 2)]
-                        .iter()
-                        .all(|&p| region.contains(p))
+                    if w <= 0 || h <= 0 {
+                        return false;
+                    }
+                    [
+                        (0, 0),
+                        (w - 1, 0),
+                        (0, h - 1),
+                        (w - 1, h - 1),
+                        (w / 2, h / 2),
+                    ]
+                    .iter()
+                    .all(|&p| region.contains(p))
                 })
             })
         });
@@ -3411,31 +3427,6 @@ pub fn draw_windows_local_blur(
                 n.hash(hasher);
             }
         };
-    // Per-entry below-scene signatures: a window's frost can only
-    // contain lower-band layer content and the windows beneath it,
-    // so the cache key folds exactly those — the epoch covers the
-    // bands, the fold covers the stack (identity, geometry, texture
-    // commits). A window's own commits never invalidate its own
-    // backdrop; an upper window typing invalidates nothing.
-    use smithay::backend::renderer::element::Element as _;
-    use std::hash::{Hash as _, Hasher as _};
-    let mut below_hasher = std::collections::hash_map::DefaultHasher::new();
-    state.xray_epoch_full.hash(&mut below_hasher);
-    let fold_entry =
-        |hasher: &mut std::collections::hash_map::DefaultHasher, entry: &Entry| {
-            entry.id.hash(hasher);
-            let outer = entry.outer_phys;
-            (outer.loc.x, outer.loc.y, outer.size.w, outer.size.h).hash(hasher);
-            for element in entry.elements.iter().chain(entry.popup_elements.iter()) {
-                // Commit distance folded like the layer-mask key:
-                // stable across counter wrap, cheap.
-                let n = element
-                    .current_commit()
-                    .distance(Some(smithay::backend::renderer::utils::CommitCounter::default()))
-                    .unwrap_or(usize::MAX);
-                n.hash(hasher);
-            }
-        };
 
     // Resolution pass (pure state, no renderer): decide every
     // entry's patch source up front. Fresh captures are DEFERRED —
@@ -3467,9 +3458,21 @@ pub fn draw_windows_local_blur(
         // outers extend past the target (border/shadow), and
         // capture_into rejects out-of-bounds regions.
         let clamped = entry.outer_phys.intersection(Rectangle::from_size(size));
+        // An opaque content region only lets us skip the frost patch
+        // when nothing translucent or rounded draws over it. A titlebar
+        // sits over the top band with its own opacity, and rounded
+        // corners blend against the backdrop; skipping the patch in
+        // either case leaves the sharp scene behind the glass (the
+        // Chromium/Electron titlebar blur loss).
+        let frosted_chrome = entry.titlebar.is_some()
+            || entry
+                .outer_radii
+                .iter()
+                .chain(entry.content_radii.iter())
+                .any(|radius| *radius > 0.0);
         let plan = if entry.game
             || clamped.is_none()
-            || (entry.opaque && entry.alpha > 0.999)
+            || (entry.opaque && entry.alpha > 0.999 && !frosted_chrome)
         {
             PatchPlan::Bare
         } else if let Some((blurred, _sharp)) = xray_pair {
@@ -3850,7 +3853,27 @@ pub fn draw_windows_local_blur(
             }
             plans[idx] = match patch {
                 Some((tex, captured, rect)) => PatchPlan::Ready(tex, captured, rect),
-                None => PatchPlan::Bare,
+                None => {
+                    // Transient capture failure: keep the last
+                    // same-position frost if one exists (the titlebar
+                    // keeps its blur instead of flashing sharp), and
+                    // arm a timed retry so a static desktop still
+                    // retries without waiting for unrelated damage.
+                    if state.backdrop_retry_at.is_none() {
+                        state.backdrop_retry_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
+                    }
+                    let stale = state
+                        .backdrop_cache
+                        .get(&entry.id)
+                        .and_then(|(_, cached_rect, _, tex, _)| {
+                            (*cached_rect == capture_rect).then(|| tex.clone())
+                        });
+                    match stale {
+                        Some(tex) => PatchPlan::Ready(tex, true, capture_rect),
+                        None => PatchPlan::Bare,
+                    }
+                }
             };
             continue;
         }

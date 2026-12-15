@@ -244,6 +244,7 @@ fn cursor_path_blocked(state: &Kitwm) -> bool {
     if state
         .geometry_settle_until
         .is_some_and(|deadline| deadline > std::time::Instant::now())
+        || state.backdrop_retry_at.is_some()
         || !state.pending_captures.is_empty()
         || !state.pending_wlr_captures.is_empty()
         || !state.pending_exports.is_empty()

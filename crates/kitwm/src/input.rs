@@ -15,6 +15,12 @@ use smithay::{
 
 use std::time::{Duration, Instant};
 
+use smithay::reexports::winit::event::MouseButton;
+
+use crate::native_window::{
+    ButtonEvent as InjectedButtonEvent, KeyEvent as InjectedKeyEvent,
+    MotionEvent as InjectedMotionEvent, NativeInput, WheelEvent as InjectedWheelEvent,
+};
 use crate::state::Kitwm;
 
 /// A compositor shortcut activated by a key press.
@@ -121,6 +127,195 @@ fn vt_activate_ioctl(vt: i32) {
         }
         Err(err) => eprintln!("kitwm: opening /dev/tty0 failed: {err}"),
     }
+}
+
+const KEY_LEFTSHIFT: u32 = 42;
+
+fn parse_mouse_button(name: &str) -> Option<MouseButton> {
+    match name.to_ascii_lowercase().as_str() {
+        "left" | "0" | "1" => Some(MouseButton::Left),
+        "right" | "2" => Some(MouseButton::Right),
+        "middle" | "3" => Some(MouseButton::Middle),
+        "forward" | "back_fwd" | "4" => Some(MouseButton::Forward),
+        "back" | "backward" | "5" => Some(MouseButton::Back),
+        _ => None,
+    }
+}
+
+/// Maps an ASCII character to `(evdev keycode, shift_needed)` on the
+/// US layout. Used by `talkit input type`.
+fn char_to_keycode(ch: char) -> Option<(u32, bool)> {
+    let lower = ch.to_ascii_lowercase();
+    let shift = ch.is_ascii_uppercase();
+    let code = match lower {
+        'a' => 30,
+        'b' => 48,
+        'c' => 46,
+        'd' => 32,
+        'e' => 18,
+        'f' => 33,
+        'g' => 34,
+        'h' => 35,
+        'i' => 23,
+        'j' => 36,
+        'k' => 37,
+        'l' => 38,
+        'm' => 50,
+        'n' => 49,
+        'o' => 24,
+        'p' => 25,
+        'q' => 16,
+        'r' => 19,
+        's' => 31,
+        't' => 20,
+        'u' => 22,
+        'v' => 47,
+        'w' => 17,
+        'x' => 45,
+        'y' => 21,
+        'z' => 44,
+        '1' => 2,
+        '2' => 3,
+        '3' => 4,
+        '4' => 5,
+        '5' => 6,
+        '6' => 7,
+        '7' => 8,
+        '8' => 9,
+        '9' => 10,
+        '0' => 11,
+        '-' => 12,
+        '=' => 13,
+        '[' => 26,
+        ']' => 27,
+        ';' => 39,
+        '\'' => 40,
+        '`' => 41,
+        '\\' => 43,
+        ',' => 51,
+        '.' => 52,
+        '/' => 53,
+        ' ' => 57,
+        '\n' | '\r' => return Some((28, false)),
+        '\t' => return Some((15, false)),
+        // Shifted US symbols.
+        '!' => return Some((2, true)),
+        '@' => return Some((3, true)),
+        '#' => return Some((4, true)),
+        '$' => return Some((5, true)),
+        '%' => return Some((6, true)),
+        '^' => return Some((7, true)),
+        '&' => return Some((8, true)),
+        '*' => return Some((9, true)),
+        '(' => return Some((10, true)),
+        ')' => return Some((11, true)),
+        '_' => return Some((12, true)),
+        '+' => return Some((13, true)),
+        '{' => return Some((26, true)),
+        '}' => return Some((27, true)),
+        ':' => return Some((39, true)),
+        '"' => return Some((40, true)),
+        '~' => return Some((41, true)),
+        '|' => return Some((43, true)),
+        '<' => return Some((51, true)),
+        '>' => return Some((52, true)),
+        '?' => return Some((53, true)),
+        _ => return None,
+    };
+    Some((code, shift))
+}
+
+/// Resolves a key name or single character to a Linux evdev keycode.
+fn keycode_for_name(name: &str) -> Option<u32> {
+    let key = name.trim().to_ascii_lowercase();
+    let code = match key.as_str() {
+        "escape" | "esc" => 1,
+        "backspace" | "back_space" => 14,
+        "tab" => 15,
+        "enter" | "return" => 28,
+        "space" | "spacebar" => 57,
+        "minus" | "hyphen" => 12,
+        "equal" | "equals" => 13,
+        "leftbrace" | "bracketleft" | "left_bracket" => 26,
+        "rightbrace" | "bracketright" | "right_bracket" => 27,
+        "semicolon" => 39,
+        "apostrophe" | "quote" => 40,
+        "grave" | "backtick" => 41,
+        "backslash" => 43,
+        "comma" => 51,
+        "dot" | "period" => 52,
+        "slash" => 53,
+        "shift" | "shift_l" | "leftshift" | "left_shift" => 42,
+        "rightshift" | "shift_r" | "right_shift" => 54,
+        "ctrl" | "control" | "ctrl_l" | "leftctrl" | "left_ctrl" | "control_l" => 29,
+        "rightctrl" | "ctrl_r" | "right_ctrl" | "control_r" => 97,
+        "alt" | "alt_l" | "leftalt" | "left_alt" | "option" => 56,
+        "rightalt" | "alt_r" | "right_alt" | "altgr" | "option_r" => 100,
+        "super" | "super_l" | "meta" | "meta_l" | "win" | "logo" | "leftmeta" => 125,
+        "super_r" | "meta_r" | "rightmeta" | "right_meta" => 126,
+        "capslock" | "caps_lock" | "caps" => 58,
+        "numlock" | "num_lock" => 69,
+        "scrolllock" | "scroll_lock" => 70,
+        "insert" | "ins" => 110,
+        "delete" | "del" => 111,
+        "home" => 102,
+        "end" => 107,
+        "pageup" | "pgup" | "prior" => 104,
+        "pagedown" | "pgdn" | "next" => 109,
+        "left" | "arrowleft" | "arrow_left" => 105,
+        "right" | "arrowright" | "arrow_right" => 106,
+        "up" | "arrowup" | "arrow_up" => 103,
+        "down" | "arrowdown" | "arrow_down" => 108,
+        "print" | "printscreen" | "sysrq" => 99,
+        "menu" | "compose" | "contextmenu" | "context_menu" => 127,
+        "f1" => 59,
+        "f2" => 60,
+        "f3" => 61,
+        "f4" => 62,
+        "f5" => 63,
+        "f6" => 64,
+        "f7" => 65,
+        "f8" => 66,
+        "f9" => 67,
+        "f10" => 68,
+        "f11" => 87,
+        "f12" => 88,
+        _ => {
+            let mut chars = key.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            return char_to_keycode(ch).map(|(code, _)| code);
+        }
+    };
+    Some(code)
+}
+
+fn keycode_for_token(token: &str) -> Option<u32> {
+    keycode_for_name(token)
+}
+
+/// Parses `mod+mod+key` into held modifier keycodes and the main key.
+fn parse_key_chord(chord: &str) -> Result<(Vec<u32>, u32), String> {
+    let parts: Vec<&str> = chord.split('+').collect();
+    if parts.iter().any(|part| part.trim().is_empty()) {
+        return Err(format!("invalid key chord: {chord}"));
+    }
+    let Some(key_part) = parts.last() else {
+        return Err(format!("invalid key chord: {chord}"));
+    };
+    let Some(key) = keycode_for_token(key_part) else {
+        return Err(format!("unknown key name: {key_part}"));
+    };
+    let mut modifiers = Vec::with_capacity(parts.len().saturating_sub(1));
+    for part in &parts[..parts.len() - 1] {
+        let Some(code) = keycode_for_token(part) else {
+            return Err(format!("unknown key name: {part}"));
+        };
+        modifiers.push(code);
+    }
+    Ok((modifiers, key))
 }
 
 impl Kitwm {
@@ -244,6 +439,222 @@ impl Kitwm {
         {
             // Hover focus must not raise the window to the front.
             self.focus_window_inner(Some(window), false);
+        }
+    }
+
+    /// Logical size of the primary output for synthetic pointer moves.
+    fn injected_pointer_bounds(&self) -> (f64, f64) {
+        self.space
+            .outputs()
+            .next()
+            .and_then(|output| self.space.output_geometry(output))
+            .map_or((1280.0, 800.0), |geometry| {
+                (
+                    f64::from(geometry.size.w.max(1)),
+                    f64::from(geometry.size.h.max(1)),
+                )
+            })
+    }
+
+    /// Moves the pointer to an absolute logical output coordinate.
+    pub(crate) fn inject_pointer_move(&mut self, x: f64, y: f64) {
+        let (width, height) = self.injected_pointer_bounds();
+        let x = x.clamp(0.0, (width - 1.0).max(0.0));
+        let y = y.clamp(0.0, (height - 1.0).max(0.0));
+        let event = InjectedMotionEvent::synthetic(x, y, width, height);
+        self.process_input_event(InputEvent::<NativeInput>::PointerMotionAbsolute { event });
+    }
+
+    /// Moves the pointer relative to its current logical position.
+    pub(crate) fn inject_pointer_move_relative(&mut self, dx: f64, dy: f64) {
+        self.inject_pointer_move(
+            self.pointer_location.x + dx,
+            self.pointer_location.y + dy,
+        );
+    }
+
+    /// Presses or releases a pointer button.
+    pub(crate) fn inject_pointer_button(&mut self, button: MouseButton, pressed: bool) {
+        let event = InjectedButtonEvent::synthetic(button, pressed);
+        self.process_input_event(InputEvent::<NativeInput>::PointerButton { event });
+    }
+
+    /// Sends one wheel tick. Positive y scrolls up, positive x scrolls
+    /// right (translated to Wayland axis signs below).
+    pub(crate) fn inject_pointer_scroll(&mut self, x: f64, y: f64) {
+        let event = InjectedWheelEvent::synthetic_lines(x, y);
+        self.process_input_event(InputEvent::<NativeInput>::PointerAxis { event });
+    }
+
+    /// Presses or releases one evdev key through the normal keyboard
+    /// input path (focus, bindings, grabs and client delivery).
+    pub(crate) fn inject_key(&mut self, code: u32, pressed: bool) {
+        let event = InjectedKeyEvent::synthetic(code, pressed);
+        self.process_input_event(InputEvent::<NativeInput>::Keyboard { event });
+    }
+
+    /// Types ASCII text using the US layout mapping.
+    pub(crate) fn inject_text(&mut self, text: &str) -> Result<(), String> {
+        for ch in text.chars() {
+            let Some((code, shift)) = char_to_keycode(ch) else {
+                return Err(format!(
+                    "unsupported character {ch:?}; input injection types ASCII on the US layout"
+                ));
+            };
+            if shift {
+                self.inject_key(KEY_LEFTSHIFT, true);
+            }
+            self.inject_key(code, true);
+            self.inject_key(code, false);
+            if shift {
+                self.inject_key(KEY_LEFTSHIFT, false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles `talkit input ...`: synthetic pointer and keyboard
+    /// events injected through the same path hardware events use.
+    /// The IPC socket lives in the user's private runtime directory
+    /// (`0600`), so only the session owner can invoke this.
+    pub(crate) fn handle_input_request(&mut self, raw: &str) -> serde_json::Value {
+        let usage = || {
+            serde_json::json!({
+                "error": "usage: input move <x> <y> | moveby <dx> <dy> | click [left|right|middle|forward|back] | down [button] | up [button] | key <chord> | keydown <key> | keyup <key> | type <text> | scroll <up|down|left|right> [steps]"
+            })
+        };
+        let raw = raw.trim();
+        let mut parts = raw.split_whitespace();
+        let Some(command) = parts.next() else {
+            return usage();
+        };
+        let args: Vec<&str> = parts.collect();
+        let success = serde_json::json!({ "success": true });
+        match command {
+            "move" => {
+                if args.len() != 2 {
+                    return usage();
+                }
+                let (Ok(x), Ok(y)) = (args[0].parse::<f64>(), args[1].parse::<f64>()) else {
+                    return serde_json::json!({ "error": "input move expects numeric x y" });
+                };
+                if !x.is_finite() || !y.is_finite() {
+                    return serde_json::json!({ "error": "input move expects finite x y" });
+                }
+                self.inject_pointer_move(x, y);
+                success
+            }
+            "moveby" => {
+                if args.len() != 2 {
+                    return usage();
+                }
+                let (Ok(dx), Ok(dy)) = (args[0].parse::<f64>(), args[1].parse::<f64>()) else {
+                    return serde_json::json!({ "error": "input moveby expects numeric dx dy" });
+                };
+                if !dx.is_finite() || !dy.is_finite() {
+                    return serde_json::json!({ "error": "input moveby expects finite dx dy" });
+                }
+                self.inject_pointer_move_relative(dx, dy);
+                success
+            }
+            "click" => {
+                if args.len() > 1 {
+                    return usage();
+                }
+                let Some(button) = parse_mouse_button(args.first().copied().unwrap_or("left"))
+                else {
+                    return serde_json::json!({ "error": "unknown mouse button (use left, right, middle, forward, back)" });
+                };
+                self.inject_pointer_button(button, true);
+                self.inject_pointer_button(button, false);
+                success
+            }
+            "down" | "up" => {
+                if args.len() > 1 {
+                    return usage();
+                }
+                let Some(button) = parse_mouse_button(args.first().copied().unwrap_or("left"))
+                else {
+                    return serde_json::json!({ "error": "unknown mouse button (use left, right, middle, forward, back)" });
+                };
+                self.inject_pointer_button(button, command == "down");
+                success
+            }
+            "key" => {
+                if args.len() != 1 {
+                    return usage();
+                }
+                let (modifiers, key) = match parse_key_chord(args[0]) {
+                    Ok(chord) => chord,
+                    Err(message) => return serde_json::json!({ "error": message }),
+                };
+                for code in &modifiers {
+                    self.inject_key(*code, true);
+                }
+                self.inject_key(key, true);
+                self.inject_key(key, false);
+                for code in modifiers.iter().rev() {
+                    self.inject_key(*code, false);
+                }
+                success
+            }
+            "keydown" | "keyup" => {
+                if args.len() != 1 {
+                    return usage();
+                }
+                let Some(code) = keycode_for_token(args[0]) else {
+                    return serde_json::json!({
+                        "error": format!("unknown key name: {}", args[0])
+                    });
+                };
+                self.inject_key(code, command == "keydown");
+                success
+            }
+            "type" => {
+                let text = raw
+                    .strip_prefix("type")
+                    .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+                    .unwrap_or("");
+                if text.is_empty() {
+                    return usage();
+                }
+                match self.inject_text(text) {
+                    Ok(()) => success,
+                    Err(message) => serde_json::json!({ "error": message }),
+                }
+            }
+            "scroll" => {
+                let Some(direction) = args.first().copied() else {
+                    return usage();
+                };
+                let steps = match args.get(1).copied() {
+                    Some(value) => match value.parse::<f64>() {
+                        Ok(parsed) if parsed.is_finite() && parsed > 0.0 => parsed,
+                        _ => {
+                            return serde_json::json!({
+                                "error": "input scroll expects a positive step count"
+                            });
+                        }
+                    },
+                    None => 1.0,
+                };
+                if args.len() > 2 {
+                    return usage();
+                }
+                match direction {
+                    "up" => self.inject_pointer_scroll(0.0, steps),
+                    "down" => self.inject_pointer_scroll(0.0, -steps),
+                    "left" => self.inject_pointer_scroll(steps, 0.0),
+                    "right" => self.inject_pointer_scroll(-steps, 0.0),
+                    _ => {
+                        return serde_json::json!({
+                            "error": "input scroll direction must be up, down, left or right"
+                        });
+                    }
+                }
+                success
+            }
+            _ => usage(),
         }
     }
 
@@ -1121,5 +1532,56 @@ impl Kitwm {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chords_parse_modifiers_and_key() {
+        assert_eq!(parse_key_chord("super+return").unwrap(), (vec![125], 28));
+        assert_eq!(
+            parse_key_chord("ctrl+shift+t").unwrap(),
+            (vec![29, 42], 20)
+        );
+        assert_eq!(parse_key_chord("alt+z").unwrap(), (vec![56], 44));
+        assert!(parse_key_chord("super+nope").is_err());
+        assert!(parse_key_chord("+a").is_err());
+    }
+
+    #[test]
+    fn ascii_typing_uses_us_keycodes_and_shift() {
+        assert_eq!(char_to_keycode('a'), Some((30, false)));
+        assert_eq!(char_to_keycode('A'), Some((30, true)));
+        assert_eq!(char_to_keycode(' '), Some((57, false)));
+        assert_eq!(char_to_keycode('!'), Some((2, true)));
+        assert_eq!(char_to_keycode('\n'), Some((28, false)));
+        assert_eq!(char_to_keycode('é'), None);
+    }
+
+    #[test]
+    fn key_names_cover_modifiers_and_punctuation() {
+        assert_eq!(keycode_for_token("alt"), Some(56));
+        assert_eq!(keycode_for_token("super"), Some(125));
+        assert_eq!(keycode_for_token("comma"), Some(51));
+        assert_eq!(keycode_for_token(","), Some(51));
+        assert_eq!(keycode_for_token("F12"), Some(88));
+        assert_eq!(keycode_for_token("nope"), None);
+    }
+
+    #[test]
+    fn mouse_button_names_parse() {
+        assert!(matches!(parse_mouse_button("left"), Some(MouseButton::Left)));
+        assert!(matches!(
+            parse_mouse_button("right"),
+            Some(MouseButton::Right)
+        ));
+        assert!(matches!(
+            parse_mouse_button("middle"),
+            Some(MouseButton::Middle)
+        ));
+        assert!(parse_mouse_button("sideways").is_none());
     }
 }

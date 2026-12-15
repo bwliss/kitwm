@@ -347,6 +347,11 @@ pub struct Kitwm {
             std::time::Instant,
         ),
     >,
+    /// When a window backdrop capture failed and should be retried:
+    /// `frame_needed` wakes an otherwise static desktop at this
+    /// deadline so the frost/titlebar blur cannot stay missing until
+    /// unrelated damage arrives.
+    pub backdrop_retry_at: Option<std::time::Instant>,
     /// Bumped (intersect-gated, see `note_backdrop_commit`) whenever a
     /// surface drawn below a layer surface commits with geometry
     /// intersecting that layer surface. Separate from
@@ -876,6 +881,7 @@ impl Kitwm {
             xray_blur_full: None,
             xray_refreshed_at: None,
             backdrop_cache: std::collections::HashMap::new(),
+            backdrop_retry_at: None,
             layer_backdrop_version: 0,
             layer_seen_at: std::collections::HashMap::new(),
             decoration_requested: std::collections::HashMap::new(),
@@ -1005,6 +1011,7 @@ impl Kitwm {
             }
             Request::Watch { .. } => json!({ "error": "watch is not implemented yet" }),
             Request::Genie { raw } => self.handle_genie(&raw),
+            Request::Input { raw } => self.handle_input_request(&raw),
             Request::Config { raw } => {
                 match serde_json::from_str::<crate::settings::Settings>(&raw) {
                     Ok(settings) => {
@@ -4103,6 +4110,7 @@ impl Kitwm {
         };
         if self.needs_redraw
             || capture_due
+            || self.backdrop_retry_at.is_some_and(|at| now >= at)
             || !self.pending_exports.is_empty()
             || self.overview.is_some()
             || self.switcher.is_some()

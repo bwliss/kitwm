@@ -158,6 +158,12 @@ fn init_vulkan(
                 // starves on a static desktop (no presents -> no
                 // poll -> edits apply only after unrelated activity).
                 state.poll_config();
+                if state
+                    .backdrop_retry_at
+                    .is_some_and(|at| at <= std::time::Instant::now())
+                {
+                    state.mark_dirty();
+                }
                 if state.layer_callbacks_pending() && state.send_layer_frames_paced(false) {
                     let _ = state.display_handle.flush_clients();
                 }

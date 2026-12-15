@@ -33,6 +33,12 @@ pub enum Request {
         /// Raw argument text.
         raw: String,
     },
+    /// Synthetic pointer/keyboard input requested over the user's IPC
+    /// socket (`talkit input ...`). Raw command text after `input`.
+    Input {
+        /// Raw argument text.
+        raw: String,
+    },
     /// A configuration document from the Python interpreter.
     Config {
         /// JSON settings document.
@@ -56,6 +62,8 @@ pub enum Command {
     Watch,
     /// Genie.
     Genie,
+    /// Input injection.
+    Input,
     /// Configuration.
     Config,
     /// Configuration error.
@@ -129,6 +137,9 @@ impl Request {
             "genie" => Ok(Self::Genie {
                 raw: line.strip_prefix("genie").unwrap_or("").trim().to_string(),
             }),
+            "input" => Ok(Self::Input {
+                raw: line.strip_prefix("input").unwrap_or("").trim().to_string(),
+            }),
             "config" => Ok(Self::Config {
                 raw: line.strip_prefix("config").unwrap_or("").trim().to_string(),
             }),
@@ -167,6 +178,16 @@ mod tests {
                 action: "spawn".into(),
                 args: vec!["kitwm".into(), "--version".into()],
                 raw: "kitwm --version".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn input_keeps_raw_arguments() {
+        assert_eq!(
+            Request::parse("input click left").unwrap(),
+            Request::Input {
+                raw: "click left".into(),
             }
         );
     }
