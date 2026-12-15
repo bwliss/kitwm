@@ -251,6 +251,9 @@ pub struct Kitwm {
     pub last_present_at: std::time::Instant,
     /// Last loop-side SHM capture readback enqueue (pacing).
     pub last_capture_readback_at: Option<std::time::Instant>,
+    /// Skip guest client elements until this instant after a stalled
+    /// frame (chrome stays live; one slow client cannot freeze us).
+    pub guest_content_skip_until: Option<std::time::Instant>,
     /// Capture-only presents are paced to this interval (the
     /// output refresh): an idle desktop with a screencast attached
     /// must not full-render back-to-back between client requests.
@@ -855,6 +858,7 @@ impl Kitwm {
             pending_shm: None,
             last_present_at: std::time::Instant::now(),
             last_capture_readback_at: None,
+            guest_content_skip_until: None,
             present_interval: std::time::Duration::from_millis(8),
             screencopy_state,
             pending_wlr_captures: Vec::new(),
@@ -3598,6 +3602,7 @@ impl Kitwm {
             minimized: false,
             titlebar_visible,
             initial_placement: floating,
+            last_float_adopt: None,
             home: None,
             master_eligible: true,
             frame: None,
@@ -3812,7 +3817,20 @@ impl Kitwm {
             if guard_expired || guard_matched {
                 self.geometry_configure_guard.remove(&client_id);
             }
-            if surface_changed && !guard_active {
+            // Throttle size adoption to one per refresh: a client that
+            // re-commits a different size in response to each configure
+            // must not spin kit in a configure loop that starves input.
+            let adopt_due = self
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter())
+                .find(|client| client.id == client_id)
+                .is_none_or(|client| {
+                    client
+                        .last_float_adopt
+                        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(8))
+                });
+            if surface_changed && !guard_active && adopt_due {
                 for view in &mut self.views {
                     for client in &mut view.clients {
                         if client.window == window
@@ -3821,6 +3839,7 @@ impl Kitwm {
                             && !client.fullscreen
                         {
                             client.float_size = Some(clamped);
+                            client.last_float_adopt = Some(std::time::Instant::now());
                             if let Some(frame) = &mut client.frame {
                                 frame.content.size = clamped;
                             }
@@ -7513,11 +7532,13 @@ pub fn clamp_window_size(window: &Window, size: Size<i32, Logical>) -> Size<i32,
     let width = size
         .w
         .max(min.w)
-        .min(if max.w > 0 { max.w } else { i32::MAX });
+        .min(if max.w > 0 { max.w } else { i32::MAX })
+        .min(16384);
     let height = size
         .h
         .max(min.h)
-        .min(if max.h > 0 { max.h } else { i32::MAX });
+        .min(if max.h > 0 { max.h } else { i32::MAX })
+        .min(16384);
     Size::from((width.max(1), height.max(1)))
 }
 

@@ -135,6 +135,10 @@ pub struct Style {
     pub icon_radius: i32,
     /// Monochromeize the resolved icon before the accent tint.
     pub icon_monochrome: bool,
+    /// Font family for the letter fallback icon (empty = titlebar font).
+    pub fallback_font: String,
+    /// Font weight for the letter fallback icon (0 = titlebar weight).
+    pub fallback_font_weight: u16,
     /// Whether glyphs are always drawn.
     pub glyph_always: bool,
     /// Whether a double click on the bar toggles maximize.
@@ -220,6 +224,8 @@ impl Default for Style {
             icon_size: 22,
             icon_radius: 6,
             icon_monochrome: true,
+            fallback_font: String::new(),
+            fallback_font_weight: 0,
             glyph_always: false,
             double_click_maximize: false,
             bottom_outline: false,
@@ -271,6 +277,9 @@ impl Style {
         }
         self.font_size = self.font_size.clamp(4.0, 128.0);
         self.font_weight = self.font_weight.clamp(100, 900);
+        if self.fallback_font_weight > 0 {
+            self.fallback_font_weight = self.fallback_font_weight.clamp(100, 900);
+        }
         self.padding_x = self.padding_x.clamp(0, 512);
         self.padding_y = self.padding_y.clamp(0, 256);
         self.outline_width = self.outline_width.clamp(0, 32);
@@ -1439,6 +1448,29 @@ pub(crate) fn layout_text(font: &Font, text: &str, size: f32) -> TextLayout {
     TextLayout { width, glyphs }
 }
 
+/// First letter for the fallback icon, capitalised, in priority
+/// order: desktop-entry name, window title, first capital in the
+/// class name, first letter of the class name.
+pub(crate) fn fallback_letter(title: &str, app_id: &str) -> String {
+    let first = |text: &str| {
+        text.chars()
+            .find(|c| c.is_alphanumeric())
+            .map(|c| c.to_uppercase().to_string())
+    };
+    if let Some(name) = crate::appicon::desktop_display_name(app_id)
+        && let Some(letter) = first(&name)
+    {
+        return letter;
+    }
+    if let Some(letter) = first(title) {
+        return letter;
+    }
+    if let Some(c) = app_id.chars().find(|c| c.is_uppercase()) {
+        return c.to_string();
+    }
+    first(app_id).unwrap_or_default()
+}
+
 /// [`layout_text`] memoised by (font allocation, size, text). Titlebar
 /// rebuilds during window resizes re-rasterize the same title string on
 /// every width change; fontdue rasterization per glyph dominates once
@@ -2363,22 +2395,46 @@ impl Bar {
                     [style.icon_radius as f32; 4],
                     [tint[0], tint[1], tint[2], 0.18 * dim],
                 );
-                if let Some(font) = load_font(&style.font, style.font_weight) {
-                    let letter = app_id
-                        .chars()
-                        .next()
-                        .map(|ch| ch.to_uppercase().to_string())
-                        .unwrap_or_default();
+                let fallback_family = if style.fallback_font.is_empty() {
+                    style.font.clone()
+                } else {
+                    style.fallback_font.clone()
+                };
+                let fallback_weight = if style.fallback_font_weight == 0 {
+                    style.font_weight
+                } else {
+                    style.fallback_font_weight
+                };
+                if let Some(font) = load_font(&fallback_family, fallback_weight) {
+                    let letter = fallback_letter(&title, &app_id);
                     let size = icon_size as f32 * 0.58;
                     let layout = cached_layout(&font, &letter, size);
                     let mut color = tint;
                     color[3] *= dim;
+                    // Ink-box centring: the glyph bitmap's own bounds,
+                    // not the line box, keep the letter optically
+                    // proportional in the slot regardless of font.
+                    let (ink_w, ink_h, ink_ymin, ink_xmin) = layout
+                        .glyphs
+                        .first()
+                        .map_or((layout.width, 0.0, 0.0, 0.0), |(m, _)| {
+                            (
+                                m.width as f32,
+                                m.height as f32,
+                                m.ymin as f32,
+                                m.xmin as f32,
+                            )
+                        });
+                    let cx = icon_size as f32 * 0.5;
+                    let cy = icon_size as f32 * 0.5;
+                    let pen_x = shadow_pad as f32 + icon_x as f32 + cx - ink_xmin - ink_w * 0.5;
+                    let baseline = icon_y as f32 + cy + ink_ymin + ink_h * 0.5;
                     draw_text(
                         &mut pixels,
                         stride,
                         &layout,
-                        shadow_pad as f32 + icon_x as f32 + (icon_size as f32 - layout.width) * 0.5,
-                        icon_y as f32 + (icon_size as f32 + size * 0.7) * 0.5,
+                        pen_x,
+                        baseline,
                         (0.0, texture_width as f32),
                         color,
                     );

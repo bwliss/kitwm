@@ -670,7 +670,7 @@ fn capture_window(
     let mut framebuffer = renderer
         .bind(&mut texture)
         .context("binding the genie snapshot")?;
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_millis(12);
     let mut frame = loop {
         match renderer.render(&mut framebuffer, render_size, Transform::Normal) {
             Ok(frame) => break frame,
@@ -800,7 +800,7 @@ fn capture_window(
     let mut fb = renderer
         .bind(&mut masked)
         .context("binding the genie mask target")?;
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_millis(12);
     let mut mframe = loop {
         match renderer.render(&mut fb, render_size, Transform::Normal) {
             Ok(frame) => break frame,
@@ -832,7 +832,7 @@ fn capture_window(
 }
 
 fn wait_frame(renderer: &mut NativeRenderer, sync: &smithay::backend::renderer::sync::SyncPoint) {
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_millis(12);
 }
 
 /// Draws the active genie animation, if any.
@@ -1134,7 +1134,7 @@ pub fn draw(
     });
     let draw = (|| -> anyhow::Result<()> {
         let mut framebuffer = renderer.bind(target).context("binding the genie target")?;
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_millis(12);
         let mut frame = loop {
             match renderer.render(&mut framebuffer, size, Transform::Normal) {
                 Ok(frame) => break frame,

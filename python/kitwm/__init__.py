@@ -487,7 +487,13 @@ def wallpaper(path: str) -> None:
 
 
 def titlebar(**values: Any) -> None:
-    """Sets titlebar values such as height, radius, bg, fg, font and slots."""
+    """Sets titlebar values such as height, radius, bg, fg, font and slots.
+
+    Letter fallback icons (used when an app has no resolvable icon) can
+    pick their own font and weight: ``fallback_font="Roboto Flex"`` and
+    ``fallback_font_weight=600``. Empty font and weight 0 inherit the
+    titlebar font and weight.
+    """
     _section("titlebar", values)
 
 

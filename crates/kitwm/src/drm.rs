@@ -1487,6 +1487,19 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 "slow frame (drm)"
             );
         }
+        // Stall isolation: after a badly overrunning frame, draw chrome
+        // and layers without guest client content for a short window so
+        // a wedged client buffer cannot keep the compositor frozen.
+        if frame_start.elapsed() > Duration::from_millis(150) {
+            state.guest_content_skip_until =
+                Some(std::time::Instant::now() + Duration::from_millis(400));
+            tracing::warn!(skip_ms = 400u64, "guest content skipped after stalled frame");
+        } else if state
+            .guest_content_skip_until
+            .is_some_and(|until| until <= std::time::Instant::now())
+        {
+            state.guest_content_skip_until = None;
+        }
         if Kitwm::zdebug() {
             let delta_ms = last_flip_at.map(|t| t.elapsed().as_millis());
             tracing::debug!(delta_ms = ?delta_ms, "flip pace");

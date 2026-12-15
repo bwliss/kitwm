@@ -128,6 +128,9 @@ pub struct ClientEntry {
     pub titlebar_visible: bool,
     /// Floating windows start centred when their first buffer arrives.
     pub initial_placement: bool,
+    /// Last time kit adopted a client-committed floating size (throttles
+    /// self-resize configure feedback loops).
+    pub last_float_adopt: Option<std::time::Instant>,
     /// Remembered free position for floating windows.
     pub home: Option<smithay::utils::Point<i32, Logical>>,
     /// May occupy a master slot.

@@ -183,6 +183,79 @@ fn parse_desktop_file(path: &Path) -> Option<(Option<String>, Option<String>)> {
     (icon.is_some() || wm_class.is_some()).then_some((icon, wm_class))
 }
 
+/// Desktop-entry display name for an app id (letter fallback icons).
+pub fn desktop_display_name(app_id: &str) -> Option<String> {
+    if app_id.is_empty() {
+        return None;
+    }
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(app_id) {
+        return hit.clone();
+    }
+    let parse_name = |path: &Path| -> Option<String> {
+        let content = std::fs::read_to_string(path).ok()?;
+        let mut in_entry = false;
+        for line in content.lines() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_entry = line == "[Desktop Entry]";
+                continue;
+            }
+            if in_entry
+                && let Some((key, value)) = line.split_once('=')
+                && key.trim() == "Name"
+            {
+                let name = value.trim();
+                return (!name.is_empty()).then(|| name.to_string());
+            }
+        }
+        None
+    };
+    let mut found = None;
+    let app_dirs: Vec<PathBuf> = data_dirs()
+        .iter()
+        .map(|d| d.join("applications"))
+        .collect();
+    'outer: for dir in &app_dirs {
+        for candidate in [app_id.to_string(), format!("{app_id}.desktop")] {
+            let path = dir.join(&candidate);
+            if path.is_file()
+                && let Some(name) = parse_name(&path)
+            {
+                found = Some(name);
+                break 'outer;
+            }
+        }
+    }
+    if found.is_none() {
+        'scan: for dir in &app_dirs {
+            let Ok(read) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let mut paths: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                if path.extension().is_some_and(|e| e == "desktop")
+                    && let Some((_, Some(wm))) = parse_desktop_file(&path)
+                    && wm.eq_ignore_ascii_case(app_id)
+                    && let Some(name) = parse_name(&path)
+                {
+                    found = Some(name);
+                    break 'scan;
+                }
+            }
+        }
+    }
+    cache
+        .lock()
+        .unwrap()
+        .insert(app_id.to_string(), found.clone());
+    found
+}
+
 /// Resolves the icon name/path for an app id via desktop files.
 fn desktop_icon_name(app_id: &str) -> Option<String> {
     if app_id.is_empty() {
