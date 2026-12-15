@@ -525,11 +525,6 @@ pub struct Kitwm {
     pub genie_minimized: Vec<MinimizedGenie>,
     /// Whole-frame close snapshots (windowsOut texture), captured once.
     pub closing_snapshots: Vec<(Window, copland::vulkan::VulkanTexture)>,
-    /// Sharp (unblurred) outer-size backdrop crops for closing
-    /// windows, re-blurred at the shrinking dest size per frame
-    /// (live pre-blur, Hyprland windowsOut semantics). Present only
-    /// when the live-elements capture path produced one.
-    pub closing_backdrops: Vec<(Window, copland::vulkan::VulkanTexture)>,
     /// Compiled keyboard bindings.
     pub keymap: crate::bindings::Keymap,
     /// Running IPC server.
@@ -931,7 +926,6 @@ impl Kitwm {
             genie: None,
             genie_minimized: Vec::new(),
             closing_snapshots: Vec::new(),
-            closing_backdrops: Vec::new(),
             settings,
             ipc,
             session_lock_state,
@@ -3865,7 +3859,6 @@ impl Kitwm {
     /// Finishes a closing animation: drops the ghost client for real.
     pub fn finish_closing(&mut self, window: &Window) {
         self.closing_snapshots.retain(|(w, _)| w != window);
-        self.closing_backdrops.retain(|(w, _)| w != window);
         for view in &mut self.views {
             if let Some(cid) = view
                 .clients

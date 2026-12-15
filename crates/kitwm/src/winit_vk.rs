@@ -304,6 +304,10 @@ impl VulkanNested {
             copland::vulkan::ProgramType::Open,
             crate::scene::LAYER_MASK_FRAGMENT,
         );
+        let _ = renderer.animation_program(
+            copland::vulkan::ProgramType::Resize,
+            crate::genie::SHADOW_BLUR_FRAGMENT,
+        );
         let wsi = VulkanWsi::new(
             context.clone(),
             handle,

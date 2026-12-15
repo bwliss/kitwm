@@ -723,6 +723,10 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
         copland::vulkan::ProgramType::Open,
         crate::scene::LAYER_MASK_FRAGMENT,
     );
+    let _ = renderer.animation_program(
+        copland::vulkan::ProgramType::Resize,
+        crate::genie::SHADOW_BLUR_FRAGMENT,
+    );
     let size: Size<i32, Buffer> = (width as i32, height as i32).into();
     // HDR10 output: probe a 10-bit target and 10-bit GBM scanout. Any
     // failure falls back to the ordinary 8-bit sRGB path before the

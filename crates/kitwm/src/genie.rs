@@ -378,6 +378,50 @@ pub fn restore(state: &mut Kitwm, window: &Window, icon: Option<Rectangle<i32, L
     });
 }
 
+/// Prewarp-space mesh that pulls the live screen blur back into the
+/// snapshot: each prewarp vertex samples the blurred screen texture at the
+/// screen position the forward genie mesh will later place it at. The
+/// final mono mesh then shows realtime screen-space glass behind the sheet.
+fn backdrop_pullback_vertices(
+    grid: &[[f32; 2]],
+    segs: usize,
+    bbox: Rectangle<i32, Logical>,
+    destination: Rectangle<i32, Physical>,
+    source_rect: Rectangle<i32, Physical>,
+) -> Vec<copland::vulkan::MeshGpuVertex> {
+    let stride = segs + 1;
+    let bw = f64::from(bbox.size.w.max(1));
+    let bh = f64::from(bbox.size.h.max(1));
+    let src_w = f64::from(source_rect.size.w.max(1));
+    let src_h = f64::from(source_rect.size.h.max(1));
+    let vertex = |index: usize| -> copland::vulkan::MeshGpuVertex {
+        let row = index / stride;
+        let col = index % stride;
+        let g = grid[index];
+        let nx = (f64::from(g[0]) - f64::from(bbox.loc.x)) / bw;
+        let ny = (f64::from(g[1]) - f64::from(bbox.loc.y)) / bh;
+        let sx = f64::from(destination.loc.x) + nx * f64::from(destination.size.w);
+        let sy = f64::from(destination.loc.y) + ny * f64::from(destination.size.h);
+        let u = ((sx - f64::from(source_rect.loc.x)) / src_w) as f32;
+        let v = ((sy - f64::from(source_rect.loc.y)) / src_h) as f32;
+        copland::vulkan::MeshGpuVertex {
+            position: [col as f32 / segs as f32, row as f32 / segs as f32],
+            uv: [u, v],
+        }
+    };
+    let mut vertices = Vec::with_capacity(segs * segs * 6);
+    for row in 0..segs {
+        for col in 0..segs {
+            let a = row * stride + col;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            vertices.extend([vertex(a), vertex(b), vertex(c), vertex(b), vertex(d), vertex(c)]);
+        }
+    }
+    vertices
+}
+
 /// Renders one window and its titlebar into a transparent offscreen texture.
 ///
 /// Capturing the output would bake the wallpaper into the rounded bar corners
@@ -389,7 +433,7 @@ fn capture_window(
     state: &Kitwm,
     animation: &Animation,
     scale: f64,
-    blur: &mut NativeBlur,
+    live_backdrop: Option<(&VulkanTexture, &[copland::vulkan::MeshGpuVertex])>,
 ) -> anyhow::Result<VulkanTexture> {
     let frame_rect = animation.frame;
     let phys = |v: i32| (v as f64 * scale).round() as i32;
@@ -541,91 +585,6 @@ fn capture_window(
         None
     };
 
-    // Bake the blurred backdrop behind the window into the snapshot
-    // (frozen for the flight) so the genie carries its glass with it
-    // instead of showing the sharp scene through transparent corners
-    // and a translucent titlebar background. Realtime blur resumes
-    // on the live window when it lands.
-    let backdrop: Option<(
-        VulkanTexture,
-        Rectangle<i32, Physical>,
-        Size<i32, Physical>,
-    )> = if state.settings.effects.blur_enabled {
-            let game = state
-                .views
-                .iter()
-                .flat_map(|view| view.clients.iter())
-                .find(|client| client.window == animation.window)
-                .is_some_and(|client| client.game_mode_active());
-            if game {
-                None
-            } else {
-                let outer_phys = Rectangle::new(
-                    Point::<i32, Physical>::from((
-                        phys(frame_rect.loc.x),
-                        phys(frame_rect.loc.y),
-                    )),
-                    Size::<i32, Physical>::from((
-                        phys(frame_rect.size.w),
-                        phys(frame_rect.size.h),
-                    )),
-                );
-                let target_rect = Rectangle::from_size(Size::<i32, Physical>::from((
-                    target.width as i32,
-                    target.height as i32,
-                )));
-                outer_phys
-                    .intersection(target_rect)
-                    .filter(|clamped| clamped.size.w > 0 && clamped.size.h > 0)
-                    .and_then(|clamped| {
-                        let mut capture = renderer
-                            .create_buffer(
-                                format,
-                                Size::<i32, Buffer>::from((
-                                    clamped.size.w,
-                                    clamped.size.h,
-                                )),
-                            )
-                            .ok()?;
-                        let mut target_clone = target.clone();
-                        crate::scene::capture_target_region(
-                            renderer,
-                            &mut target_clone,
-                            &capture,
-                            (clamped.loc.x, clamped.loc.y).into(),
-                        )
-                        .ok()?;
-                        let (output, _sync) = blur
-                            .render(
-                                renderer,
-                                &capture,
-                                copland::vulkan::BlurOptions {
-                                    passes: state.settings.effects.blur_passes,
-                                    offset: state.settings.effects.blur_radius,
-                                    downsample: state.settings.effects.blur_downsample,
-                                    noise: state.settings.effects.blur_noise,
-                                    noise_mono: state.settings.effects.blur_noise_mono,
-                                },
-                            )
-                            .ok()?;
-                        Some((
-                            output,
-                            Rectangle::new(
-                                (
-                                    clamped.loc.x - phys(frame_rect.loc.x),
-                                    clamped.loc.y - phys(frame_rect.loc.y),
-                                )
-                                    .into(),
-                                clamped.size,
-                            ),
-                            clamped.size,
-                        ))
-                    })
-            }
-        } else {
-            None
-        };
-
     // Shadow + border baked in: without them the flight start/end
     // pops chrome in/out against the live window.
     let shadow_element = client_facts
@@ -684,22 +643,18 @@ fn capture_window(
     frame
         .clear([0.0, 0.0, 0.0, 0.0].into(), &[full])
         .context("clearing the genie snapshot")?;
-    if let Some((backdrop, dest, src_size)) = &backdrop {
-        let source = Rectangle::<f64, Buffer>::from_size((
-            f64::from(src_size.w),
-            f64::from(src_size.h),
-        )
-            .into());
-        let _ = frame.render_texture_from_to(
-            backdrop,
-            source,
-            *dest,
-            &[full],
-            &[],
-            Transform::Normal,
-            1.0,
-        );
+    if let Some((backdrop_tex, pullback_vertices)) = live_backdrop {
         frame.set_corner_radii([0.0; 4]);
+        frame
+            .draw_mesh_texture(
+                backdrop_tex,
+                Rectangle::<i32, Physical>::from_size((render_size.w, render_size.h).into()),
+                &[full],
+                pullback_vertices.to_vec(),
+                [1.0, 1.0],
+                1.0,
+            )
+            .context("drawing the live genie backdrop")?;
     }
     frame.set_content_alpha(live_alpha);
     if let Some(element) = &shadow_element {
@@ -841,64 +796,171 @@ fn wait_frame(renderer: &mut NativeRenderer, sync: &smithay::backend::renderer::
 /// screen rect it must be drawn at. This is the shape copy the sheet
 /// itself uses, so the shadow follows the fold instead of staying a
 /// rectangle behind it.
+/// Separable Gaussian kernel for the genie shadow (horizontal or vertical
+/// pass). Covers ±4σ with 33 bilinear taps, matching the analytic GPU
+/// shadow's sigma so the folded sheet's shadow has the same softness and
+/// intensity as every other window shadow.
+pub const SHADOW_BLUR_FRAGMENT: &str = r#"
+precision mediump float;
+uniform sampler2D clarion_tex;
+uniform vec2 tap_step;
+uniform vec4 shadow_color;
+uniform float alpha;
+uniform float finalize;
+void main() {
+    vec2 uv = clarion_v_coords;
+    float sum = 0.0;
+    float total = 0.0;
+    for (int i = -16; i <= 16; i++) {
+        float t = float(i) * 0.25;
+        float w = exp(-0.5 * t * t);
+        sum += texture2D(clarion_tex, uv + tap_step * float(i)).a * w;
+        total += w;
+    }
+    float coverage = sum / total;
+    if (finalize > 0.5) {
+        vec3 lit = shadow_color.rgb * (coverage * alpha);
+        gl_FragColor = vec4(lit, coverage * alpha);
+    } else {
+        gl_FragColor = vec4(0.0, 0.0, 0.0, coverage);
+    }
+}
+"#;
+
+#[allow(clippy::too_many_arguments)]
+fn gaussian_shadow_pass(
+    renderer: &mut NativeRenderer,
+    program: &std::sync::Arc<copland::vulkan::Program>,
+    source: &VulkanTexture,
+    format: Fourcc,
+    width: i32,
+    height: i32,
+    sigma: f32,
+    finalize: bool,
+    color: [f32; 3],
+    alpha: f32,
+) -> Option<VulkanTexture> {
+    use smithay::backend::renderer::Frame as _;
+    let buffer_size: Size<i32, Buffer> = Size::from((width.max(1), height.max(1)));
+    let mut output = renderer.create_buffer(format, buffer_size).ok()?;
+    let render_size: Size<i32, Physical> = Size::from((width.max(1), height.max(1)));
+    {
+        let mut fb = renderer.bind(&mut output).ok()?;
+        let deadline = Instant::now() + Duration::from_millis(12);
+        let mut frame = loop {
+            match renderer.render(&mut fb, render_size, Transform::Normal) {
+                Ok(frame) => break frame,
+                Err(err) if err.is_busy() && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return None,
+            }
+        };
+        let full = [Rectangle::from_size(render_size)];
+        frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
+        let step = if finalize {
+            [0.0, sigma / (4.0 * render_size.h.max(1) as f32)]
+        } else {
+            [sigma / (4.0 * render_size.w.max(1) as f32), 0.0]
+        };
+        let mut textures = std::collections::HashMap::new();
+        textures.insert("clarion_tex".to_owned(), source.clone());
+        let uniforms = [
+            Uniform::new("tap_step", UniformValue::_2f(step[0], step[1])),
+            Uniform::new(
+                "shadow_color",
+                UniformValue::_4f(color[0], color[1], color[2], 1.0),
+            ),
+            Uniform::new("alpha", UniformValue::_1f(alpha)),
+            Uniform::new(
+                "finalize",
+                UniformValue::_1f(if finalize { 1.0 } else { 0.0 }),
+            ),
+        ];
+        frame
+            .draw_animation_shader(
+                program,
+                &textures,
+                &uniforms,
+                Rectangle::<f64, Buffer>::new((0.0, 0.0).into(), (1.0, 1.0).into()),
+                Rectangle::<i32, Physical>::from_size(render_size),
+                &full,
+            )
+            .ok()?;
+        let _ = frame.finish().ok()?;
+    }
+    Some(output)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_warped_shadow(
     renderer: &mut NativeRenderer,
-    blur: &mut NativeBlur,
     grid: &[[f32; 2]],
     segs: usize,
     scale: f64,
+    frame_rect: Rectangle<i32, Logical>,
+    icon: Rectangle<i32, Logical>,
     spec: &crate::decor::GpuShadowSpec,
     format: Fourcc,
     snapshot: &VulkanTexture,
 ) -> Option<(
+    std::sync::Arc<copland::vulkan::Program>,
     copland::vulkan::VulkanTexture,
     Rectangle<i32, Physical>,
-    Vec<copland::vulkan::MeshGpuVertex>,
+    f32,
+    [f32; 3],
 )> {
     use smithay::backend::renderer::Frame as _;
     let ox = f64::from(spec.offset_x) * scale;
     let oy = f64::from(spec.offset_y) * scale;
-    let pad = 2;
-    let padx = pad + ox.abs().ceil() as i32;
-    let pady = pad + oy.abs().ceil() as i32;
-    // Union of the warped vertices, rounded out and expanded for the
-    // blur support plus the drop offset.
-    let (mut x0, mut y0, mut x1, mut y1) = (
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    );
-    for v in grid {
-        x0 = x0.min(f64::from(v[0]));
-        y0 = y0.min(f64::from(v[1]));
-        x1 = x1.max(f64::from(v[0]));
-        y1 = y1.max(f64::from(v[1]));
-    }
-    let loc: Point<i32, Physical> = Point::<i32, Logical>::from((
-        x0.floor() as i32,
-        y0.floor() as i32,
-    ))
-    .to_physical_precise_round(scale);
-    let end: Point<i32, Physical> = Point::<i32, Logical>::from((
-        x1.ceil() as i32,
-        y1.ceil() as i32,
-    ))
-    .to_physical_precise_round(scale);
-    let dest = Rectangle::<i32, Physical>::new(
-        (loc.x - padx, loc.y - pady).into(),
-        (
-            (end.x - loc.x) + 2 * padx,
-            (end.y - loc.y) + 2 * pady,
-        )
-            .into(),
-    );
-    if dest.size.w <= 0 || dest.size.h <= 0 {
+    let sigma = (f64::from(spec.blur).max(0.0) * scale) as f32;
+    // Gaussian kernel covers ±4σ; pad the fixed screen-space canvas so
+    // the tail never touches an edge.
+    let support = (4.0 * sigma).ceil() as i32 + 2;
+    // Fixed canvas for the whole flight (frame ∪ dock target): the mesh
+    // never leaves that union, and a stable size keeps the blur chain
+    // cached instead of reallocating every frame.
+    let x0 = f64::from(frame_rect.loc.x.min(icon.loc.x)) * scale + ox;
+    let y0 = f64::from(frame_rect.loc.y.min(icon.loc.y)) * scale + oy;
+    let x1 = f64::from(
+        (frame_rect.loc.x + frame_rect.size.w).max(icon.loc.x + icon.size.w),
+    ) * scale
+        + ox;
+    let y1 = f64::from(
+        (frame_rect.loc.y + frame_rect.size.h).max(icon.loc.y + icon.size.h),
+    ) * scale
+        + oy;
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
         return None;
     }
-    let w = dest.size.w as f64;
-    let h = dest.size.h as f64;
+    let loc = Point::<i32, Physical>::from((
+        x0.floor() as i32 - support,
+        y0.floor() as i32 - support,
+    ));
+    let end = Point::<i32, Physical>::from((
+        x1.ceil() as i32 + support,
+        y1.ceil() as i32 + support,
+    ));
+    let dest = Rectangle::<i32, Physical>::new(
+        loc,
+        Size::from(((end.x - loc.x).max(1), (end.y - loc.y).max(1))),
+    );
+    let program = if renderer.animation_program_ready(
+        copland::vulkan::ProgramType::Resize,
+        SHADOW_BLUR_FRAGMENT,
+    ) {
+        renderer
+            .animation_program(copland::vulkan::ProgramType::Resize, SHADOW_BLUR_FRAGMENT)
+            .ok()?
+    } else {
+        let _ = renderer.animation_program(
+            copland::vulkan::ProgramType::Resize,
+            SHADOW_BLUR_FRAGMENT,
+        );
+        return None;
+    };
+    let w = f64::from(dest.size.w);
+    let h = f64::from(dest.size.h);
     let vertex = |index: usize| -> copland::vulkan::MeshGpuVertex {
         let row = index / (segs + 1);
         let col = index % (segs + 1);
@@ -921,60 +983,53 @@ fn build_warped_shadow(
             vertices.extend([vertex(a), vertex(b), vertex(c), vertex(b), vertex(d), vertex(c)]);
         }
     }
-    // Shadow-silhouette texture: the masked snapshot drawn with
-    // the shadow colour as tint, so its alpha carries the rounded
-    // silhouette through the mesh (a solid quad showed square
-    // corners past the rounded sheet).
-    let snap_size: Size<i32, Buffer> =
-        Size::from((snapshot.width as i32, snapshot.height as i32));
-    let mut shadow_tex = renderer.create_buffer(format, snap_size).ok()?;
+    // Warp the masked snapshot into the screen-space canvas; its alpha is
+    // the folded sheet's rounded silhouette.
+    let canvas_size: Size<i32, Buffer> = Size::from((dest.size.w, dest.size.h));
+    let mut warped = renderer.create_buffer(format, canvas_size).ok()?;
     {
-        let render_size: Size<i32, Physical> =
-            Size::from((snapshot.width as i32, snapshot.height as i32));
-        let mut fb = renderer.bind(&mut shadow_tex).ok()?;
-        let mut frame = renderer
-            .render(&mut fb, render_size, Transform::Normal)
-            .ok()?;
+        let render_size: Size<i32, Physical> = Size::from((dest.size.w, dest.size.h));
+        let mut fb = renderer.bind(&mut warped).ok()?;
+        let deadline = Instant::now() + Duration::from_millis(12);
+        let mut frame = loop {
+            match renderer.render(&mut fb, render_size, Transform::Normal) {
+                Ok(frame) => break frame,
+                Err(err) if err.is_busy() && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return None,
+            }
+        };
         let full = [Rectangle::from_size(render_size)];
         frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
         frame
-            .render_texture_from_to_tinted(
+            .draw_mesh_texture(
                 snapshot,
-                Rectangle::<f64, Buffer>::from_size((
-                    f64::from(snapshot.width),
-                    f64::from(snapshot.height),
-                )
-                    .into()),
-                Rectangle::from_size(render_size),
+                Rectangle::<i32, Physical>::from_size(render_size),
                 &full,
-                Transform::Normal,
+                vertices,
+                [1.0, 1.0],
                 1.0,
-                [spec.color[0], spec.color[1], spec.color[2], 1.0],
             )
             .ok()?;
         let _ = frame.finish().ok()?;
     }
-    // Soften the silhouette with the realtime blur chain (same
-    // texture rect the mesh samples, so no banding or drift):
-    // a hard-edged solid shadow read as a flat cutout in flight.
-    let shadow_tex = match blur.render(
+    // Horizontal Gaussian half at exactly the analytic shadow sigma.
+    // The vertical pass draws directly onto the target (see draw) so the
+    // shadow is quantized once like the analytic window shadow.
+    let horizontal = gaussian_shadow_pass(
         renderer,
-        &shadow_tex,
-        copland::vulkan::BlurOptions {
-            passes: 3,
-            offset: f64::from(spec.blur),
-            downsample: false,
-            noise: 0.0,
-            noise_mono: false,
-        },
-    ) {
-        Ok((output, _sync)) => output,
-        Err(err) => {
-            tracing::warn!(?err, "genie shadow blur failed; using hard silhouette");
-            shadow_tex
-        }
-    };
-    Some((shadow_tex, dest, vertices))
+        &program,
+        &warped,
+        format,
+        dest.size.w,
+        dest.size.h,
+        sigma,
+        false,
+        spec.color,
+        1.0,
+    )?;
+    Some((program, horizontal, dest, sigma, spec.color))
 }
 
 pub fn draw(
@@ -998,26 +1053,6 @@ pub fn draw(
         finalize(state, animation);
         return Ok(());
     };
-    // Live every frame: elements + realtime backdrop blur are
-    // re-rendered from the current scene, then mesh-warped. No stored
-    // snapshot; the window itself is skipped by the window draws
-    // while this runs, so the warp is the only copy on screen.
-    let snapshot = match capture_window(renderer, target, state, &animation, scale, blur) {
-        Ok(texture) => texture,
-        Err(err) => {
-            tracing::warn!("genie capture failed: {err:#}");
-            if animation.fold {
-                state.set_minimized(&animation.window, true);
-            } else {
-                state
-                    .genie_minimized
-                    .retain(|entry| entry.window != animation.window);
-                state.set_minimized(&animation.window, false);
-            }
-            return Ok(());
-        }
-    };
-
     let frame_rect = animation.frame;
     let icon = animation.icon;
     let params = Params::from_settings(&state.settings);
@@ -1105,6 +1140,64 @@ pub fn draw(
             vertices.extend([vertex(a), vertex(b), vertex(c), vertex(b), vertex(d), vertex(c)]);
         }
     }
+    // Live every frame: the backdrop is captured and blurred from the
+    // current scene at the sheet's animated screen position, then pulled
+    // back into the snapshot through the inverse mesh so the forward warp
+    // lands on live screen-space glass instead of a backdrop frozen to the
+    // window rect. The window elements themselves are re-rendered too.
+    let live_backdrop = if state.settings.effects.blur_enabled {
+        let game = state
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| client.window == animation.window)
+            .is_some_and(|client| client.game_mode_active());
+        if game {
+            None
+        } else {
+            let target_rect = Rectangle::<i32, Physical>::from_size(
+                (target.width as i32, target.height as i32).into(),
+            );
+            destination.intersection(target_rect).and_then(|rect| {
+                let blurred = crate::scene::live_blur_region(
+                    renderer,
+                    target,
+                    rect,
+                    blur,
+                    &state.settings,
+                )?;
+                let vertices =
+                    backdrop_pullback_vertices(&grid, SEGS, bbox, destination, rect);
+                Some((blurred, vertices))
+            })
+        }
+    } else {
+        None
+    };
+    let snapshot = match capture_window(
+        renderer,
+        target,
+        state,
+        &animation,
+        scale,
+        live_backdrop
+            .as_ref()
+            .map(|(texture, vertices)| (texture, vertices.as_slice())),
+    ) {
+        Ok(texture) => texture,
+        Err(err) => {
+            tracing::warn!("genie capture failed: {err:#}");
+            if animation.fold {
+                state.set_minimized(&animation.window, true);
+            } else {
+                state
+                    .genie_minimized
+                    .retain(|entry| entry.window != animation.window);
+                state.set_minimized(&animation.window, false);
+            }
+            return Ok(());
+        }
+    };
     let alpha = crate::genie_warp::tail_alpha(
         f64::from(transform.warp_progress),
         f64::from(params.tail_fade),
@@ -1124,13 +1217,32 @@ pub fn draw(
                 bbox,
             )
         });
+    // Match a resting window shadow: window opacity multiplies shadow
+    // opacity just like the draw_windows entry alpha, plus the tail fade.
+    let live_alpha = state
+        .views
+        .iter()
+        .flat_map(|view| view.clients.iter())
+        .find(|client| client.window == animation.window)
+        .map_or(1.0, |client| {
+            let focused = state.focused.as_ref() == Some(&animation.window);
+            let base = if focused {
+                state.settings.appearance.active_opacity
+            } else {
+                state.settings.appearance.inactive_opacity
+            };
+            let (_, eff_opacity, _) = crate::decor::effective_light(&state.settings, client);
+            (base * eff_opacity).clamp(0.0, 1.0)
+        });
     let shadow_alpha = genie_spec
         .as_ref()
-        .map_or(0.0, |spec| spec.opacity * alpha);
+        .map_or(0.0, |spec| spec.opacity * alpha * live_alpha);
     let warped_shadow = genie_spec.as_ref().and_then(|spec| {
         let format = smithay::backend::renderer::Texture::format(target)
             .unwrap_or(Fourcc::Abgr8888);
-        build_warped_shadow(renderer, blur, &grid, SEGS, scale, spec, format, &snapshot)
+        build_warped_shadow(
+            renderer, &grid, SEGS, scale, frame_rect, icon, spec, format, &snapshot,
+        )
     });
     let draw = (|| -> anyhow::Result<()> {
         let mut framebuffer = renderer.bind(target).context("binding the genie target")?;
@@ -1147,15 +1259,27 @@ pub fn draw(
         // The shadow is the same warped mesh carrying the masked
         // snapshot's silhouette in the shadow colour. No offscreen
         // blur, so it cannot band or drift; it folds with the sheet.
-        if let Some((solid, dest, shadow_vertices)) = &warped_shadow {
+        if let Some((program, coverage, dest, sigma, color)) = &warped_shadow {
+            let mut textures = std::collections::HashMap::new();
+            textures.insert("clarion_tex".to_owned(), coverage.clone());
+            let step = [0.0, *sigma / (4.0 * dest.size.h.max(1) as f32)];
+            let uniforms = [
+                Uniform::new("tap_step", UniformValue::_2f(step[0], step[1])),
+                Uniform::new(
+                    "shadow_color",
+                    UniformValue::_4f(color[0], color[1], color[2], 1.0),
+                ),
+                Uniform::new("alpha", UniformValue::_1f(shadow_alpha)),
+                Uniform::new("finalize", UniformValue::_1f(1.0)),
+            ];
             frame
-                .draw_mesh_texture(
-                    solid,
+                .draw_animation_shader(
+                    program,
+                    &textures,
+                    &uniforms,
+                    Rectangle::<f64, Buffer>::new((0.0, 0.0).into(), (1.0, 1.0).into()),
                     *dest,
                     &[Rectangle::from_size(dest.size)],
-                    shadow_vertices.clone(),
-                    [1.0, 1.0],
-                    shadow_alpha,
                 )
                 .context("drawing the genie shadow")?;
         }

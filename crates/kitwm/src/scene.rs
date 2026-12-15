@@ -2684,6 +2684,52 @@ fn capture_target_region_deadline(
     Ok(())
 }
 
+/// Captures a live target region and blurs it screen-space. Used by
+/// animating glass (closing ghosts, genie) so the backdrop under a moving
+/// or folding sheet tracks the real scene instead of a start-frame crop.
+pub(crate) fn live_blur_region(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    rect: Rectangle<i32, Physical>,
+    blur: &mut copland::vulkan::NativeBlur,
+    settings: &crate::settings::Settings,
+) -> Option<copland::vulkan::VulkanTexture> {
+    if rect.size.w <= 0 || rect.size.h <= 0 {
+        return None;
+    }
+    let format = target.format().unwrap_or(Fourcc::Abgr8888);
+    let capture_size: smithay::utils::Size<i32, Buffer> = (rect.size.w, rect.size.h).into();
+    let mut capture = renderer.create_buffer(format, capture_size).ok()?;
+    if capture_target_region_deadline(
+        renderer,
+        target,
+        &capture,
+        (rect.loc.x, rect.loc.y).into(),
+        std::time::Duration::from_millis(2),
+    )
+    .is_err()
+    {
+        return None;
+    }
+    let options = copland::vulkan::BlurOptions {
+        passes: settings.effects.blur_passes,
+        offset: settings.effects.blur_radius,
+        downsample: settings.effects.blur_downsample,
+        noise: settings.effects.blur_noise,
+        noise_mono: settings.effects.blur_noise_mono,
+    };
+    match blur.render(renderer, &capture, options) {
+        Ok((output, _sync)) => {
+            renderer.recycle_offscreen(capture);
+            Some(output)
+        }
+        Err(err) => {
+            tracing::warn!(?err, "live backdrop blur failed");
+            None
+        }
+    }
+}
+
 /// Copies the full current target into a reusable snapshot texture
 /// (created/resized on demand) and returns it mutably. Xray blur
 /// samples this snapshot: callers snapshot after the bands below
@@ -5161,123 +5207,6 @@ pub fn draw_closing(
                 let content_logical = client_ref
                     .and_then(|c| c.frame.as_ref().map(|f| f.content))
                     .unwrap_or(frame_outer);
-                let backdrop_pair: Option<(
-                    (copland::vulkan::VulkanTexture, Rectangle<i32, Physical>),
-                    Option<copland::vulkan::VulkanTexture>,
-                )> = if state.settings.effects.blur_enabled {
-                    outer_phys.intersection(target_rect).and_then(|clamped| {
-                        let mut capture = renderer
-                            .create_buffer(
-                                capture_format,
-                                Size::<i32, Buffer>::from((clamped.size.w, clamped.size.h)),
-                            )
-                            .ok()?;
-                        let mut target_clone = target.clone();
-                        capture_target_region(
-                            renderer,
-                            &mut target_clone,
-                            &mut capture,
-                            (clamped.loc.x, clamped.loc.y).into(),
-                        )
-                        .ok()?;
-                        let dest = Rectangle::new(
-                            (
-                                clamped.loc.x - outer_phys.loc.x,
-                                clamped.loc.y - outer_phys.loc.y,
-                            )
-                                .into(),
-                            clamped.size,
-                        );
-                        // Sharp outer-size copy for live per-frame
-                        // re-blur at the shrinking dest size. Failure
-                        // just falls back to the baked-blur snapshot.
-                        let sharp_outer = (|| {
-                            let mut outer_tex = renderer
-                                .create_buffer(
-                                    capture_format,
-                                    Size::<i32, Buffer>::from((
-                                        outer_phys.size.w.max(1),
-                                        outer_phys.size.h.max(1),
-                                    )),
-                                )
-                                .ok()?;
-                            let render_size: smithay::utils::Size<i32, Physical> =
-                                (outer_phys.size.w.max(1), outer_phys.size.h.max(1)).into();
-                            let mut fb = renderer.bind(&mut outer_tex).ok()?;
-                            let mut frame = renderer
-                                .render(
-                                    &mut fb,
-                                    render_size,
-                                    smithay::utils::Transform::Normal,
-                                )
-                                .ok()?;
-                            let full = [Rectangle::from_size(render_size)];
-                            frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
-                            let src = Rectangle::<f64, Buffer>::from_size((
-                                f64::from(capture.width),
-                                f64::from(capture.height),
-                            )
-                            .into());
-                            frame
-                                .render_texture_from_to(
-                                    &capture,
-                                    src,
-                                    dest,
-                                    &full,
-                                    &[],
-                                    smithay::utils::Transform::Normal,
-                                    1.0,
-                                )
-                                .ok()?;
-                            let _sync = frame.finish().ok()?;
-                            Some(outer_tex)
-                        })();
-                        let options = copland::vulkan::BlurOptions {
-                            passes: state.settings.effects.blur_passes,
-                            offset: state.settings.effects.blur_radius,
-                            downsample: state.settings.effects.blur_downsample,
-                            noise: state.settings.effects.blur_noise,
-                            noise_mono: state.settings.effects.blur_noise_mono,
-                        };
-                        let (output, _sync) = blur.render(renderer, &capture, options).ok()?;
-                        renderer.recycle_offscreen(capture);
-                        Some(((output, dest), sharp_outer))
-                    })
-                } else {
-                    None
-                };
-                let (backdrop_draw, backdrop_sharp) = match backdrop_pair {
-                    Some((draw, sharp)) => (Some(draw), sharp),
-                    None => (None, None),
-                };
-                let shadow_element = client_ref
-                    .and_then(|client| client.shadow.as_ref())
-                    .and_then(|shadow| {
-                        let loc_logical: Point<i32, smithay::utils::Logical> = (
-                            content_logical.loc.x + shadow.offset.x - frame_outer.loc.x,
-                            content_logical.loc.y + shadow.offset.y - frame_outer.loc.y,
-                        )
-                            .into();
-                        let p: Point<i32, Physical> =
-                            loc_logical.to_physical_precise_round(scale);
-                        MemoryRenderBufferRenderElement::from_buffer(
-                            renderer,
-                            Point::<f64, Physical>::from((f64::from(p.x), f64::from(p.y))),
-                            &shadow.buffer,
-                            None,
-                            None,
-                            Some(Size::<i32, smithay::utils::Logical>::from((
-                                (shadow.size.w + content_logical.size.w
-                                    - shadow.built_content.w)
-                                    .max(1),
-                                (shadow.size.h + content_logical.size.h
-                                    - shadow.built_content.h)
-                                    .max(1),
-                            ))),
-                            Kind::Unspecified,
-                        )
-                        .ok()
-                    });
                 let bar_element = client_ref.and_then(|client| {
                     let frame = client.frame.as_ref()?;
                     let bar = frame.bar?;
@@ -5334,29 +5263,6 @@ pub fn draw_closing(
                     };
                     let capture_full = [Rectangle::from_size(render_size)];
                     frame.clear([0.0, 0.0, 0.0, 0.0].into(), &capture_full)?;
-                    if let Some((backdrop_tex, dest)) =
-                        backdrop_draw.as_ref().filter(|_| backdrop_sharp.is_none())
-                    {
-                        let source = Rectangle::<f64, Buffer>::from_size((
-                            f64::from(backdrop_tex.width),
-                            f64::from(backdrop_tex.height),
-                        )
-                        .into());
-                        let _ = frame.render_texture_from_to(
-                            backdrop_tex,
-                            source,
-                            *dest,
-                            &capture_full,
-                            &[],
-                            smithay::utils::Transform::Normal,
-                            1.0,
-                        );
-                    }
-                    frame.set_content_alpha(live_alpha);
-                    if let Some(element) = &shadow_element {
-                        draw_element(&mut frame, element, &capture_full, scale, None)?;
-                    }
-                    frame.set_content_alpha(1.0);
                     for element in &elements {
                         draw_element(&mut frame, element, &capture_full, scale, None)?;
                     }
@@ -5424,11 +5330,6 @@ pub fn draw_closing(
                     state
                         .closing_snapshots
                         .push((ghost.window.clone(), texture));
-                    if let Some(sharp) = backdrop_sharp {
-                        state
-                            .closing_backdrops
-                            .push((ghost.window.clone(), sharp));
-                    }
                     captured = true;
                 }
             }
@@ -5482,58 +5383,18 @@ pub fn draw_closing(
         let source = Rectangle::<f64, Buffer>::from_size(
             (f64::from(snapshot.width), f64::from(snapshot.height)).into(),
         );
-        // Live pre-blur at dest size (Hyprland windowsOut): copy the
-        // sharp backdrop scaled into a dest-size texture, blur that
-        // (constant screen-space radius while shrinking), draw it
-        // under the content snapshot at sqrt(alpha).
-        let live_blurred = (|| -> Option<copland::vulkan::VulkanTexture> {
-            let (_, sharp) = state
-                .closing_backdrops
-                .iter()
-                .find(|(window, _)| window == &ghost.window)?;
-            let format = target.format().unwrap_or(Fourcc::Abgr8888);
-            let dest_size: smithay::utils::Size<i32, Buffer> =
-                (dw.max(1), dh.max(1)).into();
-            let mut sharp_dest = renderer.create_buffer(format, dest_size).ok()?;
-            {
-                let render_size: smithay::utils::Size<i32, Physical> =
-                    (dw.max(1), dh.max(1)).into();
-                let mut fb = renderer.bind(&mut sharp_dest).ok()?;
-                let mut frame = renderer
-                    .render(&mut fb, render_size, smithay::utils::Transform::Normal)
-                    .ok()?;
-                let full = [Rectangle::from_size(render_size)];
-                frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
-                let src = Rectangle::<f64, Buffer>::from_size((
-                    f64::from(sharp.width),
-                    f64::from(sharp.height),
-                )
-                .into());
-                let dst = Rectangle::<i32, Physical>::from_size(render_size);
-                frame
-                    .render_texture_from_to(
-                        sharp,
-                        src,
-                        dst,
-                        &full,
-                        &[],
-                        smithay::utils::Transform::Normal,
-                        1.0,
-                    )
-                    .ok()?;
-                let _sync = frame.finish().ok()?;
-            }
-            let options = copland::vulkan::BlurOptions {
-                passes: state.settings.effects.blur_passes,
-                offset: state.settings.effects.blur_radius,
-                downsample: state.settings.effects.blur_downsample,
-                noise: state.settings.effects.blur_noise,
-                noise_mono: state.settings.effects.blur_noise_mono,
-            };
-            let (output, _sync) = blur.render(renderer, &sharp_dest, options).ok()?;
-            renderer.recycle_offscreen(sharp_dest);
-            Some(output)
-        })();
+        // Live screen-space backdrop for the shrinking ghost: capture
+        // the target behind the current dest rect each frame and blur it
+        // there, so the glass shows the real scene instead of a scaled
+        // crop from close-start. The content snapshot stays frozen.
+        let backdrop_rect = dest.intersection(Rectangle::from_size(size));
+        let live_blurred = if state.settings.effects.blur_enabled {
+            backdrop_rect.and_then(|rect| {
+                live_blur_region(renderer, target, rect, blur, &state.settings)
+            })
+        } else {
+            None
+        };
         let mut framebuffer = renderer.bind(target)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
         let mut frame = loop {
@@ -5545,18 +5406,18 @@ pub fn draw_closing(
                 Err(err) => return Err(err.into()),
             }
         };
+        let client_ref = state
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| client.window == ghost.window);
         let ghost_radii = {
-            let client = state
-                .views
-                .iter()
-                .flat_map(|view| view.clients.iter())
-                .find(|client| client.window == ghost.window);
-            let base = client.map_or(0, |client| {
+            let base = client_ref.map_or(0, |client| {
                 crate::decor::effective_light(&state.settings, client)
                     .0
                     .max(0)
             });
-            let attached = client.is_some_and(|client| {
+            let attached = client_ref.is_some_and(|client| {
                 client.titlebar_visible
                     && client
                         .frame
@@ -5571,8 +5432,60 @@ pub fn draw_closing(
             };
             [top, top, base, base].map(|r| r as f32 * scale as f32 * shrink as f32)
         };
-        frame.set_corner_radii(ghost_radii);
-        if let Some(blurred) = &live_blurred {
+        // Live analytic shadow at the current shrinking geometry: blurred
+        // in screen space, not baked into the frozen content snapshot.
+        if let Some(client) = client_ref {
+            let focused = state.focused.as_ref() == Some(&ghost.window);
+            if let Some(mut spec) = crate::decor::gpu_shadow_spec_rect(
+                &state.settings,
+                client,
+                focused,
+                smithay::utils::Rectangle::<i32, smithay::utils::Logical>::new(
+                    (0, 0).into(),
+                    (dest.size.w, dest.size.h).into(),
+                ),
+            ) {
+                spec.radii = ghost_radii.map(|r| r / scale as f32);
+                let (_, eff_opacity, _) = crate::decor::effective_light(&state.settings, client);
+                let base = if focused {
+                    state.settings.appearance.active_opacity
+                } else {
+                    state.settings.appearance.inactive_opacity
+                };
+                let live_alpha = (base * eff_opacity).clamp(0.0, 1.0) as f32;
+                if let Err(err) = draw_gpu_shadow(
+                    &mut frame,
+                    &spec,
+                    dest,
+                    scale,
+                    alpha * live_alpha,
+                ) {
+                    tracing::warn!(?err, "closing ghost shadow draw failed");
+                }
+            }
+        }
+        if let (Some(blurred), Some(rect)) = (&live_blurred, backdrop_rect) {
+            // Corner radii are dst-relative; when the target clips an
+            // offscreen edge, only corners still on the window keep the
+            // rounding (a clipped screen edge is a flat cut, not a corner).
+            let mut radii = ghost_radii;
+            let dest_right = dest.loc.x + dest.size.w;
+            let dest_bottom = dest.loc.y + dest.size.h;
+            let rect_right = rect.loc.x + rect.size.w;
+            let rect_bottom = rect.loc.y + rect.size.h;
+            if rect.loc.x != dest.loc.x || rect.loc.y != dest.loc.y {
+                radii[0] = 0.0;
+            }
+            if rect_right != dest_right || rect.loc.y != dest.loc.y {
+                radii[1] = 0.0;
+            }
+            if rect_right != dest_right || rect_bottom != dest_bottom {
+                radii[2] = 0.0;
+            }
+            if rect.loc.x != dest.loc.x || rect_bottom != dest_bottom {
+                radii[3] = 0.0;
+            }
+            frame.set_corner_radii(radii);
             let bsrc = Rectangle::<f64, Buffer>::from_size((
                 f64::from(blurred.width),
                 f64::from(blurred.height),
@@ -5581,13 +5494,14 @@ pub fn draw_closing(
             frame.render_texture_from_to(
                 blurred,
                 bsrc,
-                dest,
+                rect,
                 &full,
                 &[],
                 smithay::utils::Transform::Normal,
                 alpha.sqrt(),
             )?;
         }
+        frame.set_corner_radii(ghost_radii);
         frame.render_texture_from_to(
             &snapshot,
             source,
