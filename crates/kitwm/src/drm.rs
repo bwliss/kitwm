@@ -1027,6 +1027,11 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
         let mut ph_windows = 0u128;
         let mut ph_layers_top = 0u128;
         let mut ph_chrome = 0u128;
+        let mut ph_clean = 0u128;
+        let mut ph_dnd = 0u128;
+        let mut ph_cursor = 0u128;
+        let mut ph_captures = 0u128;
+        let mut ph_exports = 0u128;
         let mut did_cursor_only = false;
         if let Some(gbm) = &gbm_present {
             let next = (current + 1) % gbm.textures.len();
@@ -1327,16 +1332,26 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             crate::workspace::draw_fade(&mut renderer, &mut target, state, scale)?;
             ph_chrome = phase_tp.elapsed().as_millis();
             if let Some(clean) = &mut clean_scene {
+                let copy_tp = std::time::Instant::now();
                 if let Err(err) = copy_full_texture(&mut renderer, clean, &target) {
                     tracing::warn!(?err, "clean scene copy failed");
                 }
+                ph_clean = copy_tp.elapsed().as_millis();
             }
             } // !did_cursor_only
             if !did_cursor_only {
+            phase_tp = std::time::Instant::now();
             crate::scene::draw_dnd_icon(&mut renderer, &mut target, state, scale)?;
+            ph_dnd = phase_tp.elapsed().as_millis();
+            phase_tp = std::time::Instant::now();
             crate::cursor::draw_cursor(&mut renderer, &mut target, state, scale)?;
+            ph_cursor = phase_tp.elapsed().as_millis();
+            phase_tp = std::time::Instant::now();
             state.fulfill_captures(&mut renderer, &mut target);
+            ph_captures = phase_tp.elapsed().as_millis();
+            phase_tp = std::time::Instant::now();
             state.fulfill_exports(&mut renderer, &mut target);
+            ph_exports = phase_tp.elapsed().as_millis();
             }
         }
         let region = Rectangle::<i32, Buffer>::from_size(size);
@@ -1487,6 +1502,11 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 windows = ph_windows,
                 layers_top = ph_layers_top,
                 chrome_ghosts = ph_chrome,
+                clean_copy = ph_clean,
+                dnd = ph_dnd,
+                cursor = ph_cursor,
+                captures = ph_captures,
+                exports = ph_exports,
                 cursor_only = did_cursor_only,
                 "slow frame (drm)"
             );

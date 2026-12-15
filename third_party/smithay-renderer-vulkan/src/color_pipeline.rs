@@ -157,21 +157,76 @@ pub(super) fn half_to_f32(bits: u16) -> f32 {
 }
 
 pub(super) fn float_readback_to_packed(
-    pixels: &[u8],
+    pixels: &mut Vec<u8>,
     source: SurfaceColor,
     output: ash::vk::Format,
     input_alpha: bool,
     output_alpha: bool,
-) -> Result<Vec<u8>, ash::vk::Result> {
+) -> Result<(), ash::vk::Result> {
     use ash::vk;
+    use std::sync::LazyLock;
     if !pixels.len().is_multiple_of(8) {
         return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
     }
-    let mut result = Vec::with_capacity(pixels.len() / 2);
-    for pixel in pixels.as_chunks::<8>().0 {
-        let rgba: [f32; 4] = std::array::from_fn(|i| {
-            half_to_f32(u16::from_le_bytes([pixel[i * 2], pixel[i * 2 + 1]]))
-        });
+    static HALF_U8: LazyLock<Box<[u8; 65536]>> = LazyLock::new(|| {
+        let mut table = Box::new([0u8; 65536]);
+        for (i, value) in table.iter_mut().enumerate() {
+            let encoded = half_to_f32(i as u16).clamp(0.0, 1.0) * 255.0;
+            *value = encoded.round().clamp(0.0, 255.0) as u8;
+        }
+        table
+    });
+    let packed = matches!(
+        output,
+        vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
+    );
+    // SDR composition stores premultiplied sRGB in the scene's FP16
+    // target. Converting it to a packed SHM capture is a channel
+    // clamp/scale, not a colour-space transform; skip the per-channel
+    // decode/encode powf round trip and use a half->8-bit table.
+    if packed && source.description == ColorDescription::srgb() {
+        let lut = &*HALF_U8;
+        let count = pixels.len() / 8;
+        let ptr = pixels.as_mut_ptr();
+        for i in 0..count {
+            // SAFETY: read the 8-byte source pixel before writing its
+            // 4-byte packed result; dest <= src for every i, and for
+            // i = 0 the write lands after the read.
+            let bits = unsafe {
+                u64::from_le((ptr.add(i * 8) as *const u64).read_unaligned())
+            };
+            let r = lut[(bits & 0xffff) as usize];
+            let g = lut[((bits >> 16) & 0xffff) as usize];
+            let b = lut[((bits >> 32) & 0xffff) as usize];
+            let a = if input_alpha {
+                lut[((bits >> 48) & 0xffff) as usize]
+            } else {
+                255
+            };
+            let a = if output_alpha { a } else { 255 };
+            let word = if output == vk::Format::R8G8B8A8_UNORM {
+                u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16 | u32::from(a) << 24
+            } else {
+                u32::from(b) | u32::from(g) << 8 | u32::from(r) << 16 | u32::from(a) << 24
+            };
+            unsafe {
+                (ptr.add(i * 4) as *mut u32).write_unaligned(word.to_le());
+            }
+        }
+        pixels.truncate(count * 4);
+        return Ok(());
+    }
+    let count = pixels.len() / 8;
+    let ptr = pixels.as_mut_ptr();
+    for i in 0..count {
+        // SAFETY: same in-place packing invariant as above.
+        let bits = unsafe { u64::from_le((ptr.add(i * 8) as *const u64).read_unaligned()) };
+        let rgba = [
+            half_to_f32((bits & 0xffff) as u16),
+            half_to_f32(((bits >> 16) & 0xffff) as u16),
+            half_to_f32(((bits >> 32) & 0xffff) as u16),
+            half_to_f32(((bits >> 48) & 0xffff) as u16),
+        ];
         let alpha = if input_alpha {
             rgba[3].clamp(0.0, 1.0)
         } else {
@@ -206,9 +261,12 @@ pub(super) fn float_readback_to_packed(
             }
             _ => return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
         };
-        result.extend(word.to_le_bytes());
+        unsafe {
+            (ptr.add(i * 4) as *mut u32).write_unaligned(word.to_le());
+        }
     }
-    Ok(result)
+    pixels.truncate(count * 4);
+    Ok(())
 }
 
 #[cfg(test)]

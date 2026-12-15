@@ -284,7 +284,7 @@ pub fn draw_cursor(
             Err(err) => return Err(err).context("creating the cursor frame"),
         }
     };
-    for element in &client_elements {
+    for element in client_elements.iter().rev() {
         let smithay::backend::renderer::element::surface::WaylandSurfaceTexture::Texture(texture) =
             element.texture()
         else {

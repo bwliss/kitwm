@@ -225,6 +225,24 @@ impl From<vk::Result> for VulkanInitError {
     }
 }
 
+fn pick_host_memory_type(
+    props: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    require_cached: bool,
+) -> Option<u32> {
+    let mut required =
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    if require_cached {
+        required |= vk::MemoryPropertyFlags::HOST_CACHED;
+    }
+    (0..props.memory_type_count).find(|&i| {
+        type_bits & (1 << i) != 0
+            && props.memory_types[i as usize]
+                .property_flags
+                .contains(required)
+    })
+}
+
 /// Host-visible staging buffer with allocated device memory and byte capacity.
 pub struct StagingBuffer {
     pub buffer: vk::Buffer,
@@ -964,13 +982,9 @@ impl VulkanContext {
             let props = self
                 .instance
                 .get_physical_device_memory_properties(self.physical_device);
-            let index = match (0..props.memory_type_count).find(|i| {
-                req.memory_type_bits & (1 << i) != 0
-                    && props.memory_types[*i as usize].property_flags.contains(
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    )
-            }) {
+            let index = match pick_host_memory_type(&props, req.memory_type_bits, true)
+                .or_else(|| pick_host_memory_type(&props, req.memory_type_bits, false))
+            {
                 Some(index) => index,
                 None => {
                     device.destroy_buffer(buffer, None);
@@ -1031,13 +1045,9 @@ impl VulkanContext {
             let props = self
                 .instance
                 .get_physical_device_memory_properties(self.physical_device);
-            let index = match (0..props.memory_type_count).find(|i| {
-                req.memory_type_bits & (1 << i) != 0
-                    && props.memory_types[*i as usize].property_flags.contains(
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    )
-            }) {
+            let index = match pick_host_memory_type(&props, req.memory_type_bits, true)
+                .or_else(|| pick_host_memory_type(&props, req.memory_type_bits, false))
+            {
                 Some(index) => index,
                 None => {
                     device.destroy_buffer(buffer, None);

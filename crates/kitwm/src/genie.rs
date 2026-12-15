@@ -671,7 +671,7 @@ fn capture_window(
             .context("drawing the shadow into the genie snapshot")?;
     }
     frame.set_content_alpha(1.0);
-    for element in &elements {
+    for element in elements.iter().rev() {
         let geometry = element.geometry(scale);
         element
             .draw(

@@ -2296,6 +2296,7 @@ impl Bar {
                     };
                     (bg, opaque.len() <= 2)
                 };
+                let bg_luma = (0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2]) / 255.0;
                 for py in 0..icon_size {
                     for px in 0..icon_size {
                         let sdf = rounded_sdf(
@@ -2334,27 +2335,40 @@ impl Bar {
                             if accent[0] + accent[1] + accent[2] < 0.08 {
                                 accent = style.foreground;
                             }
-                            if style.icon_monochrome {
+                            let blend_alpha = if style.icon_monochrome {
                                 let mask = if symbolic {
-                                    src[3] / 255.0
+                                    1.0
                                 } else {
-                                    // Full-bleed art: ink is whatever
-                                    // differs from the corner color, so
-                                    // the background stays transparent
-                                    // instead of filling the whole slot.
-                                    let d = (((src[0] - bg_rgb[0]).powi(2)
-                                        + (src[1] - bg_rgb[1]).powi(2)
-                                        + (src[2] - bg_rgb[2]).powi(2))
-                                        / 3.0)
-                                        .sqrt()
+                                    let luma = (0.299 * src[0]
+                                        + 0.587 * src[1]
+                                        + 0.114 * src[2])
                                         / 255.0;
-                                    (d * 1.8).clamp(0.0, 1.0)
+                                    if bg_luma > 0.5 {
+                                        // Light tile: tint the tile itself
+                                        // and let darker logo shapes shade
+                                        // through, matching the dock's
+                                        // grayscale-then-accent pass.
+                                        (luma / bg_luma.max(0.001))
+                                            .clamp(0.0, 1.0)
+                                            .powi(2)
+                                    } else {
+                                        // Dark tile: drop the backdrop and
+                                        // keep contrasting ink as the accent
+                                        // silhouette; threshold kills tile
+                                        // gradients so no dark/outlined box
+                                        // shows around the glyph.
+                                        let d = (((src[0] - bg_rgb[0]).powi(2)
+                                            + (src[1] - bg_rgb[1]).powi(2)
+                                            + (src[2] - bg_rgb[2]).powi(2))
+                                            / 3.0)
+                                            .sqrt()
+                                            / 255.0;
+                                        let n = (d * 1.8).clamp(0.0, 1.0);
+                                        let t = ((n - 0.15) / 0.6).clamp(0.0, 1.0);
+                                        t * t * (3.0 - 2.0 * t)
+                                    }
                                 };
-                                let alpha = if symbolic {
-                                    fa * mask / (src[3] / 255.0).max(0.001)
-                                } else {
-                                    fa * mask
-                                };
+                                let alpha = fa * mask;
                                 for c in 0..3 {
                                     let contribution = accent[c] * 255.0 * alpha;
                                     let dst_v = pixels[index + c] as f32;
@@ -2363,6 +2377,7 @@ impl Bar {
                                         .round()
                                         .clamp(0.0, 255.0) as u8;
                                 }
+                                alpha
                             } else {
                                 for c in 0..3 {
                                     let contribution = src[c] * fa;
@@ -2372,10 +2387,13 @@ impl Bar {
                                         .round()
                                         .clamp(0.0, 255.0) as u8;
                                 }
-                            }
+                                fa
+                            };
                             let dst_a = pixels[index + 3] as f32;
-                            pixels[index + 3] =
-                                (fa * 255.0 + dst_a * (1.0 - fa)).round().clamp(0.0, 255.0) as u8;
+                            pixels[index + 3] = (blend_alpha * 255.0
+                                + dst_a * (1.0 - blend_alpha))
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
                         }
                     }
                 }
@@ -3139,6 +3157,108 @@ mod traffic_light_tests {
             Ok::<_, std::convert::Infallible>(vec![])
         });
         out
+    }
+
+    fn icon_test_style() -> Style {
+        let mut style = Style::default();
+        style.height = 16;
+        style.shadow = false;
+        style.icon = true;
+        style.icon_size = 8;
+        style.icon_radius = 0;
+        style.icon_monochrome = true;
+        style.padding_x = 4;
+        style.slot_icon = Align::Left;
+        style.background = [0.1, 0.1, 0.1, 1.0];
+        style.opacity = 0.5;
+        style.border_wrap = false;
+        style.outline_width = 0;
+        style.border_width = 0;
+        style.bottom_outline = false;
+        for button in &mut style.buttons {
+            button.enabled = false;
+        }
+        style.buttons[MAXIMIZE].color = [0.73, 0.78, 0.82, 1.0];
+        style
+    }
+
+    #[test]
+    fn monochrome_icon_does_not_promote_transparent_tile_to_dark_alpha() {
+        let mut rgba = vec![50u8; 8 * 8 * 4];
+        for y in 0..8 {
+            for x in 0..8 {
+                let i = (y * 8 + x) * 4;
+                rgba[i] = 50;
+                rgba[i + 1] = 50;
+                rgba[i + 2] = 50;
+                rgba[i + 3] = 255;
+            }
+        }
+        for y in 2..6 {
+            for x in 2..6 {
+                let i = (y * 8 + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[245, 245, 245, 255]);
+            }
+        }
+        let mut style = icon_test_style();
+        style.icon_size = 8;
+        let mut bar = Bar::new();
+        bar.icon = Some(Arc::new(crate::appicon::DecodedIcon { w: 8, h: 8, rgba }));
+        bar.update(&style, 40, "", "test", true, 1, false);
+        let pixels = read_bar_pixels(&mut bar);
+        let px = |x: usize, y: usize| {
+            let i = (y * 40 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        let tile = px(4, 4);
+        let bg = px(35, 4);
+        assert_eq!(tile, bg, "dark tile backdrop must stay transparent");
+        assert!(tile[3] < 200, "tile alpha leaked: {tile:?}");
+        let glyph = px(8, 8);
+        assert_eq!(glyph[3], 255, "accent glyph must be opaque: {glyph:?}");
+        assert!(
+            glyph[0] > 170 && glyph[1] > 180 && glyph[2] > 190,
+            "glyph tint is not the accent: {glyph:?}"
+        );
+    }
+
+    #[test]
+    fn monochrome_icon_tints_light_tile_and_keeps_logo_shading() {
+        let mut rgba = vec![245u8; 8 * 8 * 4];
+        for i in rgba.iter_mut().skip(3).step_by(4) {
+            *i = 255;
+        }
+        for y in 3..5 {
+            for x in 3..5 {
+                let i = (y * 8 + x) * 4;
+                rgba[i..i + 4].copy_from_slice(&[100, 60, 40, 255]);
+            }
+        }
+        let mut style = icon_test_style();
+        style.icon_size = 8;
+        let mut bar = Bar::new();
+        bar.icon = Some(Arc::new(crate::appicon::DecodedIcon { w: 8, h: 8, rgba }));
+        bar.update(&style, 40, "", "test", true, 1, false);
+        let pixels = read_bar_pixels(&mut bar);
+        let px = |x: usize, y: usize| {
+            let i = (y * 40 + x) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        let tile = px(4, 4);
+        assert_eq!(tile[3], 255, "light tile must be opaque accent: {tile:?}");
+        assert!(
+            tile[0] > 170 && tile[1] > 180 && tile[2] > 190,
+            "light tile tint is not the accent: {tile:?}"
+        );
+        let logo = px(8, 8);
+        assert!(
+            logo[3] > 5 && logo[3] < tile[3],
+            "logo shading should stay visible: {logo:?}"
+        );
+        assert!(
+            logo[0] < tile[0] && logo[1] < tile[1] && logo[2] < tile[2],
+            "logo should read darker than the tile: {logo:?} vs {tile:?}"
+        );
     }
 
     #[test]

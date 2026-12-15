@@ -179,7 +179,10 @@ fn find_python_config(explicit: Option<&std::path::Path>) -> Option<PathBuf> {
 }
 
 fn spawn(command: String) {
-    match Command::new("sh").arg("-c").arg(&command).spawn() {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(&command);
+    crate::state::reset_child_signal_mask(&mut cmd);
+    match cmd.spawn() {
         Ok(child) => tracing::info!(pid = child.id(), %command, "spawned command"),
         Err(err) => tracing::error!(%command, ?err, "failed to spawn command"),
     }

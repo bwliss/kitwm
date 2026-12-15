@@ -467,7 +467,7 @@ pub fn draw(
             .space
             .output_geometry(&entry.output)
             .map_or((0, 0).into(), |geometry| geometry.loc);
-        let elements: Vec<
+        let mut elements: Vec<
             smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
                 NativeRenderer,
             >,
@@ -479,6 +479,7 @@ pub fn draw(
             1.0,
             Kind::Unspecified,
         );
+        elements.reverse();
         surface_elements.extend(elements);
     }
     state.lock_surfaces = entries;

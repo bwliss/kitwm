@@ -247,6 +247,10 @@ pub struct Kitwm {
     /// still awaiting its fence; fulfilled by polling, never by
     /// blocking the present path.
     pub pending_shm: Option<PendingShmReadback>,
+    /// Reused CPU readback buffer for SHM screencast captures. Keeping
+    /// its capacity across frames avoids faulting in a fresh multi-MB
+    /// mapping every capture.
+    pub capture_scratch: Vec<u8>,
     /// Last successful present; capture pacing clocks from here.
     pub last_present_at: std::time::Instant,
     /// Last loop-side SHM capture readback enqueue (pacing).
@@ -856,6 +860,7 @@ impl Kitwm {
             capture_dmabuf: None,
             pending_captures: Vec::new(),
             pending_shm: None,
+            capture_scratch: Vec::new(),
             last_present_at: std::time::Instant::now(),
             last_capture_readback_at: None,
             guest_content_skip_until: None,
@@ -3205,6 +3210,7 @@ impl Kitwm {
         }
         let python = std::env::var("KIT_PYTHON").unwrap_or_else(|_| "python3".into());
         let mut command = std::process::Command::new(python);
+        reset_child_signal_mask(&mut command);
         command
             .arg(&bootstrap)
             .arg(&path)
@@ -5857,6 +5863,7 @@ impl Kitwm {
     /// `KIT_GTK_NOCSD`). Already-running apps are handled by the
     /// protocol-level forcing in `refresh_decoration_modes`.
     fn kit_spawn_env(cmd: &mut std::process::Command, _titlebars_on: bool) {
+        reset_child_signal_mask(cmd);
         // Always inject: the shim self-gates on the live flag file
         // (written on every config apply), so spawned apps follow
         // titlebar toggles without restarting either way.
@@ -7804,6 +7811,25 @@ pub struct MinimizedGenie {
     pub icon: smithay::utils::Rectangle<i32, Logical>,
 }
 
+/// Clears the blocked signal mask inherited from kitwm's calloop signalfd
+/// setup. Without this, children such as gsr-ui and gpu-screen-recorder
+/// inherit SIGINT/SIGTERM blocked and cannot be stopped by hotkey/CLI.
+pub(crate) fn reset_child_signal_mask(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: pre_exec runs between fork and exec; sigemptyset and
+    // sigprocmask are async-signal-safe and touch no Rust state.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            if libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut()) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Newest modification time of any Python file in the configuration tree.
 fn latest_python_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
     let mut newest = std::fs::metadata(path)
@@ -7948,12 +7974,14 @@ impl Kitwm {
         let Some(mut pending_shm) = self.pending_shm.take() else {
             return false;
         };
-        match pending_shm.readback.try_finish() {
-            Some(Ok(pixels)) => {
+        let mut scratch = std::mem::take(&mut self.capture_scratch);
+        let outcome = pending_shm.readback.try_finish_into(&mut scratch);
+        match outcome {
+            Some(Ok(())) => {
                 if std::env::var_os("KIT_CAPTURE_DUMP").is_some()
                     && !std::path::Path::new("/tmp/kit-capture-dump.raw").exists()
                 {
-                    let _ = std::fs::write("/tmp/kit-capture-dump.raw", &pixels);
+                    let _ = std::fs::write("/tmp/kit-capture-dump.raw", &scratch);
                 }
                 let (w, h) = (pending_shm.width, pending_shm.height);
                 for capture in pending_shm.ext {
@@ -7962,7 +7990,7 @@ impl Kitwm {
                         Some(BufferType::Shm) => {
                             let ok = write_shm_region(
                                 &buffer,
-                                &pixels,
+                                &scratch,
                                 w,
                                 Rectangle::new((0, 0).into(), (w, h).into()),
                             );
@@ -7995,7 +8023,7 @@ impl Kitwm {
                     match buffer_type(&capture.buffer) {
                         Some(BufferType::Shm) => {
                             let ok =
-                                write_shm_region(&capture.buffer, &pixels, w, capture.region);
+                                write_shm_region(&capture.buffer, &scratch, w, capture.region);
                             if ok {
                                 {
                                     use smithay::reexports::wayland_server::Resource as _;
@@ -8026,6 +8054,7 @@ impl Kitwm {
                     }
                 }
                 let _ = self.display_handle.flush_clients();
+                self.capture_scratch = scratch;
                 true
             }
             Some(Err(err)) => {
@@ -8041,6 +8070,7 @@ impl Kitwm {
                     capture.frame.failed();
                 }
                 let _ = self.display_handle.flush_clients();
+                self.capture_scratch = scratch;
                 true
             }
             None => {
@@ -8058,9 +8088,11 @@ impl Kitwm {
                         capture.frame.failed();
                     }
                     let _ = self.display_handle.flush_clients();
+                    self.capture_scratch = scratch;
                     true
                 } else {
                     self.pending_shm = Some(pending_shm);
+                    self.capture_scratch = scratch;
                     false
                 }
             }
@@ -8851,7 +8883,7 @@ impl Kitwm {
                         };
                         let full = [Rectangle::from_size(render_size)];
                         frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
-                        for element in &elements {
+                        for element in elements.iter().rev() {
                             dump_element(&mut frame, element, &full, scale);
                         }
                         let sync = frame.finish().ok()?;

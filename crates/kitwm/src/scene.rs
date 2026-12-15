@@ -549,8 +549,8 @@ fn refresh_window_chrome(
             // buffers first (decoded via the renderer), then the
             // desktop-file theme resolver (cached per app id).
             let mut just_resolved_icon = false;
-            if client.titlebar.icon.is_none() {
-                let (_, app_id) = crate::state::window_title(&client.window);
+            let (_, app_id) = crate::state::window_title(&client.window);
+            if client.titlebar.icon.is_none() || client.titlebar.icon_app_id != app_id {
                 let proto_buffers = {
                     use smithay::reexports::wayland_server::Resource as _;
                     use smithay::wayland::seat::WaylandFocus as _;
@@ -596,6 +596,9 @@ fn refresh_window_chrome(
                     client.titlebar.icon = Some(icon);
                     client.titlebar.icon_app_id = app_id.clone();
                     just_resolved_icon = true;
+                } else if client.titlebar.icon_app_id != app_id {
+                    client.titlebar.icon = None;
+                    client.titlebar.icon_app_id.clear();
                 }
             }
             if !fs_pseudo_bar {
@@ -1484,6 +1487,55 @@ where
 /// texture sampled at natural alignment, corner radii measured in
 /// clip space. `natural` anchors the buffer at its natural size
 /// (offset only, cropped by the clip) instead of stretching it.
+fn remap_content_dst(
+    dst: Rectangle<i32, Physical>,
+    content: Rectangle<i32, Physical>,
+    visual: Rectangle<i32, Physical>,
+    natural: bool,
+) -> Rectangle<i32, Physical> {
+    if content.size.w <= 0
+        || content.size.h <= 0
+        || visual.size.w <= 0
+        || visual.size.h <= 0
+    {
+        return dst;
+    }
+    if natural {
+        return Rectangle::new(
+            (
+                dst.loc.x + visual.loc.x - content.loc.x,
+                dst.loc.y + visual.loc.y - content.loc.y,
+            )
+                .into(),
+            dst.size,
+        );
+    }
+    let rx = f64::from(visual.size.w) / f64::from(content.size.w);
+    let ry = f64::from(visual.size.h) / f64::from(content.size.h);
+    Rectangle::new(
+        (
+            visual.loc.x + ((dst.loc.x - content.loc.x) as f64 * rx).round() as i32,
+            visual.loc.y + ((dst.loc.y - content.loc.y) as f64 * ry).round() as i32,
+        )
+            .into(),
+        (
+            ((dst.size.w as f64 * rx).round() as i32).max(1),
+            ((dst.size.h as f64 * ry).round() as i32).max(1),
+        )
+            .into(),
+    )
+}
+
+/// Source-space rect for remapping a lagging or animating surface: the
+/// origin is the visible frame rect, matching the element's own
+/// `content - window_inset` placement so the inset is preserved.
+fn content_transform_source(
+    content_phys: Rectangle<i32, Physical>,
+    buffer_geo: Size<i32, Physical>,
+) -> Rectangle<i32, Physical> {
+    Rectangle::new(content_phys.loc, buffer_geo)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_content_element(
     frame: &mut copland::vulkan::NativeFrame<'_>,
@@ -1497,33 +1549,7 @@ fn draw_content_element(
     use smithay::backend::renderer::element::Element as _;
     let mut dst = element.geometry(Scale::from(scale));
     if let Some((content, visual)) = transform {
-        if content.size.w > 0 && content.size.h > 0 && visual.size.w > 0 && visual.size.h > 0 {
-            if natural {
-                dst = Rectangle::new(
-                    (
-                        dst.loc.x + visual.loc.x - content.loc.x,
-                        dst.loc.y + visual.loc.y - content.loc.y,
-                    )
-                        .into(),
-                    dst.size,
-                );
-            } else {
-                let rx = f64::from(visual.size.w) / f64::from(content.size.w);
-                let ry = f64::from(visual.size.h) / f64::from(content.size.h);
-                dst = Rectangle::new(
-                    (
-                        visual.loc.x + ((dst.loc.x - content.loc.x) as f64 * rx).round() as i32,
-                        visual.loc.y + ((dst.loc.y - content.loc.y) as f64 * ry).round() as i32,
-                    )
-                        .into(),
-                    (
-                        ((dst.size.w as f64 * rx).round() as i32).max(1),
-                        ((dst.size.h as f64 * ry).round() as i32).max(1),
-                    )
-                        .into(),
-                );
-            }
-        }
+        dst = remap_content_dst(dst, content, visual, natural);
     }
     if dst.size.w <= 0 || dst.size.h <= 0 || clip.size.w <= 0 || clip.size.h <= 0 {
         return Ok(());
@@ -1721,26 +1747,33 @@ fn window_elements(
     use smithay::desktop::PopupManager;
     use smithay::wayland::seat::WaylandFocus as _;
     let Some(surface) = window.wl_surface().map(|surface| surface.into_owned()) else {
-        return (
-            window.render_elements(renderer, location, Scale::from(scale), 1.0),
-            Vec::new(),
-        );
+        // Smithay returns surface-tree elements topmost-first; the
+        // compositor iterates them in draw order (bottom-to-top).
+        let mut elements = window.render_elements(renderer, location, Scale::from(scale), 1.0);
+        elements.reverse();
+        return (elements, Vec::new());
     };
-    let popups: Vec<_> = PopupManager::popups_for_surface(&surface)
-        .flat_map(|(popup, popup_offset)| {
+    // PopupManager yields newest popup first; draw oldest-to-newest so
+    // the newest stays on top, reversing each popup's surface tree.
+    let mut popup_trees: Vec<Vec<_>> = PopupManager::popups_for_surface(&surface)
+        .map(|(popup, popup_offset)| {
             let offset = (window.geometry().loc + popup_offset - popup.geometry().loc)
                 .to_physical_precise_round(scale);
-            render_elements_from_surface_tree(
+            let mut elements = render_elements_from_surface_tree(
                 renderer,
                 popup.wl_surface(),
                 location + offset,
                 scale,
                 1.0,
                 Kind::Unspecified,
-            )
+            );
+            elements.reverse();
+            elements
         })
         .collect();
-    let content = render_elements_from_surface_tree(
+    popup_trees.reverse();
+    let popups: Vec<_> = popup_trees.into_iter().flatten().collect();
+    let mut content = render_elements_from_surface_tree(
         renderer,
         &surface,
         location,
@@ -1748,6 +1781,8 @@ fn window_elements(
         1.0,
         Kind::Unspecified,
     );
+    // Subsurfaces are above their parent in the returned vector.
+    content.reverse();
     (content, popups)
 }
 
@@ -1963,6 +1998,12 @@ pub fn draw_windows(
         if let Some(only_overlay) = DRAW_OVERLAY_ONLY.with(|c| c.get())
             && client.overlay != only_overlay
         {
+            continue;
+        }
+        // Do not draw chrome/content for a toplevel that has mapped
+        // without an initial buffer yet; a scaled titlebar/border
+        // alone reads as a stray pre-animation line.
+        if !window_has_buffer(window) {
             continue;
         }
         let is_focused = focused.as_ref() == Some(window);
@@ -2234,10 +2275,11 @@ pub fn draw_windows(
                 && content_phys.size.h > 0 =>
             {
                 Some((
-                    Rectangle::new(
-                        entry.location.to_physical_precise_round(scale),
-                        entry.buffer_geo,
-                    ),
+                    // Source origin is the visible frame rect, not the
+                    // space element (content - geometry inset): anchoring
+                    // the element at content_phys drops window_inset and
+                    // shifts Chromium/CSD buffers bottom-right.
+                    content_transform_source(content_phys, entry.buffer_geo),
                     content_phys,
                 ))
             }
@@ -2536,6 +2578,9 @@ pub fn draw_blurred_windows(
         let Some(frame) = client.frame.as_ref() else {
             continue;
         };
+        if !window_has_buffer(window) {
+            continue;
+        }
         let is_focused = focused.as_ref() == Some(window);
         let effective = crate::decor::effective(&settings, client, is_focused);
         let mut content_radii = [effective.radius.max(0) as f32; 4];
@@ -2551,8 +2596,9 @@ pub fn draw_blurred_windows(
         } else {
             settings.appearance.inactive_opacity
         } * effective.opacity;
-        let elements =
+        let mut elements =
             window.render_elements(renderer, location.to_physical(1), Scale::from(1.0), 1.0);
+        elements.reverse();
         entries.push(Entry {
             elements,
             content: frame.content,
@@ -3086,6 +3132,9 @@ pub fn draw_windows_local_blur(
         {
             continue;
         }
+        if !window_has_buffer(window) {
+            continue;
+        }
         let is_focused = focused.as_ref() == Some(window);
         let (eff_radius, eff_opacity, eff_game) =
             crate::decor::effective_light(settings, client);
@@ -3307,7 +3356,10 @@ pub fn draw_windows_local_blur(
                 && content_phys.size.w > 0
                 && content_phys.size.h > 0
             {
-                Rectangle::new(location.to_physical_precise_round(scale), buffer_geo)
+                // See draw_windows: source origin stays at the visible
+                // content rect so the element's (content - inset) origin
+                // preserves window_inset instead of dropping it.
+                content_transform_source(content_phys, buffer_geo)
             } else {
                 content_phys
             };
@@ -4166,7 +4218,7 @@ fn layer_mask_texture(
         let _ = frame.finish();
         return None;
     }
-    for element in &origin_elements {
+    for element in origin_elements.iter().rev() {
         let geometry = element.geometry(Scale::from(scale));
         // Damage is dst-relative: cover the element's own rect, not
         // the (offset) crop rect — with negative offsets the crop
@@ -4253,7 +4305,7 @@ fn mask_alpha_bbox(
         let _ = frame.finish();
         return None;
     }
-    for element in &origin_elements {
+    for element in origin_elements.iter().rev() {
         let geometry = element.geometry(Scale::from(small_scale));
         if element
             .draw(&mut frame, element.src(), geometry, &full, &[], None)
@@ -4404,13 +4456,14 @@ pub fn draw_layers(
             if geo.size.w <= 0 || geo.size.h <= 0 {
                 continue;
             }
-            let elements = layer
+            let mut elements = layer
                 .render_elements::<WaylandSurfaceRenderElement<copland::vulkan::NativeRenderer>>(
                     renderer,
                     geo.loc.to_physical_precise_round(scale),
                     Scale::from(scale),
                     1.0,
                 );
+            elements.reverse();
             if elements.is_empty() {
                 if crate::state::Kitwm::zdebug() {
                     tracing::debug!(
@@ -5169,13 +5222,14 @@ pub fn draw_closing(
                         crate::decor::effective_light(&state.settings, client);
                     (base * eff_opacity).clamp(0.0, 1.0)
                 });
-            let elements: Vec<
+            let mut elements: Vec<
                 smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
                     copland::vulkan::NativeRenderer,
                 >,
             > = ghost
                 .window
                 .render_elements(renderer, ghost.origin, Scale::from(scale), live_alpha);
+            elements.reverse();
             let mut captured = false;
             if elements.is_empty()
                 && let Some(clean_tex) = clean
@@ -5631,7 +5685,7 @@ pub(crate) fn capture_window_texture(
     };
     let full = [Rectangle::from_size(render_size)];
     frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
-    for element in &elements {
+    for element in elements.iter().rev() {
         draw_element(&mut frame, element, &full, scale, None).ok()?;
     }
     let sync = frame.finish().ok()?;
@@ -5776,7 +5830,7 @@ pub fn draw_overview(
         let Some(cell) = cell_rects.get(*i) else {
             continue;
         };
-        for element in elements {
+        for element in elements.iter().rev() {
             draw_element_scaled(
                 &mut frame,
                 element,
@@ -5972,7 +6026,7 @@ pub fn draw_im_popups(
         };
         let logical = parent.location.loc + popup.location();
         let phys: Point<i32, Physical> = logical.to_physical_precise_round(scale);
-        let elements =
+        let mut elements =
             smithay::backend::renderer::element::surface::render_elements_from_surface_tree(
                 renderer,
                 popup.wl_surface(),
@@ -5981,6 +6035,7 @@ pub fn draw_im_popups(
                 1.0,
                 Kind::Unspecified,
             );
+        elements.reverse();
         all_elements.extend(elements);
     }
     if all_elements.is_empty() {
@@ -6056,9 +6111,43 @@ pub fn draw_dnd_icon(
             Err(err) => return Err(err.into()),
         }
     };
-    for element in &elements {
+    for element in elements.iter().rev() {
         draw_element(&mut frame, element, &full, scale, None)?;
     }
     let _ = frame.finish()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lagging_geometry_transform_preserves_window_inset() {
+        let content =
+            Rectangle::<i32, Physical>::new((323, 203).into(), (801, 541).into());
+        let inset = Point::<i32, Physical>::from((16, 10));
+        let element_loc = content.loc - inset;
+        let element_size = Size::<i32, Physical>::from((834, 583));
+        let buffer_geo = Size::<i32, Physical>::from((802, 541));
+        let src = content_transform_source(content, buffer_geo);
+        assert_eq!(src.loc, content.loc);
+        let dst = remap_content_dst(
+            Rectangle::new(element_loc, element_size),
+            src,
+            content,
+            false,
+        );
+        let scale_x = dst.size.w as f64 / element_size.w as f64;
+        let scale_y = dst.size.h as f64 / element_size.h as f64;
+        let visible_x = dst.loc.x + (inset.x as f64 * scale_x).round() as i32;
+        let visible_y = dst.loc.y + (inset.y as f64 * scale_y).round() as i32;
+        assert_eq!((visible_x, visible_y), (content.loc.x, content.loc.y));
+        let right =
+            visible_x + (buffer_geo.w as f64 * scale_x).round() as i32;
+        let bottom =
+            visible_y + (buffer_geo.h as f64 * scale_y).round() as i32;
+        assert!((right - (content.loc.x + content.size.w)).abs() <= 1);
+        assert!((bottom - (content.loc.y + content.size.h)).abs() <= 1);
+    }
 }

@@ -2667,22 +2667,22 @@ fn convert_readback_pixels_typed(
     input_alpha: bool,
     output_alpha: bool,
     color: crate::color::SurfaceColor,
-    mut pixels: Vec<u8>,
-) -> Result<Vec<u8>, NativeError> {
+    pixels: &mut Vec<u8>,
+) -> Result<(), NativeError> {
     if input == vk::Format::R16G16B16A16_SFLOAT {
         if output == input {
-            return Ok(pixels);
+            return Ok(());
         }
-        return Ok(super::color::float_readback_to_packed(
-            &pixels,
+        super::color::float_readback_to_packed(
+            pixels,
             color,
             output,
             input_alpha,
             output_alpha,
-        )?);
+        )?;
+        return Ok(());
     }
-    convert_readback_pixels(&mut pixels, input, output, input_alpha, output_alpha)?;
-    Ok(pixels)
+    convert_readback_pixels(pixels, input, output, input_alpha, output_alpha)
 }
 
 impl PendingNativeReadback {
@@ -2698,8 +2698,16 @@ impl PendingNativeReadback {
             output_alpha,
             color,
         } = self;
-        let pixels = transfer.finish()?;
-        convert_readback_pixels_typed(input, output, input_alpha, output_alpha, color, pixels)
+        let mut pixels = transfer.finish()?;
+        convert_readback_pixels_typed(
+            input,
+            output,
+            input_alpha,
+            output_alpha,
+            color,
+            &mut pixels,
+        )?;
+        Ok(pixels)
     }
 
     /// Non-blocking completion check for deferred readbacks: `None`
@@ -2708,7 +2716,28 @@ impl PendingNativeReadback {
         match self.transfer.poll() {
             None => None,
             Some(Err(err)) => Some(Err(err.into())),
-            Some(Ok(pixels)) => Some(convert_readback_pixels_typed(
+            Some(Ok(mut pixels)) => Some(
+                convert_readback_pixels_typed(
+                    self.input,
+                    self.output,
+                    self.input_alpha,
+                    self.output_alpha,
+                    self.color,
+                    &mut pixels,
+                )
+                .map(|()| pixels),
+            ),
+        }
+    }
+
+    /// Non-blocking completion into a caller-owned buffer. Keeping the
+    /// buffer alive across captures avoids faulting in a fresh multi-MB
+    /// mapping on every screencast frame.
+    pub fn try_finish_into(&mut self, pixels: &mut Vec<u8>) -> Option<Result<(), NativeError>> {
+        match self.transfer.poll_into(pixels) {
+            None => None,
+            Some(Err(err)) => Some(Err(err.into())),
+            Some(Ok(())) => Some(convert_readback_pixels_typed(
                 self.input,
                 self.output,
                 self.input_alpha,

@@ -30,6 +30,21 @@ impl XwmHandler for Kitwm {
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
 
     fn map_window_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        // Fully transparent/tiny unnamed X11 helper windows (gsr-ui's
+        // cursor/monitor probes) are answer probes, not user windows:
+        // ack their configure without managing or drawing them.
+        let unnamed_tiny = {
+            let geo = surface.last_configure();
+            surface.title().is_empty()
+                && surface.class().is_empty()
+                && geo.size.w <= 64
+                && geo.size.h <= 64
+        };
+        if surface.opacity() == Some(0) || unnamed_tiny {
+            let _ = surface.set_mapped(true);
+            let _ = surface.configure(Some(surface.last_configure()));
+            return;
+        }
         let _ = surface.set_mapped(true);
         self.add_window(Window::new_x11_window(surface));
     }

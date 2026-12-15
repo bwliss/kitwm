@@ -934,11 +934,10 @@ impl Kitwm {
                     Some(Shortcut::SpawnTerminal) => {
                         let terminal =
                             std::env::var("TERMINAL").unwrap_or_else(|_| "gtk3-demo".to_string());
-                        if let Err(err) = std::process::Command::new("sh")
-                            .arg("-c")
-                            .arg(&terminal)
-                            .spawn()
-                        {
+                        let mut cmd = std::process::Command::new("sh");
+                        cmd.arg("-c").arg(&terminal);
+                        crate::state::reset_child_signal_mask(&mut cmd);
+                        if let Err(err) = cmd.spawn() {
                             tracing::error!(%terminal, ?err, "failed to spawn terminal");
                         }
                     }

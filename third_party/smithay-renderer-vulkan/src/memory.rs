@@ -139,17 +139,27 @@ impl std::fmt::Debug for PendingReadback {
 }
 
 impl PendingReadback {
+    fn prepare_buffer(dst: &mut Vec<u8>, size: usize) -> Result<(), vk::Result> {
+        dst.clear();
+        dst.try_reserve_exact(size)
+            .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+    }
+
     pub(super) fn finish(mut self) -> Result<Vec<u8>, vk::Result> {
         let mut pixels = Vec::new();
-        pixels
-            .try_reserve_exact(self.size)
-            .map_err(|_| vk::Result::ERROR_OUT_OF_HOST_MEMORY)?;
-        pixels.resize(self.size, 0);
-        self.copy_into(&mut pixels)?;
+        Self::prepare_buffer(&mut pixels, self.size)?;
+        self.copy_into_ptr(pixels.as_mut_ptr())?;
+        // SAFETY: copy_into_ptr initialized `self.size` bytes.
+        unsafe {
+            pixels.set_len(self.size);
+        }
         Ok(pixels)
     }
     fn finish_into(mut self, dst: &mut [u8]) -> Result<(), vk::Result> {
-        self.copy_into(dst)
+        if dst.len() < self.size {
+            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+        }
+        self.copy_into_ptr(dst.as_mut_ptr())
     }
 
     /// Polls completion without waiting: `None` while the transfer
@@ -161,17 +171,39 @@ impl PendingReadback {
             return None;
         }
         let mut pixels = Vec::new();
-        if pixels.try_reserve_exact(self.size).is_err() {
-            return Some(Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+        if let Err(err) = Self::prepare_buffer(&mut pixels, self.size) {
+            return Some(Err(err));
         }
-        pixels.resize(self.size, 0);
-        Some(self.copy_into(&mut pixels).map(|()| pixels))
+        if let Err(err) = self.copy_into_ptr(pixels.as_mut_ptr()) {
+            return Some(Err(err));
+        }
+        // SAFETY: copy_into_ptr initialized `self.size` bytes.
+        unsafe {
+            pixels.set_len(self.size);
+        }
+        Some(Ok(pixels))
     }
 
-    fn copy_into(&mut self, dst: &mut [u8]) -> Result<(), vk::Result> {
-        if dst.len() < self.size {
-            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+    pub(super) fn poll_into(&mut self, pixels: &mut Vec<u8>) -> Option<Result<(), vk::Result>> {
+        let copy = self.copy.as_ref()?;
+        let ready = unsafe { copy.ctx.device.get_fence_status(copy.fence) } == Ok(true);
+        if !ready {
+            return None;
         }
+        if let Err(err) = Self::prepare_buffer(pixels, self.size) {
+            return Some(Err(err));
+        }
+        if let Err(err) = self.copy_into_ptr(pixels.as_mut_ptr()) {
+            return Some(Err(err));
+        }
+        // SAFETY: copy_into_ptr initialized `self.size` bytes.
+        unsafe {
+            pixels.set_len(self.size);
+        }
+        Some(Ok(()))
+    }
+
+    fn copy_into_ptr(&mut self, dst: *mut u8) -> Result<(), vk::Result> {
         let copy = self.copy.as_mut().unwrap();
         super::wait_for_fences(&copy.ctx.device, &[copy.fence])?;
         copy.submitted = false;
@@ -184,7 +216,7 @@ impl PendingReadback {
                 vk::WHOLE_SIZE,
                 vk::MemoryMapFlags::empty(),
             )? as *const u8;
-            std::ptr::copy_nonoverlapping(pointer, dst.as_mut_ptr(), self.size);
+            std::ptr::copy_nonoverlapping(pointer, dst, self.size);
             copy.ctx.device.unmap_memory(copy.memory());
         }
         Ok(())
