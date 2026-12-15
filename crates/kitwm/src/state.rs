@@ -243,6 +243,8 @@ pub struct Kitwm {
     pub pending_shm: Option<PendingShmReadback>,
     /// Last successful present; capture pacing clocks from here.
     pub last_present_at: std::time::Instant,
+    /// Last loop-side SHM capture readback enqueue (pacing).
+    pub last_capture_readback_at: Option<std::time::Instant>,
     /// Capture-only presents are paced to this interval (the
     /// output refresh): an idle desktop with a screencast attached
     /// must not full-render back-to-back between client requests.
@@ -836,6 +838,7 @@ impl Kitwm {
             pending_captures: Vec::new(),
             pending_shm: None,
             last_present_at: std::time::Instant::now(),
+            last_capture_readback_at: None,
             present_interval: std::time::Duration::from_millis(8),
             screencopy_state,
             pending_wlr_captures: Vec::new(),
@@ -970,6 +973,61 @@ impl Kitwm {
                 None
             }
         }
+    }
+
+    /// Debug: dumps per-window surface geometry, bbox, inset and
+    /// frame rect to the path in `KIT_GEOM_DUMP` (diagnoses the
+    /// margin-model mismatches behind Chromium/Electron shift).
+    pub fn dump_window_geometries(&self) {
+        let Ok(path) = std::env::var("KIT_GEOM_DUMP") else {
+            return;
+        };
+        let mut out = String::new();
+        for view in &self.views {
+            for client in &view.clients {
+                let (title, app_id) = window_title(&client.window);
+                let g = client.window.geometry();
+                let bbox = client.window.bbox();
+                let inset = window_inset(&client.window);
+                let frame = client
+                    .frame
+                    .as_ref()
+                    .map(|f| {
+                        format!(
+                            "content={}x{}+{}+{} outer={}x{}+{}+{}",
+                            f.content.size.w,
+                            f.content.size.h,
+                            f.content.loc.x,
+                            f.content.loc.y,
+                            f.outer().size.w,
+                            f.outer().size.h,
+                            f.outer().loc.x,
+                            f.outer().loc.y
+                        )
+                    })
+                    .unwrap_or_else(|| "content=none".into());
+                out.push_str(&format!(
+                    "{} | title={:?} geo={}x{}+{}+{} bbox={}x{}+{}+{} inset={},{} {} titlebar={} overlay={} global={}\n",
+                    app_id,
+                    title,
+                    g.size.w,
+                    g.size.h,
+                    g.loc.x,
+                    g.loc.y,
+                    bbox.size.w,
+                    bbox.size.h,
+                    bbox.loc.x,
+                    bbox.loc.y,
+                    inset.x,
+                    inset.y,
+                    frame,
+                    client.titlebar_visible,
+                    client.overlay,
+                    client.global
+                ));
+            }
+        }
+        let _ = std::fs::write(path, out);
     }
 
     /// The IPC socket path, when the server is running.
@@ -4256,11 +4314,29 @@ impl Kitwm {
                             frame: crate::view::WindowFrame { bar, content },
                         });
                     } else if client.fullscreen || client.fake_fullscreen {
+                        // Fullscreen covers the whole output: exclusive
+                        // zones (shell bar) must not shrink it, matching
+                        // Hyprland/mango. Fake-fullscreen keeps the work
+                        // area so the bar stays visible.
+                        let fs_area = if client.fullscreen {
+                            kit_layout::Rect::new(
+                                f64::from(output_geo.loc.x),
+                                f64::from(output_geo.loc.y),
+                                f64::from(output_geo.size.w.max(0)),
+                                f64::from(output_geo.size.h.max(0)),
+                            )
+                        } else {
+                            area
+                        };
                         let content = smithay::utils::Rectangle::new(
-                            (area.x.round() as i32 + dx, area.y.round() as i32 + dy).into(),
                             (
-                                area.w.round().max(1.0) as i32,
-                                area.h.round().max(1.0) as i32,
+                                fs_area.x.round() as i32 + dx,
+                                fs_area.y.round() as i32 + dy,
+                            )
+                                .into(),
+                            (
+                                fs_area.w.round().max(1.0) as i32,
+                                fs_area.h.round().max(1.0) as i32,
                             )
                                 .into(),
                         );
@@ -7240,6 +7316,11 @@ pub fn open_animation_alpha(
     settings: &crate::settings::Settings,
     now: std::time::Instant,
 ) -> f32 {
+    // Game mode disables animations for the window (gsr-ui overlay
+    // and games must not fade/popin).
+    if client.noanimation || client.game_mode_active() {
+        return 1.0;
+    }
     // Hyprland fadeIn is its own leaf: separate duration/curve when set.
     // No manager handle here (helpers take client + settings + the
     // frame's single clock sample), so the manager var begun at
@@ -7409,20 +7490,14 @@ pub fn maximize_progress(
 
 #[must_use]
 pub fn window_inset(window: &Window) -> Point<i32, Logical> {
-    let g = window.geometry();
-    if g.loc.x != 0 || g.loc.y != 0 {
-        let inset = g.loc;
-        return Point::from((inset.x.clamp(-256, 256), inset.y.clamp(-256, 256)));
-    }
-    // Clients reporting (0,0) geometry but padding their buffer
-    // with shadow margins (Chromium/Electron): the visible area
-    // sits inside the buffer, so offset placement by half the
-    // buffer/geometry size delta. Without this the content draws
-    // shifted bottom-right inside the frame (frost strip top-left).
-    let bbox = window.bbox();
-    let dx = ((bbox.size.w - g.size.w).max(0) / 2).min(64);
-    let dy = ((bbox.size.h - g.size.h).max(0) / 2).min(64);
-    Point::from((dx, dy))
+    // The visible area's position inside the buffer. The frame is
+    // the visible rect (arrange configures the geometry size), so
+    // the element is placed at content - inset and the clip covers
+    // the frame exactly; applying margins on top of this doubles
+    // the offset (Electron reported geo +16+10 inside a padded
+    // buffer, and content drew shifted by the same amount).
+    let inset = window.geometry().loc;
+    Point::from((inset.x.clamp(-256, 256), inset.y.clamp(-256, 256)))
 }
 
 /// Reads a window's size constraints. Zero on an axis means unbounded.
@@ -7778,6 +7853,7 @@ impl Kitwm {
     /// then cost one readback per frame instead of a full scene
     /// render per frame. Dmabuf captures stay on the present-time
     /// batched path.
+
     pub fn service_shm_captures(
         &mut self,
         renderer: &mut copland::vulkan::NativeRenderer,
@@ -7786,6 +7862,15 @@ impl Kitwm {
         use smithay::backend::renderer::{BufferType, buffer_type};
         self.poll_pending_shm();
         if self.pending_shm.is_some() {
+            return;
+        }
+        // One capture per refresh: portal asks for the next frame as
+        // soon as `ready` lands, and an unpaced 8MiB readback loop
+        // starves present/input under OBS.
+        if self
+            .last_capture_readback_at
+            .is_some_and(|at| at.elapsed() < self.present_interval)
+        {
             return;
         }
         let mut ext_shm = Vec::new();
@@ -7821,6 +7906,7 @@ impl Kitwm {
             smithay::backend::allocator::Fourcc::Argb8888,
         ) {
             Ok(readback) => {
+                self.last_capture_readback_at = Some(std::time::Instant::now());
                 self.pending_shm = Some(PendingShmReadback {
                     readback,
                     ext: ext_shm,
@@ -7876,6 +7962,12 @@ impl Kitwm {
                                 Rectangle::new((0, 0).into(), (w, h).into()),
                             );
                             if ok {
+                                // No explicit release: for SHM the
+                                // wl_buffer IS the PipeWire pool
+                                // memory, and releasing here lets the
+                                // portal reuse it before the consumer
+                                // reads the queued frame (zeroed
+                                // buffers read as black).
                                 capture.frame.success(
                                     capture.output.current_transform(),
                                     Some(vec![Rectangle::new(
@@ -7884,7 +7976,6 @@ impl Kitwm {
                                     )]),
                                     self.start_time.elapsed(),
                                 );
-                                buffer.release();
                             } else {
                                 buffer.release();
                                 capture.frame.fail(
@@ -7921,7 +8012,6 @@ impl Kitwm {
                                     time.as_secs() as u32,
                                     time.subsec_nanos(),
                                 );
-                                capture.buffer.release();
                             } else {
                                 capture.buffer.release();
                                 capture.frame.failed();
@@ -8080,7 +8170,6 @@ impl Kitwm {
                             )]),
                             self.start_time.elapsed(),
                         );
-                        buffer.release();
                     } else {
                         buffer.release();
                         frame.fail(
@@ -8184,7 +8273,6 @@ impl Kitwm {
                             time.as_secs() as u32,
                             time.subsec_nanos(),
                         );
-                        buffer.release();
                     } else {
                         buffer.release();
                         frame.failed();
@@ -8345,7 +8433,6 @@ impl Kitwm {
                             )]),
                             self.start_time.elapsed(),
                         );
-                        buffer.release();
                     } else {
                         buffer.release();
                         frame.fail(
@@ -8386,7 +8473,6 @@ impl Kitwm {
                             time.as_secs() as u32,
                             time.subsec_nanos(),
                         );
-                        buffer.release();
                     } else {
                         buffer.release();
                         frame.failed();

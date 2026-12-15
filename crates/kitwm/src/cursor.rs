@@ -127,6 +127,16 @@ pub fn update_for_pointer_with(
         state.cursor_status = CursorImageStatus::Named(resize_icon(edges));
         return;
     }
+    // Titlebar is compositor territory: an arrow over the bar and a
+    // hand over the traffic buttons, never the app's cursor.
+    if let Some((_, _bar, button)) = state.titlebar_at(position) {
+        state.cursor_status = CursorImageStatus::Named(if button.is_some() {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        });
+        return;
+    }
     let under = under.cloned();
     if let Some((surface, image)) = state.client_cursor.as_ref() {
         if under.as_ref() == Some(surface) {

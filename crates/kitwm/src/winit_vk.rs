@@ -485,6 +485,7 @@ impl VulkanNested {
         let _ = state.anim.tick_all(std::time::Instant::now());
         state.ensure_dmabuf_global(&mut self.renderer);
         state.poll_dmabuf_imports(&mut self.renderer);
+        let _ = state.dump_window_geometries();
         if let Some(target) = self.target.as_mut() {
             state.service_shm_captures(&mut self.renderer, target);
         }

@@ -500,6 +500,7 @@ mod tests {
                         passes,
                         offset,
                         downsample: true,
+                        ..Default::default()
                     };
                     let visible = Rectangle::new((size.w / 3, size.h / 3).into(), (3, 7).into());
                     let regions = pass_regions(size, options, visible);
@@ -568,6 +569,7 @@ mod tests {
             passes: 3,
             offset: 2.,
             downsample: true,
+            ..Default::default()
         };
         let empty = pass_regions(size, options, Rectangle::default());
         assert!(empty.iter().all(Rectangle::is_empty));
