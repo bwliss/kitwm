@@ -8,6 +8,9 @@ license = "GPL-3.0-or-later"
 [lib]
 crate-type = ["cdylib"]
 
+[dependencies]
+regex = "1"
+
 # Standalone crate: built on its own, not part of the kitwm workspace.
 [workspace]
 

@@ -321,6 +321,140 @@ fn parse_key_chord(chord: &str) -> Result<(Vec<u32>, u32), String> {
 }
 
 impl Kitwm {
+    /// Returns the location compositor-side chrome hover should use. While a
+    /// locked pointer keeps the real location pinned, accumulated relative
+    /// motion updates a virtual probe clamped to the output instead.
+    #[must_use]
+    pub fn chrome_pointer_location(&self) -> Point<f64, Logical> {
+        if self.pointer_locked {
+            self.locked_pointer_probe
+                .unwrap_or(self.pointer_location)
+        } else {
+            self.pointer_location
+        }
+    }
+
+    /// Starts the locked-pointer state for `surface`, hiding the compositor
+    /// cursor and initializing the virtual hover probe at the current pointer.
+    pub fn begin_pointer_lock(
+        &mut self,
+        surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    ) {
+        let newly_locked = !self.pointer_locked;
+        if newly_locked {
+            self.locked_pointer_probe = Some(self.pointer_location);
+        }
+        self.pointer_locked = true;
+        self.locked_pointer_surface = Some(surface);
+        if newly_locked {
+            self.mark_dirty();
+        }
+    }
+
+    /// Ends the locked-pointer state and hides the virtual probe.
+    pub fn end_pointer_lock(&mut self) {
+        let was_locked =
+            self.pointer_locked || self.locked_pointer_surface.is_some() || self.locked_pointer_probe.is_some();
+        self.pointer_locked = false;
+        self.locked_pointer_surface = None;
+        self.locked_pointer_probe = None;
+        if was_locked {
+            self.mark_dirty();
+        }
+    }
+
+    /// Moves the virtual lock probe by a relative delta, clamped to output.
+    pub fn move_locked_pointer_probe(&mut self, delta: Point<f64, Logical>) -> bool {
+        let Some(output) = self.space.outputs().next() else {
+            return false;
+        };
+        let Some(geo) = self.space.output_geometry(output) else {
+            return false;
+        };
+        let bounds = geo.to_f64();
+        let mut probe = self.locked_pointer_probe.unwrap_or(self.pointer_location) + delta;
+        probe.x = probe
+            .x
+            .clamp(bounds.loc.x, (bounds.loc.x + bounds.size.w - 1.0).max(bounds.loc.x));
+        probe.y = probe
+            .y
+            .clamp(bounds.loc.y, (bounds.loc.y + bounds.size.h - 1.0).max(bounds.loc.y));
+        let changed = self.locked_pointer_probe != Some(probe);
+        self.locked_pointer_probe = Some(probe);
+        changed
+    }
+
+    /// Finds an active locked-pointer constraint, using the surface under the
+    /// pinned pointer position first and the recorded locked surface second.
+    fn active_locked_surface(
+        &self,
+    ) -> Option<(
+        smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        Point<f64, Logical>,
+    )> {
+        if let Some(under) = self.locked_pointer_under(self.pointer_location) {
+            return Some(under);
+        }
+        let surface = self.locked_pointer_surface.clone()?;
+        use smithay::reexports::wayland_server::Resource as _;
+        if !surface.is_alive() {
+            return None;
+        }
+        let pointer = self.seat.get_pointer()?;
+        let active = with_pointer_constraint(&surface, &pointer, |constraint| {
+            constraint.is_some_and(|constraint| {
+                constraint.is_active()
+                    && matches!(&*constraint, PointerConstraint::Locked(_))
+            })
+        });
+        active.then_some((surface, Point::from((0.0, 0.0))))
+    }
+
+    /// Releases a stale pointer lock if its surface is gone, hidden, no longer
+    /// focused, or its constraint was deactivated client-side.
+    fn sync_pointer_lock_state(&mut self) {
+        if !self.pointer_locked {
+            return;
+        }
+        let Some(surface) = self.locked_pointer_surface.clone() else {
+            self.end_pointer_lock();
+            return;
+        };
+        use smithay::reexports::wayland_server::Resource as _;
+        let Some(pointer) = self.seat.get_pointer() else {
+            self.end_pointer_lock();
+            return;
+        };
+        let active = surface.is_alive()
+            && with_pointer_constraint(&surface, &pointer, |constraint| {
+                constraint.is_some_and(|constraint| {
+                    constraint.is_active()
+                        && matches!(&*constraint, PointerConstraint::Locked(_))
+                })
+            });
+        let visible = self.window_for_surface(&surface).is_some_and(|window| {
+            self.focused.as_ref() == Some(&window)
+                && self.views.iter().any(|view| {
+                    view.clients.iter().any(|client| {
+                        client.window == window
+                            && !client.minimized
+                            && client.closing_since.is_none()
+                            && view.client_visible_on(client, view.active_tags)
+                    })
+                })
+        });
+        if !active || !visible {
+            if active {
+                with_pointer_constraint(&surface, &pointer, |constraint| {
+                    if let Some(constraint) = constraint {
+                        constraint.deactivate();
+                    }
+                });
+            }
+            self.end_pointer_lock();
+        }
+    }
+
     /// If the pointer is over a surface with an active locked-pointer
     /// constraint, return that surface and its origin. Locked pointers keep a
     /// fixed absolute position and report relative motion only, which XWayland
@@ -357,6 +491,7 @@ impl Kitwm {
             return;
         };
         let local = (pos - *surface_loc).to_i32_round();
+        let mut locked = false;
         with_pointer_constraint(surface, &pointer, |constraint| {
             let Some(constraint) = constraint else {
                 return;
@@ -364,9 +499,15 @@ impl Kitwm {
             if !constraint.is_active()
                 && constraint.region().is_none_or(|region| region.contains(local))
             {
+                if matches!(&*constraint, PointerConstraint::Locked(_)) {
+                    locked = true;
+                }
                 constraint.activate();
             }
         });
+        if locked {
+            self.begin_pointer_lock(surface.clone());
+        }
     }
 
     fn motion_snapshot(&self) -> MotionSnapshot {
@@ -375,7 +516,8 @@ impl Kitwm {
             focused: self.focused.clone(),
             hovered: self.hovered_window.clone(),
             cursor: self.cursor_status.clone(),
-            fs_bar_near: self.pointer_touches_fullscreen_bar(self.pointer_location),
+            fs_bar_near: self
+                .pointer_touches_fullscreen_bar(self.chrome_pointer_location()),
         }
     }
 
@@ -412,8 +554,8 @@ impl Kitwm {
     /// already current — must not force a full render.
     fn mark_dirty_for_motion(&mut self, before: &MotionSnapshot, titlebar_changed: bool) {
         let pos_changed = self.pointer_location != before.pos;
-        let fs_bar_changed =
-            before.fs_bar_near != self.pointer_touches_fullscreen_bar(self.pointer_location);
+        let fs_bar_changed = before.fs_bar_near
+            != self.pointer_touches_fullscreen_bar(self.chrome_pointer_location());
         let other_changed = self.focused != before.focused
             || self.hovered_window != before.hovered
             || self.cursor_status != before.cursor
@@ -738,6 +880,7 @@ impl Kitwm {
     }
 
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        self.sync_pointer_lock_state();
         // Pointer motion dirties the frame only when it changes
         // pixels (see `mark_dirty_for_motion` in the motion arms):
         // the unconditional dirty here forced a full-scene render
@@ -1083,11 +1226,12 @@ impl Kitwm {
                     self.mark_dirty();
                     return;
                 }
-                if let Some(under) = self.locked_pointer_under(self.pointer_location) {
-                    let serial = SERIAL_COUNTER.next_serial();
+                if let Some(under) = self.active_locked_surface() {
+                    if !self.pointer_locked {
+                        self.begin_pointer_lock(under.0.clone());
+                    }
                     let pointer = self.seat.get_pointer().unwrap();
                     self.pointer_focus_surface = Some(under.0.clone());
-                    let _ = serial;
                     pointer.relative_motion(
                         self,
                         Some(under),
@@ -1098,7 +1242,21 @@ impl Kitwm {
                         },
                     );
                     pointer.frame(self);
+                    self.move_locked_pointer_probe(raw_delta);
+                    let now_near = self
+                        .pointer_touches_fullscreen_bar(self.chrome_pointer_location());
+                    let hover_changed = if before.fs_bar_near || now_near {
+                        self.update_titlebar_hover(self.chrome_pointer_location())
+                    } else {
+                        false
+                    };
+                    if before.fs_bar_near != now_near || hover_changed {
+                        self.mark_dirty();
+                    }
                     return;
+                }
+                if self.pointer_locked {
+                    self.end_pointer_lock();
                 }
                 let mut pos = self.pointer_location + raw_delta;
                 let bounds = output_geo.to_f64();
@@ -1201,11 +1359,36 @@ impl Kitwm {
                     self.mark_dirty();
                     return;
                 }
-                if let Some(under) = self.locked_pointer_under(self.pointer_location) {
+                if let Some(under) = self.active_locked_surface() {
+                    if !self.pointer_locked {
+                        self.begin_pointer_lock(under.0.clone());
+                    }
+                    let old_probe = self.chrome_pointer_location();
+                    let delta = pos - old_probe;
                     let pointer = self.seat.get_pointer().unwrap();
                     self.pointer_focus_surface = Some(under.0.clone());
+                    if delta.x != 0.0 || delta.y != 0.0 {
+                        pointer.relative_motion(
+                            self,
+                            Some(under),
+                            &RelativeMotionEvent {
+                                delta,
+                                delta_unaccel: delta,
+                                time: event.time(),
+                            },
+                        );
+                    }
                     pointer.frame(self);
+                    self.locked_pointer_probe = Some(pos);
+                    let now_near = self
+                        .pointer_touches_fullscreen_bar(self.chrome_pointer_location());
+                    if before.fs_bar_near != now_near {
+                        self.mark_dirty();
+                    }
                     return;
+                }
+                if self.pointer_locked {
+                    self.end_pointer_lock();
                 }
                 let delta = pos - self.pointer_location;
                 self.pointer_location = pos;
@@ -1309,6 +1492,21 @@ impl Kitwm {
                 let button_state = event.state();
 
                 if self.session_locked {
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            button,
+                            state: button_state,
+                            serial,
+                            time: event.time(),
+                        },
+                    );
+                    pointer.frame(self);
+                    return;
+                }
+                if self.pointer_locked {
+                    // Locked pointer buttons belong to the capturing client,
+                    // never to titlebar/resize hit tests.
                     pointer.button(
                         self,
                         &ButtonEvent {

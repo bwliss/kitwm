@@ -645,6 +645,21 @@ pub struct RuleConfig {
     pub global: Option<bool>,
 }
 
+/// Preload rule matched against a process's executable basename.
+///
+/// The compositor writes these rules for the GTK no-CSD preload shim; a
+/// matching executable can opt out of the shim while all other processes
+/// keep it. Later matching rules override earlier ones; the default is to
+/// preload.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreloadRuleConfig {
+    /// Regular expression matched against the basename of `/proc/self/exe`.
+    pub exec: String,
+    /// Whether to inject the preload shim; `None` means true.
+    pub preload: Option<bool>,
+}
+
 /// One layer-shell rule. All specified matchers must match; the
     /// first matching rule wins. `namespace` matches case-insensitively
     /// (exact or substring), `layer` is one of
@@ -878,6 +893,8 @@ pub struct Settings {
     pub bindrs: Vec<BindingConfig>,
     /// Window rules, first match wins.
     pub rules: Vec<RuleConfig>,
+    /// Preload rules matched by executable name (regular expressions).
+    pub preload_rules: Vec<PreloadRuleConfig>,
     /// Layer-shell rules, first match wins.
     pub layer_rules: Vec<LayerRuleConfig>,
     /// Event handlers evaluated when a window changes.
@@ -1229,8 +1246,36 @@ impl Settings {
 
         self.bindings.truncate(4096);
         self.rules.truncate(4096);
+        self.preload_rules.truncate(256);
+        for rule in &mut self.preload_rules {
+            rule.exec.truncate(1024);
+        }
         self.events.truncate(4096);
         self.autostart.truncate(256);
+    }
+
+    /// Renders `preload_rules` for the GTK preload shim.
+    ///
+    /// One rule per line: `<1|0>\t<regex>`. Invalid or empty expressions are
+    /// skipped so a bad configuration cannot disable the shim for everyone.
+    #[must_use]
+    pub fn preload_rules_text(&self) -> String {
+        let mut out = String::from("# kit preload rules: <1|0>\\t<exec regex>\n");
+        for rule in &self.preload_rules {
+            let pattern = rule.exec.trim();
+            if pattern.is_empty()
+                || pattern.contains(['\n', '\r', '\t'])
+                || regex::Regex::new(pattern).is_err()
+            {
+                tracing::warn!(pattern, "ignoring invalid preload_rule expression");
+                continue;
+            }
+            let preload = rule.preload.unwrap_or(true);
+            out.push_str(if preload { "1\t" } else { "0\t" });
+            out.push_str(pattern);
+            out.push('\n');
+        }
+        out
     }
 
     /// Collects every rule matching a window's app id and title, in
@@ -1425,5 +1470,26 @@ mod event_style_tests {
         assert_eq!(settings.events[0].event, "open");
         assert_eq!(settings.events[0].style.border_width, Some(4));
         assert_eq!(settings.events[0].style.shadow_enabled, Some(false));
+    }
+
+    #[test]
+    fn preload_rules_render_in_order_and_skip_invalid_expressions() {
+        let mut settings = Settings::default();
+        settings.preload_rules.push(PreloadRuleConfig {
+            exec: "^enteauth$".into(),
+            preload: Some(false),
+        });
+        settings.preload_rules.push(PreloadRuleConfig {
+            exec: "^firefox$".into(),
+            preload: None,
+        });
+        settings.preload_rules.push(PreloadRuleConfig {
+            exec: "(".into(),
+            preload: Some(false),
+        });
+        let text = settings.preload_rules_text();
+        assert!(text.contains("0\t^enteauth$\n"));
+        assert!(text.contains("1\t^firefox$\n"));
+        assert_eq!(text.matches('\t').count(), 2);
     }
 }

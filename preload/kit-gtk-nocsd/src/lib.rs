@@ -48,7 +48,64 @@ fn enabled() -> bool {
     if !env_on {
         return false;
     }
-    titlebar_flag_on()
+    preload_allowed() && titlebar_flag_on()
+}
+
+/// Whether the user's preload rules allow injecting the shim into this
+/// process. Rules are matched against the executable basename, in order;
+/// later matches win and the default is enabled. The decision is cached
+/// once per process (configuration reloads affect newly spawned processes).
+fn preload_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        let exe = std::fs::read_link("/proc/self/exe")
+            .ok()
+            .and_then(|path| path.file_name().map(|name| name.to_os_string()))
+            .and_then(|name| name.into_string().ok())
+            .or_else(|| {
+                std::env::args_os().next().and_then(|arg| {
+                    std::path::Path::new(&arg)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+            })
+            .unwrap_or_default();
+        let rules = std::env::var_os("KIT_PRELOAD_RULES")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("XDG_RUNTIME_DIR")
+                    .map(|dir| std::path::PathBuf::from(dir).join("kit-preload-rules"))
+            });
+        let allowed = rules
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map_or(true, |text| preload_decision(&exe, &text));
+        if std::env::var_os("KIT_GTK_NOCSD_DEBUG").is_some() && !allowed {
+            eprintln!("kit-gtk-nocsd: preload disabled for exec {exe:?}");
+        }
+        allowed
+    })
+}
+
+fn preload_decision(exec_name: &str, rules: &str) -> bool {
+    let mut allowed = true;
+    for line in rules.lines() {
+        let line = line.trim_end();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((flag, pattern)) = line.split_once('\t') else {
+            continue;
+        };
+        let preload = match flag {
+            "0" => false,
+            "1" => true,
+            _ => continue,
+        };
+        if regex::Regex::new(pattern).is_ok_and(|regex| regex.is_match(exec_name)) {
+            allowed = preload;
+        }
+    }
+    allowed
 }
 
 /// Live titlebar state, written by the compositor on every config
@@ -303,13 +360,13 @@ type GetTitlebarFn2 = unsafe extern "C" fn(*mut GtkWindow) -> *mut GtkWidget;
 #[no_mangle]
 pub extern "C" fn gtk_window_present(window: *mut GtkWindow) {
     static REAL: OnceLock<Option<PresentFn>> = OnceLock::new();
-    register_window(window);
     if !enabled() {
         if let Some(f) = cached(&REAL, "gtk_window_present") {
             unsafe { f(window as *mut GtkWidget) };
         }
         return;
     }
+    register_window(window);
     ensure_square_css();
     // Strip BEFORE presenting: by present time GTK has already
     // shaped the window surface (rounded top corners baked into
@@ -478,20 +535,22 @@ unsafe extern "C" fn sync_titlebar_visibility(data: *mut c_void) -> i32 {
 /// fill. A priority-900 provider zeroes the radius; applied once
 /// per process from the present hook (main thread, display ready).
 fn ensure_square_css() {
-    static DONE: OnceLock<bool> = OnceLock::new();
-    if *DONE.get_or_init(|| false) {
+    static DONE: OnceLock<()> = OnceLock::new();
+    if DONE.get().is_some() {
         return;
     }
     type CssNewFn = unsafe extern "C" fn() -> *mut c_void;
-    type CssLoadFn = unsafe extern "C" fn(*mut c_void, *const c_char, isize);
+    // GTK3 takes a trailing GError**; GTK4 dropped it.
+    type CssLoadFn3 = unsafe extern "C" fn(*mut c_void, *const c_char, isize, *mut c_void);
+    type CssLoadFn4 = unsafe extern "C" fn(*mut c_void, *const c_char, isize);
+    type GetMajorFn = unsafe extern "C" fn() -> u32;
     type DisplayDefaultFn = unsafe extern "C" fn() -> *mut c_void;
     type AddForDisplayFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u32);
     type AddForScreenFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u32);
-    let (Some(new_provider), Some(load), Some(display_default)) = (
-        real::<CssNewFn>("gtk_css_provider_new"),
-        real::<CssLoadFn>("gtk_css_provider_load_from_data"),
-        real::<DisplayDefaultFn>("gdk_display_get_default"),
-    ) else {
+    let Some(new_provider) = real::<CssNewFn>("gtk_css_provider_new") else {
+        return;
+    };
+    let Some(display_default) = real::<DisplayDefaultFn>("gdk_display_get_default") else {
         return;
     };
     let provider = unsafe { new_provider() };
@@ -499,15 +558,36 @@ fn ensure_square_css() {
         return;
     }
     let css = b"window { border-radius: 0px; } window.csd { border-radius: 0px; }\0";
-    unsafe { load(provider, css.as_ptr() as *const c_char, -1) };
+    let gtk_major = real::<GetMajorFn>("gtk_get_major_version")
+        .map_or(4, |f| unsafe { f() });
+    if gtk_major <= 3 {
+        let Some(load) = real::<CssLoadFn3>("gtk_css_provider_load_from_data") else {
+            return;
+        };
+        unsafe {
+            load(
+                provider,
+                css.as_ptr() as *const c_char,
+                -1,
+                std::ptr::null_mut(),
+            )
+        };
+    } else {
+        let Some(load) = real::<CssLoadFn4>("gtk_css_provider_load_from_data") else {
+            return;
+        };
+        unsafe { load(provider, css.as_ptr() as *const c_char, -1) };
+    }
     let display = unsafe { display_default() };
     if display.is_null() {
         return;
     }
     // GTK4: per-display providers. GTK3: per-screen (display fn
     // also exists there, but add_provider_for_screen is the API).
-    if let Some(add) = real::<AddForDisplayFn>("gtk_style_context_add_provider_for_display") {
-        unsafe { add(display, provider, 900) };
+    if gtk_major >= 4 {
+        if let Some(add) = real::<AddForDisplayFn>("gtk_style_context_add_provider_for_display") {
+            unsafe { add(display, provider, 900) };
+        }
     } else if let Some(screen_fn) = real::<DisplayDefaultFn>("gdk_screen_get_default") {
         let screen = unsafe { screen_fn() };
         if !screen.is_null() {
@@ -518,4 +598,5 @@ fn ensure_square_css() {
             }
         }
     }
+    let _ = DONE.set(());
 }

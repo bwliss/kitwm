@@ -22,7 +22,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Serial};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::pointer_constraints::{
-    ConstraintRemove, PointerConstraintsHandler, with_pointer_constraint,
+    ConstraintRemove, PointerConstraint, PointerConstraintsHandler, with_pointer_constraint,
 };
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::data_device::{
@@ -87,12 +87,21 @@ impl PointerConstraintsHandler for Kitwm {
         let owns_focus = self
             .window_for_surface(surface)
             .is_some_and(|window| self.focused.as_ref() == Some(&window));
+        let mut locked = false;
         if self.pointer_focus_surface.as_ref() == Some(surface) || owns_focus {
             with_pointer_constraint(surface, pointer, |constraint| {
                 if let Some(constraint) = constraint {
+                    if !constraint.is_active()
+                        && matches!(&*constraint, PointerConstraint::Locked(_))
+                    {
+                        locked = true;
+                    }
                     constraint.activate();
                 }
             });
+        }
+        if locked {
+            self.begin_pointer_lock(surface.clone());
         }
     }
 
@@ -102,6 +111,7 @@ impl PointerConstraintsHandler for Kitwm {
         _pointer: &PointerHandle<Self>,
         _constraint_remove: ConstraintRemove,
     ) {
+        let was_locked = self.locked_pointer_surface.as_ref() == Some(surface);
         if let Some((hint_surface, hint)) = self.cursor_position_hint.take()
             && &hint_surface == surface
             && let Some(window) = self.window_for_surface(surface)
@@ -112,6 +122,9 @@ impl PointerConstraintsHandler for Kitwm {
                 f64::from(frame.content.loc.y) + hint.y,
             ));
             self.mark_dirty();
+        }
+        if was_locked {
+            self.end_pointer_lock();
         }
     }
 

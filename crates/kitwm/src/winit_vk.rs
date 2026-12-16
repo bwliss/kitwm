@@ -329,6 +329,12 @@ impl VulkanNested {
         })
     }
 
+    /// Registers the linux-dmabuf global on the nested renderer. Called
+    /// before XWayland starts so X11 clients get the DRI3/dmabuf path.
+    pub fn ensure_dmabuf_global(&mut self, state: &mut Kitwm) {
+        state.ensure_dmabuf_global(&mut self.renderer);
+    }
+
     /// Resizes the swapchain to match the host window.
     pub fn resize(&mut self, size: Size<i32, Physical>) -> anyhow::Result<()> {
         self.wsi

@@ -37,8 +37,10 @@ impl CompositorHandler for Kitwm {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        self.mark_dirty();
-        self.note_backdrop_commit(surface);
+        if !self.surface_commit_is_hidden_window(surface) {
+            self.mark_dirty();
+            self.note_backdrop_commit(surface);
+        }
         on_commit_buffer_handler::<Self>(surface);
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();

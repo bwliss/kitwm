@@ -96,7 +96,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!(socket = ?state.socket_name, "kitwm is ready");
     state.start_python_config();
-    state.start_xwayland(&mut event_loop);
 
     if options.drm {
         // Point children at this compositor, not the host session.

@@ -241,7 +241,7 @@ fn make_output(state: &mut Kitwm, mode: Mode) -> Output {
 
 /// Runs Kit on a DRM output until the process is stopped.
 pub fn run_drm(
-    event_loop: &mut EventLoop<Kitwm>,
+    event_loop: &mut EventLoop<'static, Kitwm>,
     state: &mut Kitwm,
 ) -> Result<(), Box<dyn std::error::Error>> {
     inner(event_loop, state).map_err(|err| {
@@ -593,7 +593,7 @@ fn wait_target_idle(
     Ok(())
 }
 
-fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result<()> {
+fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyhow::Result<()> {
     use smithay::backend::session::{Event as SessionEvent, Session as _, libseat::LibSeatSession};
 
     let path = default_drm_path();
@@ -1006,6 +1006,14 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
     let mut gbm_failures = 0u32;
     // Whether the DRM driver accepted ASYNC (immediate/tearing) flips.
     let mut async_flips = true;
+    // Register the dmabuf global before spawning XWayland: XWayland
+    // binds the Wayland globals once at startup and only enables its
+    // GPU/dmabuf (DRI3/glamor) path when linux-dmabuf is already
+    // advertised. Starting it earlier missed the global and left X11
+    // games on SHM/llvmpipe compositing.
+    let _ = renderer.poll_shader_preparation();
+    state.ensure_dmabuf_global(&mut renderer);
+    state.start_xwayland(event_loop);
     loop {
         state.flush_window_sizes(false);
         event_loop

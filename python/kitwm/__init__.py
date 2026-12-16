@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sys
 from typing import Any, Iterable
@@ -42,6 +43,7 @@ __all__ = [
     "genie",
     "maximized",
     "on",
+    "preload_rule",
     "report_error",
     "reset",
     "rule",
@@ -246,6 +248,7 @@ _CONFIG: dict[str, Any] = {
     "workspaces": {},
     "bindings": [],
     "rules": [],
+    "preload_rules": [],
     "events": [],
     "autostart": [],
 }
@@ -262,6 +265,7 @@ def reset() -> None:
         workspaces={},
         bindings=[],
         rules=[],
+        preload_rules=[],
         events=[],
         autostart=[],
     )
@@ -614,6 +618,21 @@ def rule(**values: Any) -> None:
     titlebar for that window, live on reload and on title change.
     """
     _CONFIG.setdefault("rules", []).append(values)
+
+
+def preload_rule(exec: str, preload: bool = True) -> None:
+    """Adds a preload rule matched against a process's executable basename.
+
+    ``exec`` is a regular expression matched against the basename of the
+    process executable (for example ``r"^enteauth$"``). ``preload=False``
+    disables the GTK no-CSD preload shim for matching processes; all other
+    processes keep it. Later matching rules override earlier ones.
+    """
+    pattern = str(exec)
+    re.compile(pattern)
+    _CONFIG.setdefault("preload_rules", []).append(
+        {"exec": pattern, "preload": bool(preload)}
+    )
 
 
 def bindr(mods: str, key: str, action: str, *args: Any) -> None:

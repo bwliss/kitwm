@@ -288,9 +288,10 @@ fn hover_gate_key(state: &Kitwm) -> (u64, u64) {
         *h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
         *h = h.rotate_left(5).wrapping_mul(0x0000_0100_0000_01b3);
     }
+    let chrome_pointer = state.chrome_pointer_location();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    mix(&mut h, state.pointer_location.x.to_bits());
-    mix(&mut h, state.pointer_location.y.to_bits());
+    mix(&mut h, chrome_pointer.x.to_bits());
+    mix(&mut h, chrome_pointer.y.to_bits());
     for view in &state.views {
         mix(&mut h, u64::from(view.active_tags));
         for client in &view.clients {
@@ -323,7 +324,7 @@ fn hover_gate_key(state: &Kitwm) -> (u64, u64) {
             }
         }
     }
-    (state.pointer_location.x.to_bits(), h)
+    (chrome_pointer.x.to_bits(), h)
 }
 
 /// Whether the window's surface has a committed buffer yet (its
@@ -521,7 +522,7 @@ fn refresh_window_chrome(
         skip
     });
     if !skip_hover {
-        state.update_titlebar_hover(state.pointer_location);
+        state.update_titlebar_hover(state.chrome_pointer_location());
     }
     let style = state.titlebar_style.clone();
     let fp = state.settings_fp;
@@ -2013,7 +2014,7 @@ pub fn draw_windows(
     let settings = &state.settings;
     {
         let bar_h = state.titlebar_style.height;
-        let pointer = state.pointer_location;
+        let pointer = state.chrome_pointer_location();
         for view in &mut state.views {
             for client in &mut view.clients {
                 if client.fullscreen {
@@ -3221,7 +3222,7 @@ pub fn draw_windows_local_blur(
     let settings = &state.settings;
     {
         let bar_h = state.titlebar_style.height;
-        let pointer = state.pointer_location;
+        let pointer = state.chrome_pointer_location();
         for view in &mut state.views {
             for client in &mut view.clients {
         // The genie window is drawn as a warped sheet in the window

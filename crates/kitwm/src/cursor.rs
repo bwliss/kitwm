@@ -205,7 +205,7 @@ pub fn draw_cursor(
     scale: f64,
 ) -> anyhow::Result<()> {
     let location = state.pointer_location;
-    if matches!(state.cursor_status, CursorImageStatus::Hidden) {
+    if state.pointer_locked || matches!(state.cursor_status, CursorImageStatus::Hidden) {
         return Ok(());
     }
 

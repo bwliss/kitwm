@@ -27,7 +27,7 @@ use crate::{
 
 /// Starts the nested backend, preferring Vulkan.
 pub fn init_winit(
-    event_loop: &mut EventLoop<Kitwm>,
+    event_loop: &mut EventLoop<'static, Kitwm>,
     state: &mut Kitwm,
     window_size: Option<(u32, u32)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -45,7 +45,7 @@ pub fn init_winit(
 
 /// Vulkan-owned host window: no EGL surface is created.
 fn init_vulkan(
-    event_loop: &mut EventLoop<Kitwm>,
+    event_loop: &mut EventLoop<'static, Kitwm>,
     state: &mut Kitwm,
     window_size: Option<(u32, u32)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -87,6 +87,11 @@ fn init_vulkan(
     let output = make_output(state, mode, Transform::Normal);
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
+    // Register the dmabuf global before XWayland starts so its DRI3
+    // path sees linux-dmabuf at startup (winit_vk owns the renderer).
+    vulkan.ensure_dmabuf_global(state);
+    // Nested XWayland is started at the end of init_vulkan after the
+    // event sources are installed; doing it earlier raced setup.
     event_loop
         .handle()
         .insert_source(native, move |event, _, state| match event {
@@ -173,12 +178,13 @@ fn init_vulkan(
     }
 
     tracing::info!("nested renderer: Vulkan");
+    state.start_xwayland(event_loop);
     Ok(())
 }
 
 /// Smithay's winit backend, kept for machines without hardware Vulkan.
 fn init_gles(
-    event_loop: &mut EventLoop<Kitwm>,
+    event_loop: &mut EventLoop<'static, Kitwm>,
     state: &mut Kitwm,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (mut backend, winit) = winit::init()?;
@@ -236,6 +242,7 @@ fn init_gles(
         })?;
 
     tracing::info!("nested renderer: GLES");
+    state.start_xwayland(event_loop);
     Ok(())
 }
 

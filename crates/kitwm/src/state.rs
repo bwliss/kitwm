@@ -285,6 +285,13 @@ pub struct Kitwm {
     pub focused: Option<Window>,
     /// Last pointer position in logical output coordinates.
     pub pointer_location: Point<f64, Logical>,
+    /// True while an active locked-pointer constraint owns pointer input.
+    pub pointer_locked: bool,
+    /// Surface that activated the current locked-pointer constraint.
+    pub locked_pointer_surface: Option<WlSurface>,
+    /// Virtual pointer position accumulated while locked, used for
+    /// compositor-side chrome hover (fullscreen titlebar reveal).
+    pub locked_pointer_probe: Option<Point<f64, Logical>>,
     /// What the pointer should look like right now.
     pub cursor_status: CursorImageStatus,
     /// Built-in arrow texture, imported on first use.
@@ -917,6 +924,9 @@ impl Kitwm {
             views: Vec::new(),
             focused: None,
             pointer_location: Point::from((0.0, 0.0)),
+            pointer_locked: false,
+            locked_pointer_surface: None,
+            locked_pointer_probe: None,
             cursor_status: CursorImageStatus::default_named(),
             default_cursor: None,
             cursor_theme: None,
@@ -2551,6 +2561,38 @@ impl Kitwm {
         None
     }
 
+    /// Whether a commit on `surface` belongs only to a managed window that is
+    /// currently hidden (inactive tag/special or minimized). Such commits
+    /// still update surface state and geometry but do not dirty the scene.
+    #[must_use]
+    pub fn surface_commit_is_hidden_window(&self, surface: &WlSurface) -> bool {
+        if self.workspace_transition.is_some()
+            || self.overview.is_some()
+            || self.switcher.is_some()
+        {
+            return false;
+        }
+        let Some(window) = self.window_for_surface(surface) else {
+            return false;
+        };
+        let mut found = false;
+        for view in &self.views {
+            for client in &view.clients {
+                if client.window != window {
+                    continue;
+                }
+                found = true;
+                if !client.minimized
+                    && client.closing_since.is_none()
+                    && view.client_visible_on(client, view.active_tags)
+                {
+                    return false;
+                }
+            }
+        }
+        found
+    }
+
     /// Registers an output with the space and creates its view.
     pub fn add_output(&mut self, output: Output) {
         if self.views.iter().any(|view| view.output == output) {
@@ -3677,6 +3719,19 @@ impl Kitwm {
                     content,
                 );
             }
+        }
+        // Publish preload rules for the GTK no-CSD shim. Descendants
+        // inherit the instance path through KIT_PRELOAD_RULES; the
+        // shared path covers processes started from the session
+        // environment without that variable.
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let dir = std::path::PathBuf::from(&runtime);
+            let rules = self.settings.preload_rules_text();
+            let _ = std::fs::write(dir.join("kit-preload-rules"), &rules);
+            let _ = std::fs::write(
+                dir.join(format!("kit-{}-preload-rules", std::process::id())),
+                &rules,
+            );
         }
         self.refresh_decoration_modes();
         self.arrange_views();
@@ -6657,9 +6712,11 @@ impl Kitwm {
         }
         cmd.env("KIT_GTK_NOCSD", "1");
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let flag = std::path::PathBuf::from(&runtime)
-                .join(format!("kit-{}-titlebars.enabled", std::process::id()));
+            let dir = std::path::PathBuf::from(&runtime);
+            let flag = dir.join(format!("kit-{}-titlebars.enabled", std::process::id()));
             cmd.env("KIT_TITLEBAR_FLAG", flag);
+            let rules = dir.join(format!("kit-{}-preload-rules", std::process::id()));
+            cmd.env("KIT_PRELOAD_RULES", rules);
         }
         let existing = std::env::var("LD_PRELOAD").unwrap_or_default();
         let combined = if existing.is_empty() {
