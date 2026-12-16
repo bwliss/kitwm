@@ -7,8 +7,9 @@ use smithay::{
     },
     input::{
         keyboard::{FilterResult, Keysym, KeysymHandle, keysyms as xkb},
-        pointer::{AxisFrame, ButtonEvent, GrabStartData, MotionEvent},
+        pointer::{AxisFrame, ButtonEvent, GrabStartData, MotionEvent, RelativeMotionEvent},
     },
+    wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint},
     backend::session::Session as _,
     utils::{Logical, Point, SERIAL_COUNTER},
 };
@@ -320,6 +321,54 @@ fn parse_key_chord(chord: &str) -> Result<(Vec<u32>, u32), String> {
 }
 
 impl Kitwm {
+    /// If the pointer is over a surface with an active locked-pointer
+    /// constraint, return that surface and its origin. Locked pointers keep a
+    /// fixed absolute position and report relative motion only, which XWayland
+    /// needs for captured mouse look in X11 games.
+    fn locked_pointer_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(smithay::reexports::wayland_server::protocol::wl_surface::WlSurface, Point<f64, Logical>)> {
+        let pointer = self.seat.get_pointer()?;
+        let under = self.surface_under(pos)?;
+        let locked = with_pointer_constraint(&under.0, &pointer, |constraint| {
+            constraint.is_some_and(|constraint| {
+                constraint.is_active()
+                    && matches!(&*constraint, PointerConstraint::Locked(_))
+            })
+        });
+        locked.then_some(under)
+    }
+
+    /// Activates a pointer constraint under the pointer once it enters the
+    /// constraint's region (or the whole surface when no region was given).
+    fn activate_constraint_at(
+        &mut self,
+        pos: Point<f64, Logical>,
+        hit: Option<&(
+            smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+            Point<f64, Logical>,
+        )>,
+    ) {
+        let Some((surface, surface_loc)) = hit else {
+            return;
+        };
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let local = (pos - *surface_loc).to_i32_round();
+        with_pointer_constraint(surface, &pointer, |constraint| {
+            let Some(constraint) = constraint else {
+                return;
+            };
+            if !constraint.is_active()
+                && constraint.region().is_none_or(|region| region.contains(local))
+            {
+                constraint.activate();
+            }
+        });
+    }
+
     fn motion_snapshot(&self) -> MotionSnapshot {
         MotionSnapshot {
             pos: self.pointer_location,
@@ -991,17 +1040,19 @@ impl Kitwm {
                 let before = self.motion_snapshot();
                 let output = self.space.outputs().next().unwrap();
                 let output_geo = self.space.output_geometry(output).unwrap();
-                let delta = event.delta();
-                let mut pos = self.pointer_location + delta;
-                let bounds = output_geo.to_f64();
-                pos.x = pos
-                    .x
-                    .clamp(bounds.loc.x, bounds.loc.x + bounds.size.w - 1.0);
-                pos.y = pos
-                    .y
-                    .clamp(bounds.loc.y, bounds.loc.y + bounds.size.h - 1.0);
-                self.pointer_location = pos;
+                let raw_delta = event.delta();
+                let raw_delta_unaccel = event.delta_unaccel();
                 if self.session_locked {
+                    let delta = raw_delta;
+                    let mut pos = self.pointer_location + delta;
+                    let bounds = output_geo.to_f64();
+                    pos.x = pos
+                        .x
+                        .clamp(bounds.loc.x, bounds.loc.x + bounds.size.w - 1.0);
+                    pos.y = pos
+                        .y
+                        .clamp(bounds.loc.y, bounds.loc.y + bounds.size.h - 1.0);
+                    self.pointer_location = pos;
                     let serial = SERIAL_COUNTER.next_serial();
                     let pointer = self.seat.get_pointer().unwrap();
                     let under = self
@@ -1009,6 +1060,15 @@ impl Kitwm {
                         .or_else(|| self.surface_under(pos));
                     self.pointer_focus_surface =
                         under.as_ref().map(|(surface, _)| surface.clone());
+                    pointer.relative_motion(
+                        self,
+                        under.clone(),
+                        &RelativeMotionEvent {
+                            delta: raw_delta,
+                            delta_unaccel: raw_delta_unaccel,
+                            time: event.time(),
+                        },
+                    );
                     pointer.motion(
                         self,
                         under,
@@ -1023,6 +1083,32 @@ impl Kitwm {
                     self.mark_dirty();
                     return;
                 }
+                if let Some(under) = self.locked_pointer_under(self.pointer_location) {
+                    let serial = SERIAL_COUNTER.next_serial();
+                    let pointer = self.seat.get_pointer().unwrap();
+                    self.pointer_focus_surface = Some(under.0.clone());
+                    let _ = serial;
+                    pointer.relative_motion(
+                        self,
+                        Some(under),
+                        &RelativeMotionEvent {
+                            delta: raw_delta,
+                            delta_unaccel: raw_delta_unaccel,
+                            time: event.time(),
+                        },
+                    );
+                    pointer.frame(self);
+                    return;
+                }
+                let mut pos = self.pointer_location + raw_delta;
+                let bounds = output_geo.to_f64();
+                pos.x = pos
+                    .x
+                    .clamp(bounds.loc.x, bounds.loc.x + bounds.size.w - 1.0);
+                pos.y = pos
+                    .y
+                    .clamp(bounds.loc.y, bounds.loc.y + bounds.size.h - 1.0);
+                self.pointer_location = pos;
                 if self.drag_titlebar_to(pos) {
                     self.mark_dirty();
                     return;
@@ -1060,6 +1146,7 @@ impl Kitwm {
                 self.pointer_focus_surface =
                     under.as_ref().map(|(surface, _)| surface.clone());
 
+                let relative_under = under.clone();
                 pointer.motion(
                     self,
                     under,
@@ -1069,7 +1156,17 @@ impl Kitwm {
                         time: event.time(),
                     },
                 );
+                pointer.relative_motion(
+                    self,
+                    relative_under,
+                    &RelativeMotionEvent {
+                        delta: raw_delta,
+                        delta_unaccel: raw_delta_unaccel,
+                        time: event.time(),
+                    },
+                );
                 pointer.frame(self);
+                self.activate_constraint_at(pos, hit.as_ref());
                 self.update_pointer_focus_with(pos, serial, hit.as_ref());
                 self.mark_dirty_for_motion(&before, titlebar_changed);
             }
@@ -1081,8 +1178,8 @@ impl Kitwm {
                 let output_geo = self.space.output_geometry(output).unwrap();
 
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
-                self.pointer_location = pos;
                 if self.session_locked {
+                    self.pointer_location = pos;
                     let serial = SERIAL_COUNTER.next_serial();
                     let pointer = self.seat.get_pointer().unwrap();
                     let under = self
@@ -1104,6 +1201,14 @@ impl Kitwm {
                     self.mark_dirty();
                     return;
                 }
+                if let Some(under) = self.locked_pointer_under(self.pointer_location) {
+                    let pointer = self.seat.get_pointer().unwrap();
+                    self.pointer_focus_surface = Some(under.0.clone());
+                    pointer.frame(self);
+                    return;
+                }
+                let delta = pos - self.pointer_location;
+                self.pointer_location = pos;
                 if self.drag_titlebar_to(pos) {
                     self.mark_dirty();
                     return;
@@ -1141,6 +1246,7 @@ impl Kitwm {
                 self.pointer_focus_surface =
                     under.as_ref().map(|(surface, _)| surface.clone());
 
+                let relative_under = under.clone();
                 pointer.motion(
                     self,
                     under,
@@ -1150,7 +1256,17 @@ impl Kitwm {
                         time: event.time(),
                     },
                 );
+                pointer.relative_motion(
+                    self,
+                    relative_under,
+                    &RelativeMotionEvent {
+                        delta,
+                        delta_unaccel: delta,
+                        time: event.time(),
+                    },
+                );
                 pointer.frame(self);
+                self.activate_constraint_at(pos, hit.as_ref());
                 self.update_pointer_focus_with(pos, serial, hit.as_ref());
                 self.mark_dirty_for_motion(&before, titlebar_changed);
             }

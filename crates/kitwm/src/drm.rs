@@ -1082,7 +1082,8 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 .map_or(true, |sent_at| sent_at.elapsed() >= interval);
             if callback_due {
                 last_idle_frame_send = Some(std::time::Instant::now());
-                state.send_layer_frames_paced(true);
+                let covered = state.fullscreen_opaque_cover(&output);
+                state.send_layer_frames_paced_covered(true, covered);
                 let _ = state.display_handle.flush_clients();
             }
             continue;
@@ -1145,7 +1146,8 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                     .map_or(true, |sent_at| sent_at.elapsed() >= interval);
                 if callback_due {
                     last_idle_frame_send = Some(std::time::Instant::now());
-                    state.send_layer_frames_paced(true);
+                    let covered = state.fullscreen_opaque_cover(&output);
+                    state.send_layer_frames_paced_covered(true, covered);
                     let _ = state.display_handle.flush_clients();
                 }
                 continue;
@@ -1189,7 +1191,14 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                     || state.genie.as_ref().is_some_and(|genie| genie.is_active());
                 (open_animating, animating)
             };
+            // One opaque fullscreen client covers the whole output and has
+            // finished opening/fading: everything beneath the fullscreen
+            // pass is invisible. Skipping those bands, normal windows and
+            // all backdrop glass work keeps the compositor off the GPU the
+            // game is trying to render with.
+            let fullscreen_cover = state.fullscreen_opaque_cover(&output);
             did_cursor_only = cursor_only_enabled
+                && !fullscreen_cover
                 && state.motion_pure_cursor
                 && clean_scene.is_some()
                 && state.dnd_icon.is_none()
@@ -1267,71 +1276,77 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 };
                 let _ = result;
             }
-            crate::scene::draw_layers(
-                &mut renderer,
-                &mut target,
-                state,
-                &output,
-                smithay::wayland::shell::wlr_layer::Layer::Background,
-                None,
-                &mut blur,
-            )?;
             let mut xray_wall: Option<(
                 copland::vulkan::VulkanTexture,
                 copland::vulkan::VulkanTexture,
             )> = None;
-            if blur_xray || (layer_blur && layer_xray) {
-                xray_wall = crate::scene::refresh_xray_blur(
+            if !fullscreen_cover {
+                crate::scene::draw_layers(
                     &mut renderer,
                     &mut target,
                     state,
+                    &output,
+                    smithay::wayland::shell::wlr_layer::Layer::Background,
+                    None,
                     &mut blur,
-                    crate::scene::XrayCut::BackgroundOnly,
-                );
+                )?;
+                if blur_xray || (layer_blur && layer_xray) {
+                    xray_wall = crate::scene::refresh_xray_blur(
+                        &mut renderer,
+                        &mut target,
+                        state,
+                        &mut blur,
+                        crate::scene::XrayCut::BackgroundOnly,
+                    );
+                }
+                crate::scene::draw_layers(
+                    &mut renderer,
+                    &mut target,
+                    state,
+                    &output,
+                    smithay::wayland::shell::wlr_layer::Layer::Bottom,
+                    xray_wall.as_ref(),
+                    &mut blur,
+                )?;
             }
-            crate::scene::draw_layers(
-                &mut renderer,
-                &mut target,
-                state,
-                &output,
-                smithay::wayland::shell::wlr_layer::Layer::Bottom,
-                xray_wall.as_ref(),
-                &mut blur,
-            )?;
             ph_layers_lo = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
             let present_now = std::time::Instant::now();
-            crate::scene::set_window_draw_filter(crate::scene::WindowDrawPass::Normal);
-            if state.settings.effects.blur_enabled {
-                crate::scene::draw_windows_local_blur(
-                    &mut renderer,
-                    &mut target,
-                    state,
-                    xray_wall.as_ref(),
-                    &mut blur,
-                    scale,
-                    present_now,
-                )?;
-            } else {
-                crate::scene::draw_windows(&mut renderer, &mut target, state, scale, present_now)?;
+            if !fullscreen_cover {
+                crate::scene::set_window_draw_filter(crate::scene::WindowDrawPass::Normal);
+                if state.settings.effects.blur_enabled {
+                    crate::scene::draw_windows_local_blur(
+                        &mut renderer,
+                        &mut target,
+                        state,
+                        xray_wall.as_ref(),
+                        &mut blur,
+                        scale,
+                        present_now,
+                    )?;
+                } else {
+                    crate::scene::draw_windows(&mut renderer, &mut target, state, scale, present_now)?;
+                }
+                crate::scene::set_window_draw_filter(crate::scene::WindowDrawPass::All);
             }
-            crate::scene::set_window_draw_filter(crate::scene::WindowDrawPass::All);
             ph_windows = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
             // Top-layer shell chrome (bar/dock) sits above normal
             // windows, but real fullscreen windows cover it; Overlay
             // layers (OSD/notifications/launcher panels) stay above
             // fullscreen windows.
-            crate::scene::draw_layers(
-                &mut renderer,
-                &mut target,
-                state,
-                &output,
-                smithay::wayland::shell::wlr_layer::Layer::Top,
-                xray_wall.as_ref(),
-                &mut blur,
-            )?;
-            if state.settings.effects.blur_enabled {
+            if !fullscreen_cover {
+                crate::scene::draw_layers(
+                    &mut renderer,
+                    &mut target,
+                    state,
+                    &output,
+                    smithay::wayland::shell::wlr_layer::Layer::Top,
+                    xray_wall.as_ref(),
+                    &mut blur,
+                )?;
+            }
+            if !fullscreen_cover && state.settings.effects.blur_enabled {
                 crate::scene::draw_fullscreen_windows_blur(
                     &mut renderer,
                     &mut target,
@@ -1376,7 +1391,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             )?;
             ph_layers_top = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
-            if state.settings.effects.blur_enabled {
+            if !fullscreen_cover && state.settings.effects.blur_enabled {
                 crate::scene::draw_overlay_windows_blur(
                     &mut renderer,
                     &mut target,
@@ -1668,7 +1683,11 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
         // lands on the next vblank, before the client-driven next
         // frame can be rendered and presented)
         let callback_time = state.start_time.elapsed();
+        let covered_after = state.fullscreen_opaque_cover(&output);
         for window in state.space.elements() {
+            if covered_after && !state.window_visible_under_fullscreen_cover(window) {
+                continue;
+            }
             window.send_frame(
                 &output,
                 callback_time,
@@ -1676,7 +1695,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 |_, _| Some(output.clone()),
             );
         }
-        state.send_layer_frames_paced(true);
+        state.send_layer_frames_paced_covered(true, covered_after);
         state.present_feedback(&output);
         state.needs_redraw = false;
         let _ = state.display_handle.flush_clients();

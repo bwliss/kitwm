@@ -310,6 +310,12 @@ pub struct Kitwm {
     pub pointer_focus_surface: Option<
         smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     >,
+    /// Cursor position hint from an active locked-pointer constraint, applied
+    /// when the constraint is removed.
+    pub cursor_position_hint: Option<(
+        smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        Point<f64, Logical>,
+    )>,
     /// Set whenever input, commits or state changes may alter pixels;
     /// cleared after a successful present. Frames are skipped while
     /// false and no animation/capture is pending (see `frame_needed`).
@@ -918,6 +924,7 @@ impl Kitwm {
             cursor_textures: std::collections::HashMap::new(),
             client_cursor: None,
             pointer_focus_surface: None,
+            cursor_position_hint: None,
             needs_redraw: true,
             backdrop_version: 0,
             xray_epoch_bg: 0,
@@ -1810,6 +1817,15 @@ impl Kitwm {
     /// callbacks actually fired: an empty send (no pending
     /// callbacks) must not suppress the next real one.
     pub fn send_layer_frames_paced(&self, _force: bool) -> bool {
+        self.send_layer_frames_paced_covered(_force, false)
+    }
+
+    /// Like [`Self::send_layer_frames_paced`], but when an opaque
+    /// fullscreen client covers the output, only Overlay-band layers
+    /// (which draw above fullscreen windows) receive callbacks. Hidden
+    /// shell animations then stop requesting redraws and stop competing
+    /// with the game for CPU/GPU.
+    pub fn send_layer_frames_paced_covered(&self, _force: bool, fullscreen_cover: bool) -> bool {
         let interval = self.layer_frame_interval();
         {
             let last = self.last_layer_frame_sent.lock().unwrap();
@@ -1817,7 +1833,7 @@ impl Kitwm {
                 return false;
             }
         }
-        let pending = self.send_layer_frames_reason("paced");
+        let pending = self.send_layer_frames_reason_filtered("paced", fullscreen_cover);
         if pending > 0 {
             *self.last_layer_frame_sent.lock().unwrap() = std::time::Instant::now();
         }
@@ -1832,12 +1848,23 @@ impl Kitwm {
     /// `send_layer_frames` with a caller tag for zdebug cadence logs.
     /// Returns how many root-surface frame callbacks were pending.
     pub fn send_layer_frames_reason(&self, reason: &'static str) -> usize {
+        self.send_layer_frames_reason_filtered(reason, false)
+    }
+
+    fn send_layer_frames_reason_filtered(
+        &self,
+        reason: &'static str,
+        fullscreen_cover: bool,
+    ) -> usize {
         let time = self.start_time.elapsed();
         let mut surfaces = 0u32;
         let mut pending_callbacks = 0usize;
         for output in self.space.outputs() {
             let map = layer_map_for_output(output);
             for band in [Layer::Background, Layer::Bottom, Layer::Top, Layer::Overlay] {
+                if fullscreen_cover && band != Layer::Overlay {
+                    continue;
+                }
                 for layer in map.layers_on(band) {
                     surfaces += 1;
                     // Root-surface pending callbacks only (subsurface
@@ -5678,6 +5705,120 @@ impl Kitwm {
                 self.emit_window_event("focus", &window);
             }
         }
+    }
+
+    /// Whether an opaque fullscreen client covers the whole output and is
+    /// currently presenting with no opening/transition fade. The renderer may
+    /// skip all bands and windows below the fullscreen pass in that state:
+    /// they would be painted over immediately and only burn GPU that belongs
+    /// to the game.
+    pub fn fullscreen_opaque_cover(
+        &self,
+        output: &smithay::output::Output,
+    ) -> bool {
+        if self.workspace_transition.is_some()
+            || self.overview.is_some()
+            || self.switcher.is_some()
+            || self.pending_maximize.is_some()
+            || self.pending_workspace_switch.is_some()
+            || self.genie.as_ref().is_some_and(|genie| genie.is_active())
+            || self
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter())
+                .any(|client| client.closing_since.is_some())
+        {
+            return false;
+        }
+        let Some(output_geo) = self.space.output_geometry(output) else {
+            return false;
+        };
+        let appearance = &self.settings.appearance;
+        for view in &self.views {
+            if view.output.name() != output.name() {
+                continue;
+            }
+            for client in &view.clients {
+                if !client.fullscreen
+                    || client.minimized
+                    || !view.client_visible_on(client, view.active_tags)
+                    || !crate::scene::window_has_buffer(&client.window)
+                {
+                    continue;
+                }
+                let Some(frame) = client.frame.as_ref() else {
+                    continue;
+                };
+                let content = frame.content;
+                if content.loc.x > output_geo.loc.x
+                    || content.loc.y > output_geo.loc.y
+                    || content.loc.x + content.size.w < output_geo.loc.x + output_geo.size.w
+                    || content.loc.y + content.size.h < output_geo.loc.y + output_geo.size.h
+                {
+                    continue;
+                }
+                let (_, app_id) = window_title(&client.window);
+                if app_id.eq_ignore_ascii_case("com.mitchellh.ghostty")
+                    || appearance
+                        .window_opacity
+                        .get(&app_id)
+                        .is_some_and(|v| *v < 0.999)
+                {
+                    continue;
+                }
+                let (_, eff_opacity, _) =
+                    crate::decor::effective_light(&self.settings, client);
+                let base = if self.focused.as_ref() == Some(&client.window) {
+                    appearance.active_opacity
+                } else {
+                    appearance.inactive_opacity
+                };
+                if base * eff_opacity < 0.999 {
+                    continue;
+                }
+                let open_pending = self.settings.effects.open_ms > 0
+                    && !client.noanimation
+                    && !client.game_mode_active()
+                    && (client.first_presented_at.is_none()
+                        || open_start(client).is_some_and(|t| {
+                            t.elapsed().as_millis()
+                                < u128::from(self.settings.effects.open_ms)
+                        }));
+                if open_pending {
+                    continue;
+                }
+                if let Some(since) = client.fs_since
+                    && self.settings.effects.fade_in_ms > 0
+                    && since.elapsed().as_millis()
+                        < u128::from(self.settings.effects.fade_in_ms)
+                {
+                    continue;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a window can be visible above an opaque fullscreen cover:
+    /// fullscreen/overlay managed clients on active tags and XWayland
+    /// override-redirect surfaces (menus, tooltips). Only these need
+    /// frame callbacks while the rest of the scene is being skipped.
+    pub fn window_visible_under_fullscreen_cover(&self, window: &Window) -> bool {
+        if window
+            .x11_surface()
+            .is_some_and(|surface| surface.is_override_redirect())
+        {
+            return self.or_window_visible(window);
+        }
+        self.views.iter().any(|view| {
+            view.clients.iter().any(|client| {
+                &client.window == window
+                    && !client.minimized
+                    && (client.fullscreen || client.overlay)
+                    && view.client_visible_on(client, view.active_tags)
+            })
+        })
     }
 
     /// Every tracked window.

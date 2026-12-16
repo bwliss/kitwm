@@ -329,7 +329,7 @@ fn hover_gate_key(state: &Kitwm) -> (u64, u64) {
 /// Whether the window's surface has a committed buffer yet (its
 /// first frame could actually be presented). Open animations clock
 /// from this, not from map/configure time.
-fn window_has_buffer(window: &smithay::desktop::Window) -> bool {
+pub(crate) fn window_has_buffer(window: &smithay::desktop::Window) -> bool {
     use smithay::wayland::seat::WaylandFocus as _;
     let Some(surface) = window.wl_surface() else {
         return false;
@@ -3490,32 +3490,38 @@ pub fn draw_windows_local_blur(
                 .window_opacity
                 .get(&force_app_id)
                 .is_some_and(|v| *v < 0.999);
-        let opaque = alpha > 0.999
-            && !eff_game
-            && !force_frost
-            && crate::state::window_root_surface(window).is_some_and(|surface| {
-            smithay::wayland::compositor::with_states(&surface, |states| {
-                let mut guard = states
-                    .cached_state
-                    .get::<smithay::wayland::compositor::SurfaceAttributes>();
-                let attrs = guard.current();
-                attrs.opaque_region.as_ref().is_some_and(|region| {
-                    let (w, h) = (frame.content.size.w, frame.content.size.h);
-                    if w <= 0 || h <= 0 {
-                        return false;
-                    }
-                    [
-                        (0, 0),
-                        (w - 1, 0),
-                        (0, h - 1),
-                        (w - 1, h - 1),
-                        (w / 2, h / 2),
-                    ]
-                    .iter()
-                    .all(|&p| region.contains(p))
+        // Fullscreen clients (games, video players) are opaque even when
+        // they do not advertise _NET_WM_OPAQUE_REGION / a Wayland opaque
+        // region; X11 games commonly omit it, and frost-capturing a full
+        // 1080p+ backdrop every frame starves the game.
+        let fullscreen_opaque = client.fullscreen && !force_frost && alpha > 0.999;
+        let opaque = fullscreen_opaque
+            || (alpha > 0.999
+                && !eff_game
+                && !force_frost
+                && crate::state::window_root_surface(window).is_some_and(|surface| {
+                smithay::wayland::compositor::with_states(&surface, |states| {
+                    let mut guard = states
+                        .cached_state
+                        .get::<smithay::wayland::compositor::SurfaceAttributes>();
+                    let attrs = guard.current();
+                    attrs.opaque_region.as_ref().is_some_and(|region| {
+                        let (w, h) = (frame.content.size.w, frame.content.size.h);
+                        if w <= 0 || h <= 0 {
+                            return false;
+                        }
+                        [
+                            (0, 0),
+                            (w - 1, 0),
+                            (0, h - 1),
+                            (w - 1, h - 1),
+                            (w / 2, h / 2),
+                        ]
+                        .iter()
+                        .all(|&p| region.contains(p))
+                    })
                 })
-            })
-        });
+            }));
         // Resize transition stretch (see draw_windows): while the
         // committed buffer geometry still has the previous size, remap
         // it onto the frame content rect so the single content draw

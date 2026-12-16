@@ -15,13 +15,15 @@ use crate::Kitwm;
 //
 
 use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
-use smithay::input::pointer::Focus;
+use smithay::input::pointer::{Focus, PointerHandle};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::Serial;
+use smithay::utils::{Logical, Point, Serial};
 use smithay::wayland::output::OutputHandler;
-use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
+use smithay::wayland::pointer_constraints::{
+    ConstraintRemove, PointerConstraintsHandler, with_pointer_constraint,
+};
 use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::data_device::{
     DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
@@ -77,7 +79,56 @@ impl SeatHandler for Kitwm {
     }
 }
 
-impl PointerConstraintsHandler for Kitwm {}
+impl PointerConstraintsHandler for Kitwm {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        // Activate when the surface already has pointer focus, or when its
+        // window owns keyboard focus (an X11 game that grabs the pointer on
+        // click before a motion event refreshed pointer focus).
+        let owns_focus = self
+            .window_for_surface(surface)
+            .is_some_and(|window| self.focused.as_ref() == Some(&window));
+        if self.pointer_focus_surface.as_ref() == Some(surface) || owns_focus {
+            with_pointer_constraint(surface, pointer, |constraint| {
+                if let Some(constraint) = constraint {
+                    constraint.activate();
+                }
+            });
+        }
+    }
+
+    fn remove_constraint(
+        &mut self,
+        surface: &WlSurface,
+        _pointer: &PointerHandle<Self>,
+        _constraint_remove: ConstraintRemove,
+    ) {
+        if let Some((hint_surface, hint)) = self.cursor_position_hint.take()
+            && &hint_surface == surface
+            && let Some(window) = self.window_for_surface(surface)
+            && let Some(frame) = self.window_frame(&window)
+        {
+            self.pointer_location = Point::from((
+                f64::from(frame.content.loc.x) + hint.x,
+                f64::from(frame.content.loc.y) + hint.y,
+            ));
+            self.mark_dirty();
+        }
+    }
+
+    fn cursor_position_hint(
+        &mut self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        location: Point<f64, Logical>,
+    ) {
+        let active = with_pointer_constraint(surface, pointer, |constraint| {
+            constraint.is_some_and(|constraint| constraint.is_active())
+        });
+        if active {
+            self.cursor_position_hint = Some((surface.clone(), location));
+        }
+    }
+}
 
 //
 // Wl Data Device
