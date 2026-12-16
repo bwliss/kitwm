@@ -78,13 +78,25 @@ impl XdgShellHandler for Kitwm {
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
             let pointer = seat.get_pointer().unwrap();
 
-            let window = self
+            let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == wl_surface)
-                .unwrap()
-                .clone();
-            let initial_window_location = self.space.element_location(&window).unwrap();
+                .find(|w| {
+                    w.toplevel()
+                        .is_some_and(|t| t.wl_surface() == wl_surface)
+                })
+                .cloned()
+            else {
+                return;
+            };
+            // MoveSurfaceGrab applies locations as the frame content origin;
+            // using the space element location would double-apply a CSD
+            // geometry inset during a client-driven drag (Windscribe's top
+            // strip calls xdg_toplevel.move).
+            let initial_window_location = self.window_frame(&window).map_or_else(
+                || self.space.element_location(&window).unwrap_or_default(),
+                |frame| frame.content.loc,
+            );
 
             let grab = MoveSurfaceGrab {
                 start_data,
@@ -121,6 +133,11 @@ impl XdgShellHandler for Kitwm {
             let Some(window) = window else {
                 return;
             };
+            // Fixed-buffer apps (Windscribe) ignore client resize requests,
+            // like Mutter's xdg_toplevel_resize has_resize_func guard.
+            if crate::state::window_uses_buffer_content_size(&window) {
+                return;
+            }
             self.float_window(&window);
             self.focus_window(Some(window.clone()));
             let initial_window_location = self.space.element_location(&window).unwrap();
@@ -154,6 +171,10 @@ impl XdgShellHandler for Kitwm {
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
             .cloned();
         if let Some(window) = window {
+            if crate::state::window_uses_buffer_content_size(&window) {
+                surface.send_pending_configure();
+                return;
+            }
             self.set_window_maximized(&window, true);
         } else {
             surface.send_pending_configure();
@@ -167,6 +188,10 @@ impl XdgShellHandler for Kitwm {
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
             .cloned();
         if let Some(window) = window {
+            if crate::state::window_uses_buffer_content_size(&window) {
+                surface.send_pending_configure();
+                return;
+            }
             self.set_window_maximized(&window, false);
         } else {
             surface.send_pending_configure();
@@ -180,6 +205,10 @@ impl XdgShellHandler for Kitwm {
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
             .cloned();
         if let Some(window) = window {
+            if crate::state::window_uses_buffer_content_size(&window) {
+                surface.send_pending_configure();
+                return;
+            }
             self.set_window_fullscreen(&window, true);
             self.focus_window(Some(window));
         } else {
@@ -194,6 +223,10 @@ impl XdgShellHandler for Kitwm {
             .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
             .cloned();
         if let Some(window) = window {
+            if crate::state::window_uses_buffer_content_size(&window) {
+                surface.send_pending_configure();
+                return;
+            }
             self.set_window_fullscreen(&window, false);
         } else {
             surface.send_pending_configure();

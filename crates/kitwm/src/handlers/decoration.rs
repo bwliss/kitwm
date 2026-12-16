@@ -258,7 +258,13 @@ impl Kitwm {
             .settings
             .rule_for(&app_id, &title)
             .and_then(|rule| rule.titlebar);
-        let visible = forced.unwrap_or(visible);
+        // Frameless fixed-buffer apps keep their own client-side chrome
+        // (and top drag strip); never force a compositor titlebar on them.
+        let visible = if crate::state::uses_buffer_content_size(&app_id) {
+            false
+        } else {
+            forced.unwrap_or(visible)
+        };
         let mut changed = false;
         for view in &mut self.views {
             if let Some(client) = view

@@ -2594,6 +2594,11 @@ impl Kitwm {
     /// mutter-style size-change animation when snapshot capture is
     /// available (renderer-less contexts apply instantly).
     pub fn set_window_maximized(&mut self, window: &Window, maximized: bool) {
+        // Mutter disables maximize for fixed-size windows (min==max); our
+        // fixed-buffer apps cannot grow past their content either.
+        if window_uses_buffer_content_size(window) {
+            return;
+        }
         if self.maximize_capture_available
             && self.settings.effects.maximize_ms > 0
             && self.workspace_transition.is_none()
@@ -2753,6 +2758,11 @@ impl Kitwm {
 
     /// Sets fullscreen state on one window.
     pub fn set_window_fullscreen(&mut self, window: &Window, fullscreen: bool) {
+        // Fixed-buffer apps are not resizable/fullscreenable (like Mutter's
+        // has_resize_func = FALSE disabling fullscreen).
+        if window_uses_buffer_content_size(window) {
+            return;
+        }
         let mut changed = false;
         for view in &mut self.views {
             if let Some(client) = view
@@ -3112,11 +3122,15 @@ impl Kitwm {
     /// changes only arrive with commits.
     pub fn note_window_title(&mut self, window: &Window) {
         let (title, app_id) = window_title(window);
+        let buffer_sized = uses_buffer_content_size(&app_id);
         let mut changed = false;
         let mut titlebar_changed = false;
         for view in &mut self.views {
             for client in &mut view.clients {
-                if &client.window == window && title != client.last_title {
+                if &client.window != window {
+                    continue;
+                }
+                if title != client.last_title {
                     if let Some(handle) = &client.foreign {
                         handle.send_title(&title);
                         handle.send_done();
@@ -3139,12 +3153,29 @@ impl Kitwm {
                         titlebar_changed = true;
                     }
                 }
+                // `add_window` runs before Wayland clients publish app_id,
+                // so enforce buffer-sized app policy again on commit.
+                if buffer_sized {
+                    if client.titlebar_visible {
+                        client.titlebar_visible = false;
+                        titlebar_changed = true;
+                    }
+                    if client.maximized || client.fullscreen {
+                        client.maximized = false;
+                        client.fullscreen = false;
+                        client.fs_since = None;
+                        client.restore = None;
+                        client.restore_home = None;
+                        titlebar_changed = true;
+                    }
+                }
             }
         }
         if changed {
             self.emit_window_event("title", window);
         }
         if titlebar_changed {
+            self.titlebar_revision = self.titlebar_revision.wrapping_add(1);
             self.arrange_views();
         }
     }
@@ -3435,11 +3466,13 @@ impl Kitwm {
                 let rule = settings.rule_for(&app_id, &title);
                 // Recompute from defaults so removing a rule clears
                 // its effects instead of leaving them stuck on.
+                let buffer_sized = uses_buffer_content_size(&app_id);
                 client.floating = rule
                     .as_ref()
                     .and_then(|r| r.floating)
                     .unwrap_or(settings.appearance.layout == "floating");
-                client.fullscreen = rule.as_ref().and_then(|r| r.fullscreen).unwrap_or(false);
+                client.fullscreen = !buffer_sized
+                    && rule.as_ref().and_then(|r| r.fullscreen).unwrap_or(false);
                 if client.fullscreen {
                     if client.fs_since.is_none() {
                         client.fs_since = Some(std::time::Instant::now());
@@ -3447,12 +3480,11 @@ impl Kitwm {
                 } else {
                     client.fs_since = None;
                 }
-                client.maximized = rule.as_ref().and_then(|r| r.maximized).unwrap_or(false);
+                client.maximized = !buffer_sized
+                    && rule.as_ref().and_then(|r| r.maximized).unwrap_or(false);
                 client.game_mode = rule.as_ref().and_then(|r| r.game_mode).unwrap_or(false);
                 client.overlay = rule.as_ref().and_then(|r| r.overlay).unwrap_or(false);
                 client.global = rule.as_ref().and_then(|r| r.global).unwrap_or(false);
-        client.overlay = rule.as_ref().and_then(|r| r.overlay).unwrap_or(false);
-        client.global = rule.as_ref().and_then(|r| r.global).unwrap_or(false);
                 // Titlebar visibility recomputes from defaults so
                 // removing a rule restores the decoration-mode
                 // decision instead of leaving the bar stuck. The
@@ -3461,10 +3493,13 @@ impl Kitwm {
                 // a client had destroyed its decoration object
                 // (pending mode None) before a reload.
                 let default_tb = desired_tb.get(&client.id).copied().unwrap_or(true);
-                client.titlebar_visible = rule
-                    .as_ref()
-                    .and_then(|r| r.titlebar)
-                    .unwrap_or(default_tb);
+                client.titlebar_visible = if buffer_sized {
+                    false
+                } else {
+                    rule.as_ref()
+                        .and_then(|r| r.titlebar)
+                        .unwrap_or(default_tb)
+                };
                 if let Some(workspace) = rule.as_ref().and_then(|r| r.workspace) {
                     if workspace > 0 && workspace <= view.tag_count {
                         client.tags = 1 << (workspace - 1);
@@ -3674,14 +3709,19 @@ impl Kitwm {
                         )
                 })
             });
-        let titlebar_visible = rule
-            .as_ref()
-            .and_then(|rule| rule.titlebar)
-            .unwrap_or(!client_side);
-        let fullscreen = rule
-            .as_ref()
-            .and_then(|rule| rule.fullscreen)
-            .unwrap_or(false);
+        let buffer_sized = uses_buffer_content_size(&app_id);
+        let titlebar_visible = if buffer_sized {
+            false
+        } else {
+            rule.as_ref()
+                .and_then(|rule| rule.titlebar)
+                .unwrap_or(!client_side)
+        };
+        let fullscreen = !buffer_sized
+            && rule
+                .as_ref()
+                .and_then(|rule| rule.fullscreen)
+                .unwrap_or(false);
         if let Some(workspace) = rule.as_ref().and_then(|rule| rule.workspace) {
             if workspace > 0 && workspace <= view.tag_count {
                 tags = 1 << (workspace - 1);
@@ -3737,10 +3777,11 @@ impl Kitwm {
             tags,
             floating,
             fullscreen,
-            maximized: rule
-                .as_ref()
-                .and_then(|rule| rule.maximized)
-                .unwrap_or(false),
+            maximized: !buffer_sized
+                && rule
+                    .as_ref()
+                    .and_then(|rule| rule.maximized)
+                    .unwrap_or(false),
             restore: None,
             restore_home: None,
             initial_title: title.clone(),
@@ -3922,8 +3963,11 @@ impl Kitwm {
         if initial {
             // Restore the remembered size for this (app, title):
             // configure the client to it and adopt it as the frame
-            // size so the arrange below keeps it.
-            if let Some(saved) = self.saved_size_for(&window) {
+            // size so the arrange below keeps it. Buffer-sized apps
+            // always use their committed buffer geometry instead.
+            if !window_uses_buffer_content_size(&window)
+                && let Some(saved) = self.saved_size_for(&window)
+            {
                 let clamped = clamp_window_size(&window, saved);
                 let x11_loc = self.window_frame(&window).map_or_else(
                     || self.space.element_location(&window).unwrap_or_default(),
@@ -5274,6 +5318,25 @@ impl Kitwm {
             let Some(frame) = client.frame.as_ref() else {
                 continue;
             };
+            // Buffer-sized apps are fixed to their committed content size
+            // (Mutter never adds compositor resize borders to their CSD
+            // surface); no edge zone may capture the pointer.
+            if window_uses_buffer_content_size(&client.window) {
+                let outer = frame.outer();
+                let expanded: smithay::utils::Rectangle<i32, Logical> =
+                    smithay::utils::Rectangle::new(
+                        (outer.loc.x - margin, outer.loc.y - margin).into(),
+                        (outer.size.w + margin * 2, outer.size.h + margin * 2).into(),
+                    );
+                if f64::from(expanded.loc.x) <= position.x
+                    && position.x < f64::from(expanded.loc.x + expanded.size.w)
+                    && f64::from(expanded.loc.y) <= position.y
+                    && position.y < f64::from(expanded.loc.y + expanded.size.h)
+                {
+                    return None;
+                }
+                continue;
+            }
             let outer = frame.outer();
             // The titlebar owns its rect: resize zones (and their
             // cursors) must not fire inside the bar, or a press near
@@ -5363,7 +5426,7 @@ impl Kitwm {
         edges: crate::grabs::ResizeSpec,
         start_data: smithay::input::pointer::GrabStartData<Self>,
     ) {
-        if !edges.any() {
+        if !edges.any() || window_uses_buffer_content_size(window) {
             return;
         }
         // Dragging an edge unmaximizes first: without this the layout
@@ -6239,6 +6302,9 @@ impl Kitwm {
         new_size: Size<i32, Logical>,
     ) {
         use crate::grabs::resize_grab::ResizeEdge;
+        if window_uses_buffer_content_size(window) {
+            return;
+        }
         let mut updated: Option<(u64, Point<i32, Logical>)> = None;
         for view in &mut self.views {
             for client in &mut view.clients {
@@ -7927,6 +7993,37 @@ pub fn is_exe_class(class: &str) -> bool {
     class.trim().to_ascii_lowercase().ends_with(".exe")
 }
 
+/// Apps whose window size must stay at its committed buffer content
+/// instead of being resizable by the compositor.
+///
+/// Windscribe is a frameless Qt window that paints a fixed-size custom UI
+/// (350x240) and handles window dragging itself via xdg_toplevel.move.
+/// Mutter never adds compositor resize borders or a server titlebar to
+/// such CSD/frameless Wayland surfaces; Kit's floating edge zones otherwise
+/// let a drag force the frame larger than the painted content (leaving
+/// transparent space past the UI). Behave like a Mutter non-resizable
+/// window for it: no edge-resize zones/grabs, no maximize/fullscreen, frame
+/// size follows committed buffer geometry, and the compositor titlebar is
+/// not forced (the client keeps its own top drag strip).
+#[must_use]
+pub fn uses_buffer_content_size(app_id: &str) -> bool {
+    app_id.eq_ignore_ascii_case("Windscribe")
+}
+
+/// Window-handle variant of [`uses_buffer_content_size`].
+#[must_use]
+pub fn window_uses_buffer_content_size(window: &Window) -> bool {
+    let (_, app_id) = window_title(window);
+    uses_buffer_content_size(&app_id)
+}
+
+/// Size lock for buffer-sized apps: only a real committed surface geometry
+/// (>= 8px, skipping pre-buffer 0/1px states) is authoritative.
+fn buffer_sized_window_size(content: Size<i32, Logical>) -> Option<Size<i32, Logical>> {
+    (content.w >= 8 && content.h >= 8)
+        .then_some(Size::from((content.w.min(16384), content.h.min(16384))))
+}
+
 fn size_plus_bias(base: Size<i32, Logical>, bias: crate::view::GeometryBias) -> Size<i32, Logical> {
     Size::from(((base.w + bias.w).max(0), (base.h + bias.h).max(0)))
 }
@@ -8212,6 +8309,15 @@ pub fn window_size_limits(window: &Window) -> (Size<i32, Logical>, Size<i32, Log
 /// Clamps a requested content size to the client's advertised limits.
 #[must_use]
 pub fn clamp_window_size(window: &Window, size: Size<i32, Logical>) -> Size<i32, Logical> {
+    // Buffer-sized apps (Windscribe) track their committed xdg geometry
+    // exactly: the compositor never forces them larger than the content
+    // the client actually painted, and client-side size changes still flow
+    // through because `window.geometry()` reflects the latest commit.
+    if window_uses_buffer_content_size(window)
+        && let Some(committed) = buffer_sized_window_size(window.geometry().size)
+    {
+        return committed;
+    }
     let (min, max) = window_size_limits(window);
     let width = size
         .w
@@ -9826,6 +9932,9 @@ impl crate::handlers::hyprland::HyprlandHandler for Kitwm {
             | WlrHandleRequest::UnsetMaximized
             | WlrHandleRequest::SetFullscreen
             | WlrHandleRequest::UnsetFullscreen => {
+                if window_uses_buffer_content_size(&window) {
+                    return;
+                }
                 let value = matches!(
                     request,
                     WlrHandleRequest::SetMaximized | WlrHandleRequest::SetFullscreen
@@ -10551,6 +10660,27 @@ mod anim_helper_tests {
         let smaller = size_difference(Size::from((650, 450)), Size::from((700, 500)));
         assert_eq!((smaller.w, smaller.h), (-50, -50));
         assert!(!plausible_geometry_bias(smaller));
+    }
+
+    #[test]
+    fn buffer_sized_apps_lock_to_committed_content() {
+        assert!(uses_buffer_content_size("Windscribe"));
+        assert!(uses_buffer_content_size("windscribe"));
+        assert!(!uses_buffer_content_size("openchamber"));
+        assert!(!uses_buffer_content_size(""));
+        // Real committed geometry is authoritative and unchanged.
+        let content = Size::from((350, 240));
+        assert_eq!(buffer_sized_window_size(content), Some(content));
+        // Pre-buffer degenerate commits are ignored so first-map sizing
+        // still flows through the normal floating placement path.
+        assert_eq!(buffer_sized_window_size(Size::from((0, 0))), None);
+        assert_eq!(buffer_sized_window_size(Size::from((1, 1))), None);
+        assert_eq!(buffer_sized_window_size(Size::from((7, 240))), None);
+        // Pathological huge content is capped like clamp_window_size.
+        assert_eq!(
+            buffer_sized_window_size(Size::from((20000, 20000))),
+            Some(Size::from((16384, 16384)))
+        );
     }
 
     #[test]
