@@ -59,6 +59,29 @@ pub struct FullscreenBar {
     pub hide_at: Option<std::time::Instant>,
 }
 
+/// Signed difference between a client's reported geometry size and Kit's
+/// frame content size. Stored as plain signed components because Smithay's
+/// `Size` panics on negative values, and clients legitimately report either
+/// larger or smaller sizes than the configured frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GeometryBias {
+    /// Horizontal difference in logical pixels.
+    pub w: i32,
+    /// Vertical difference in logical pixels.
+    pub h: i32,
+}
+
+impl GeometryBias {
+    /// Zero bias.
+    pub const ZERO: Self = Self { w: 0, h: 0 };
+
+    /// Builds a bias from signed pixel components.
+    #[must_use]
+    pub const fn new(w: i32, h: i32) -> Self {
+        Self { w, h }
+    }
+}
+
 /// A window tracked by the compositor.
 #[derive(Clone, Debug)]
 pub struct ClientEntry {
@@ -131,12 +154,16 @@ pub struct ClientEntry {
     /// Last time kit adopted a client-committed floating size (throttles
     /// self-resize configure feedback loops).
     pub last_float_adopt: Option<std::time::Instant>,
+    /// Consecutive client-driven floating-size adoptions in the current
+    /// short window. A client that keeps reporting a new size in response
+    /// to every configure must not drive an endless resize loop.
+    pub float_adopt_streak: u8,
     /// Stable difference between the client's reported xdg window geometry
     /// size and kit's frame content size (`geometry = content + bias`).
     /// Chromium consistently reports one extra logical pixel per axis; learning
     /// that offset keeps configure acks and delayed commits from resizing the
     /// frame by a pixel (and feeding back into a creep loop).
-    pub geometry_bias: Size<i32, Logical>,
+    pub geometry_bias: GeometryBias,
     /// Remembered free position for floating windows.
     pub home: Option<smithay::utils::Point<i32, Logical>>,
     /// May occupy a master slot.

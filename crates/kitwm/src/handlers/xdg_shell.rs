@@ -10,7 +10,7 @@ use smithay::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
             Resource,
-            protocol::{wl_seat, wl_surface::WlSurface},
+            protocol::{wl_output, wl_seat, wl_surface::WlSurface},
         },
     },
     utils::{Rectangle, Serial},
@@ -113,9 +113,16 @@ impl XdgShellHandler for Kitwm {
             let window = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == wl_surface)
-                .unwrap()
-                .clone();
+                .find(|w| {
+                    w.toplevel()
+                        .is_some_and(|t| t.wl_surface() == wl_surface)
+                })
+                .cloned();
+            let Some(window) = window else {
+                return;
+            };
+            self.float_window(&window);
+            self.focus_window(Some(window.clone()));
             let initial_window_location = self.space.element_location(&window).unwrap();
             let initial_window_size = window.geometry().size;
 
@@ -132,7 +139,72 @@ impl XdgShellHandler for Kitwm {
                 Rectangle::new(initial_window_location, initial_window_size),
             );
 
+            self.edge_resize_active = true;
             pointer.set_grab(self, grab, serial, Focus::Clear);
+        }
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        let window = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .cloned();
+        if let Some(window) = window {
+            self.set_window_maximized(&window, true);
+        } else {
+            surface.send_pending_configure();
+        }
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        let window = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .cloned();
+        if let Some(window) = window {
+            self.set_window_maximized(&window, false);
+        } else {
+            surface.send_pending_configure();
+        }
+    }
+
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<wl_output::WlOutput>) {
+        let window = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .cloned();
+        if let Some(window) = window {
+            self.set_window_fullscreen(&window, true);
+            self.focus_window(Some(window));
+        } else {
+            surface.send_pending_configure();
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        let window = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .cloned();
+        if let Some(window) = window {
+            self.set_window_fullscreen(&window, false);
+        } else {
+            surface.send_pending_configure();
+        }
+    }
+
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        let window = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
+            .cloned();
+        if let Some(window) = window {
+            crate::genie::minimize(self, &window);
         }
     }
 

@@ -150,8 +150,13 @@ fn write_ppm(
     file.write_all(&body)
 }
 
-fn wait_flip(card: &Card) -> io::Result<()> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+/// Waits for the previous page-flip completion event. Returns `false` on
+/// the bounded timeout (so callers can drop async/tearing mode if the driver
+/// never delivers events for it).
+fn wait_flip(card: &Card) -> io::Result<bool> {
+    // Short bound: a missing flip event must never freeze input or a
+    // workspace switch. Normal vblank completions arrive in <= ~33ms.
+    let deadline = std::time::Instant::now() + Duration::from_millis(120);
     loop {
         // libseat/seatd hands us a non-blocking device fd, so an empty read is
         // reported as EAGAIN rather than an empty iterator.
@@ -159,7 +164,7 @@ fn wait_flip(card: &Card) -> io::Result<()> {
             Ok(events) => {
                 for event in events {
                     match event {
-                        Event::PageFlip(_) => return Ok(()),
+                        Event::PageFlip(_) => return Ok(true),
                         Event::Vblank(_) | Event::Unknown(_) => {}
                     }
                 }
@@ -172,10 +177,39 @@ fn wait_flip(card: &Card) -> io::Result<()> {
             // The next page flip will either queue or report EBUSY; either way
             // the event loop is allowed to make progress again.
             tracing::warn!("page flip completion timed out");
-            return Ok(());
+            return Ok(false);
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Fullscreen clients are allowed immediate (async/tearing) flips for
+/// lowest latency. Disable it during overview/switcher/workspace
+/// transitions so switching away stays vsynced and responsive.
+fn immediate_fullscreen_active(state: &Kitwm) -> bool {
+    if std::env::var_os("KIT_NO_IMMEDIATE").is_some() {
+        return false;
+    }
+    if state.session_locked
+        || state.pending_workspace_switch.is_some()
+        || state.workspace_transition.is_some()
+        || state.overview.is_some()
+        || state.switcher.is_some()
+    {
+        return false;
+    }
+    let Some(view) = state.views.first() else {
+        return false;
+    };
+    let Some(focused) = state.focused.as_ref() else {
+        return false;
+    };
+    view.clients.iter().any(|client| {
+        &client.window == focused
+            && client.fullscreen
+            && !client.minimized
+            && view.client_visible_on(client, view.active_tags)
+    })
 }
 
 fn make_output(state: &mut Kitwm, mode: Mode) -> Output {
@@ -970,6 +1004,8 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
     // Consecutive GBM present failures; zero-copy is disabled for the
     // session only after repeated failures, not on the first one.
     let mut gbm_failures = 0u32;
+    // Whether the DRM driver accepted ASYNC (immediate/tearing) flips.
+    let mut async_flips = true;
     loop {
         state.flush_window_sizes(false);
         event_loop
@@ -1091,6 +1127,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             let _ = state.anim.tick_all(std::time::Instant::now());
             state.space.refresh();
             state.popups.cleanup();
+            state.prune_dead_windows();
             if !state.frame_needed() {
                 // Static desktop: keep the last flipped frame instead of
                 // redrawing the whole scene every dispatch tick. Layer
@@ -1264,7 +1301,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             ph_layers_lo = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
             let present_now = std::time::Instant::now();
-            crate::scene::set_window_draw_filter(Some(false));
+            crate::scene::set_window_draw_filter(crate::scene::WindowDrawPass::Normal);
             if state.settings.effects.blur_enabled {
                 crate::scene::draw_windows_local_blur(
                     &mut renderer,
@@ -1278,15 +1315,47 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
             } else {
                 crate::scene::draw_windows(&mut renderer, &mut target, state, scale, present_now)?;
             }
-            crate::scene::set_window_draw_filter(None);
+            crate::scene::set_window_draw_filter(crate::scene::WindowDrawPass::All);
             ph_windows = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
+            // Top-layer shell chrome (bar/dock) sits above normal
+            // windows, but real fullscreen windows cover it; Overlay
+            // layers (OSD/notifications/launcher panels) stay above
+            // fullscreen windows.
+            crate::scene::draw_layers(
+                &mut renderer,
+                &mut target,
+                state,
+                &output,
+                smithay::wayland::shell::wlr_layer::Layer::Top,
+                xray_wall.as_ref(),
+                &mut blur,
+            )?;
+            if state.settings.effects.blur_enabled {
+                crate::scene::draw_fullscreen_windows_blur(
+                    &mut renderer,
+                    &mut target,
+                    state,
+                    xray_wall.as_ref(),
+                    &mut blur,
+                    scale,
+                    present_now,
+                )?;
+            } else {
+                crate::scene::draw_fullscreen_windows(
+                    &mut renderer,
+                    &mut target,
+                    state,
+                    scale,
+                    present_now,
+                )?;
+            }
             // Input-method popups belong to their window's stack
-            // position (below Top/Overlay layers), like xdg popups.
+            // position (above the window plane, below Overlay layers).
             crate::scene::draw_im_popups(&mut renderer, &mut target, state, scale)?;
             // Genie flights and closing ghosts are windows: draw
-            // them in the window plane (below Top/Overlay), not
-            // above every layer.
+            // them in the window plane (below Overlay), not above
+            // every layer.
             crate::genie::draw(&mut renderer, &mut target, state, scale, &mut blur)?;
             crate::scene::draw_closing(
                 &mut renderer,
@@ -1296,20 +1365,15 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 &mut blur,
                 clean_scene.as_ref(),
             )?;
-            for band in [
-                smithay::wayland::shell::wlr_layer::Layer::Top,
+            crate::scene::draw_layers(
+                &mut renderer,
+                &mut target,
+                state,
+                &output,
                 smithay::wayland::shell::wlr_layer::Layer::Overlay,
-            ] {
-                crate::scene::draw_layers(
-                    &mut renderer,
-                    &mut target,
-                    state,
-                    &output,
-                    band,
-                    xray_wall.as_ref(),
-                    &mut blur,
-                )?;
-            }
+                xray_wall.as_ref(),
+                &mut blur,
+            )?;
             ph_layers_top = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
             if state.settings.effects.blur_enabled {
@@ -1371,17 +1435,51 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                 Ok(())
             } {
                 Ok(()) => {
+                    let mut immediate = async_flips && immediate_fullscreen_active(state);
                     if flip_pending {
-                        if let Err(err) = wait_flip(&card) {
-                            tracing::warn!(?err, "waiting for previous GBM page flip");
+                        match wait_flip(&card) {
+                            Ok(true) => {}
+                            Ok(false) if immediate => {
+                                // Driver accepted ASYNC but isn't delivering
+                                // completion events; fall back to vsync flips.
+                                async_flips = false;
+                                immediate = false;
+                                tracing::warn!(
+                                    "async page flip sent no completion event; using vsynced presentation"
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(err) => tracing::warn!(?err, "waiting for previous GBM page flip"),
                         }
                     }
+                    let mut flags = if immediate {
+                        PageFlipFlags::EVENT | PageFlipFlags::ASYNC
+                    } else {
+                        PageFlipFlags::EVENT
+                    };
                     let mut flip_result = card.page_flip(
                         crtc_handle,
                         gbm.framebuffers[next],
-                        PageFlipFlags::EVENT,
+                        flags,
                         None,
                     );
+                    if let Err(err) = &flip_result
+                        && immediate
+                        && matches!(
+                            err.raw_os_error(),
+                            Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS)
+                        )
+                    {
+                        async_flips = false;
+                        flags = PageFlipFlags::EVENT;
+                        tracing::warn!(?err, "async page flip unsupported; using vsynced presentation");
+                        flip_result = card.page_flip(
+                            crtc_handle,
+                            gbm.framebuffers[next],
+                            flags,
+                            None,
+                        );
+                    }
                     if let Err(err) = &flip_result
                         && err.raw_os_error() == Some(libc::EBUSY)
                     {
@@ -1389,7 +1487,7 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
                         flip_result = card.page_flip(
                             crtc_handle,
                             gbm.framebuffers[next],
-                            PageFlipFlags::EVENT,
+                            flags,
                             None,
                         );
                     }
@@ -1462,21 +1560,55 @@ fn inner(event_loop: &mut EventLoop<Kitwm>, state: &mut Kitwm) -> anyhow::Result
         // A failed flip must never kill the session: log it, skip
         // this frame's present, and let the next frame retry.
         let flip_outcome = (|| -> anyhow::Result<()> {
+            let mut immediate = async_flips && immediate_fullscreen_active(state);
             if flip_pending {
-                wait_flip(&card).context("waiting for previous page flip")?;
+                let got = wait_flip(&card).context("waiting for previous page flip")?;
+                if !got && immediate {
+                    async_flips = false;
+                    immediate = false;
+                    tracing::warn!(
+                        "async page flip sent no completion event; using vsynced presentation"
+                    );
+                }
             }
-            let mut flip_result =
-                card.page_flip(crtc_handle, framebuffers[next], PageFlipFlags::EVENT, None);
+            let mut flags = if immediate {
+                PageFlipFlags::EVENT | PageFlipFlags::ASYNC
+            } else {
+                PageFlipFlags::EVENT
+            };
+            let mut flip_result = card.page_flip(
+                crtc_handle,
+                framebuffers[next],
+                flags,
+                None,
+            );
+            if let Err(err) = &flip_result
+                && immediate
+                && matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS)
+                )
+            {
+                async_flips = false;
+                flags = PageFlipFlags::EVENT;
+                tracing::warn!(?err, "async page flip unsupported; using vsynced presentation");
+                flip_result = card.page_flip(
+                    crtc_handle,
+                    framebuffers[next],
+                    flags,
+                    None,
+                );
+            }
             if let Err(err) = &flip_result {
                 if err.raw_os_error() == Some(libc::EBUSY) {
                     // A flip is still in flight (e.g. its event was lost
                     // to the wait timeout above): wait for it and retry
                     // once instead of killing the session.
-                    wait_flip(&card).context("waiting for previous page flip")?;
+                    let _ = wait_flip(&card).context("waiting for previous page flip")?;
                     flip_result = card.page_flip(
                         crtc_handle,
                         framebuffers[next],
-                        PageFlipFlags::EVENT,
+                        flags,
                         None,
                     );
                 }

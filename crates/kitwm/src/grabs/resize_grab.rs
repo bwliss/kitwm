@@ -52,6 +52,10 @@ pub struct ResizeSurfaceGrab {
 
     initial_rect: Rectangle<i32, Logical>,
     last_window_size: Size<i32, Logical>,
+    /// Throttles configure sends to ~frame rate during CSD border drags.
+    last_applied: std::time::Instant,
+    /// Latest requested size while throttled; applied on release.
+    pending: Option<Size<i32, Logical>>,
 }
 
 impl ResizeSurfaceGrab {
@@ -70,13 +74,31 @@ impl ResizeSurfaceGrab {
             };
         });
 
+        let now = std::time::Instant::now();
         Self {
             start_data,
             window,
             edges,
             initial_rect,
             last_window_size: initial_rect.size,
+            last_applied: now
+                .checked_sub(std::time::Duration::from_millis(16))
+                .unwrap_or(now),
+            pending: None,
         }
+    }
+
+    fn apply_size(&mut self, data: &mut Kitwm, size: Size<i32, Logical>) {
+        self.last_window_size = size;
+        data.sync_pointer_resize(&self.window, self.edges, size);
+        let Some(xdg) = self.window.toplevel() else {
+            return;
+        };
+        xdg.with_pending_state(|state| {
+            state.states.set(xdg_toplevel::State::Resizing);
+            state.size = Some(size);
+        });
+        xdg.send_pending_configure();
     }
 }
 
@@ -133,18 +155,20 @@ impl PointerGrab<Kitwm> for ResizeSurfaceGrab {
             max_size.h
         };
 
-        self.last_window_size = Size::from((
+        let target = Size::from((
             new_window_width.max(min_width).min(max_width),
             new_window_height.max(min_height).min(max_height),
         ));
-
-        let xdg = self.window.toplevel().unwrap();
-        xdg.with_pending_state(|state| {
-            state.states.set(xdg_toplevel::State::Resizing);
-            state.size = Some(self.last_window_size);
-        });
-
-        xdg.send_pending_configure();
+        let now = std::time::Instant::now();
+        if now.duration_since(self.last_applied) >= std::time::Duration::from_millis(16) {
+            self.last_applied = now;
+            self.pending = None;
+            if target != self.last_window_size {
+                self.apply_size(data, target);
+            }
+        } else {
+            self.pending = Some(target);
+        }
     }
 
     fn relative_motion(
@@ -166,23 +190,28 @@ impl PointerGrab<Kitwm> for ResizeSurfaceGrab {
         handle.button(data, event);
 
         if !handle.current_pressed().contains(&self.start_data.button) {
+            if let Some(target) = self.pending.take() {
+                self.last_window_size = target;
+                data.sync_pointer_resize(&self.window, self.edges, target);
+            }
             // No more buttons are pressed, release the grab.
             handle.unset_grab(self, data, event.serial, event.time, true);
 
-            let xdg = self.window.toplevel().unwrap();
-            xdg.with_pending_state(|state| {
-                state.states.unset(xdg_toplevel::State::Resizing);
-                state.size = Some(self.last_window_size);
-            });
+            if let Some(xdg) = self.window.toplevel() {
+                xdg.with_pending_state(|state| {
+                    state.states.unset(xdg_toplevel::State::Resizing);
+                    state.size = Some(self.last_window_size);
+                });
 
-            xdg.send_pending_configure();
+                xdg.send_pending_configure();
 
-            ResizeSurfaceState::with(xdg.wl_surface(), |state| {
-                *state = ResizeSurfaceState::WaitingForLastCommit {
-                    edges: self.edges,
-                    initial_rect: self.initial_rect,
-                };
-            });
+                ResizeSurfaceState::with(xdg.wl_surface(), |state| {
+                    *state = ResizeSurfaceState::WaitingForLastCommit {
+                        edges: self.edges,
+                        initial_rect: self.initial_rect,
+                    };
+                });
+            }
         }
     }
 
@@ -275,7 +304,34 @@ impl PointerGrab<Kitwm> for ResizeSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut Kitwm) {}
+    fn unset(&mut self, data: &mut Kitwm) {
+        if let Some(target) = self.pending.take() {
+            self.last_window_size = target;
+            data.sync_pointer_resize(&self.window, self.edges, target);
+        }
+        data.note_edge_drag_released(&self.window);
+        data.edge_resize_active = false;
+        for view in &mut data.views {
+            for client in &mut view.clients {
+                if client.window == self.window {
+                    client.decoration_frozen = false;
+                    client.shadow_regen_at = None;
+                    client.border_regen_at = None;
+                    client.shadow_seen_size = (0, 0);
+                    client.border_seen_size = (0, 0);
+                    client.titlebar.force_raster();
+                }
+            }
+        }
+        if let Some(xdg) = self.window.toplevel() {
+            ResizeSurfaceState::with(xdg.wl_surface(), |state| {
+                if matches!(*state, ResizeSurfaceState::Resizing { .. }) {
+                    *state = ResizeSurfaceState::Idle;
+                }
+            });
+        }
+        data.mark_dirty();
+    }
 }
 
 /// State of the resize operation.

@@ -1915,18 +1915,38 @@ fn rect_union_phys(
     Rectangle::new((x0, y0).into(), ((x1 - x0).max(1), (y1 - y0).max(1)).into())
 }
 
-thread_local! {
-    /// Draw pass filter: `Some(true)` draws only overlay windows,
-    /// `Some(false)` draws everything else, `None` draws all.
-    /// Set per pass by the wrappers below (single-threaded draws).
-    static DRAW_OVERLAY_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+/// Which slice of the window stack a draw pass renders. Fullscreen
+/// windows draw above the Top layer band (so shell bar/dock are covered)
+/// but below Overlay; overlay-flagged windows draw above every layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowDrawPass {
+    /// Everything (default when no filter is set).
+    All,
+    /// Non-overlay, non-fullscreen managed windows.
+    Normal,
+    /// Real fullscreen managed windows plus override-redirect X11 menus.
+    Fullscreen,
+    /// Overlay-flagged windows above the Overlay layer band.
+    Overlay,
 }
 
-/// Sets the window draw-pass filter (see DRAW_OVERLAY_ONLY); the
-/// main pass uses `Some(false)` so overlay windows draw only in
-/// the above-layers pass.
-pub fn set_window_draw_filter(only_overlay: Option<bool>) {
-    DRAW_OVERLAY_ONLY.with(|c| c.set(only_overlay));
+thread_local! {
+    static WINDOW_DRAW_PASS: std::cell::Cell<WindowDrawPass> =
+        const { std::cell::Cell::new(WindowDrawPass::All) };
+}
+
+fn window_pass_allows(pass: WindowDrawPass, overlay: bool, fullscreen: bool) -> bool {
+    match pass {
+        WindowDrawPass::All => true,
+        WindowDrawPass::Normal => !overlay && !fullscreen,
+        WindowDrawPass::Fullscreen => !overlay && fullscreen,
+        WindowDrawPass::Overlay => overlay,
+    }
+}
+
+/// Sets the window draw-pass filter for the next draw call.
+pub fn set_window_draw_filter(pass: WindowDrawPass) {
+    WINDOW_DRAW_PASS.with(|c| c.set(pass));
 }
 
 pub fn draw_windows(
@@ -2008,15 +2028,18 @@ pub fn draw_windows(
         let Some(client) = client else {
             // Unmanaged XWayland override-redirect windows (Wine menus,
             // splash, tooltips) draw their content in space stack order with
-            // no compositor chrome. Skip them in the overlay-only pass so
-            // they are not drawn twice.
-            if DRAW_OVERLAY_ONLY.with(|c| c.get()) == Some(true) {
+            // no compositor chrome. They belong to the upper (fullscreen)
+            // band so they stay above Top-layer shell chrome and fullscreen
+            // windows, but below Overlay layers and overlay-flagged windows.
+            let pass = WINDOW_DRAW_PASS.with(|c| c.get());
+            if !matches!(pass, WindowDrawPass::Fullscreen | WindowDrawPass::All) {
                 continue;
             }
             if !window
                 .x11_surface()
                 .is_some_and(|surface| surface.is_override_redirect())
                 || !window_has_buffer(window)
+                || !state.or_window_visible(window)
             {
                 continue;
             }
@@ -2049,9 +2072,8 @@ pub fn draw_windows(
         if client.closing_since.is_some() {
             continue;
         }
-        if let Some(only_overlay) = DRAW_OVERLAY_ONLY.with(|c| c.get())
-            && client.overlay != only_overlay
-        {
+        let pass = WINDOW_DRAW_PASS.with(|c| c.get());
+        if !window_pass_allows(pass, client.overlay, client.fullscreen) {
             continue;
         }
         // Do not draw chrome/content for a toplevel that has mapped
@@ -3063,9 +3085,26 @@ pub fn draw_overlay_windows_blur(
     scale: f64,
     now: std::time::Instant,
 ) -> anyhow::Result<()> {
-    DRAW_OVERLAY_ONLY.with(|c| c.set(Some(true)));
+    let prev = WINDOW_DRAW_PASS.with(|c| c.replace(WindowDrawPass::Overlay));
     let result = draw_windows_local_blur(renderer, target, state, xray_pair, blur, scale, now);
-    DRAW_OVERLAY_ONLY.with(|c| c.set(None));
+    WINDOW_DRAW_PASS.with(|c| c.set(prev));
+    result
+}
+
+/// Fullscreen windows (and OR X11 menus) drawn between the Top and
+/// Overlay layer bands. Uses the same local-blur path as the main pass.
+pub fn draw_fullscreen_windows_blur(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    xray_pair: Option<&(copland::vulkan::VulkanTexture, copland::vulkan::VulkanTexture)>,
+    blur: &mut copland::vulkan::NativeBlur,
+    scale: f64,
+    now: std::time::Instant,
+) -> anyhow::Result<()> {
+    let prev = WINDOW_DRAW_PASS.with(|c| c.replace(WindowDrawPass::Fullscreen));
+    let result = draw_windows_local_blur(renderer, target, state, xray_pair, blur, scale, now);
+    WINDOW_DRAW_PASS.with(|c| c.set(prev));
     result
 }
 
@@ -3083,7 +3122,10 @@ pub fn draw_windows_local_blur(
     // backdrop capture must be retried even when nothing else dirties
     // the desktop. The overlay pass runs after it in the same present
     // and would otherwise clear a failure recorded by the primary pass.
-    if DRAW_OVERLAY_ONLY.with(|c| c.get()) != Some(true) {
+    if matches!(
+        WINDOW_DRAW_PASS.with(|c| c.get()),
+        WindowDrawPass::Normal | WindowDrawPass::All
+    ) {
         state.backdrop_retry_at = None;
     }
     use smithay::backend::renderer::element::AsRenderElements as _;
@@ -3173,13 +3215,15 @@ pub fn draw_windows_local_blur(
         let Some(client) = client else {
             // Unmanaged override-redirect X11 surfaces draw directly, with
             // no chrome/frost, in space stack order.
-            if DRAW_OVERLAY_ONLY.with(|c| c.get()) == Some(true) {
+            let pass = WINDOW_DRAW_PASS.with(|c| c.get());
+            if !matches!(pass, WindowDrawPass::Fullscreen | WindowDrawPass::All) {
                 continue;
             }
             if !window
                 .x11_surface()
                 .is_some_and(|surface| surface.is_override_redirect())
                 || !window_has_buffer(window)
+                || !state.or_window_visible(window)
             {
                 continue;
             }
@@ -3226,9 +3270,8 @@ pub fn draw_windows_local_blur(
         let Some(frame) = client.frame.as_ref() else {
             continue;
         };
-        if let Some(only_overlay) = DRAW_OVERLAY_ONLY.with(|c| c.get())
-            && client.overlay != only_overlay
-        {
+        let pass = WINDOW_DRAW_PASS.with(|c| c.get());
+        if !window_pass_allows(pass, client.overlay, client.fullscreen) {
             continue;
         }
         if !window_has_buffer(window) {
@@ -5234,13 +5277,13 @@ pub fn draw_closing(
     // whole frame once — backdrop blur, shadow, content, titlebar,
     // border — then shrink/fade it live-recomputed each frame.
     let close_ms = state.settings.effects.close_ms as f64;
-    if close_ms <= 0.0 {
-        return Ok(());
-    }
     let curve = state.settings.effects.close_curve;
     let fade_curve = state.settings.effects.fade_out_curve;
     let fade_ms = state.settings.effects.fade_out_ms;
     let close_zoom = f64::from(state.settings.effects.close_zoom.clamp(0.05, 1.0));
+    let ghost_ms = close_ms
+        .max(if fade_ms > 0 { fade_ms as f64 } else { 0.0 })
+        .max(1.0);
 
     struct Ghost {
         window: smithay::desktop::Window,
@@ -5257,9 +5300,8 @@ pub fn draw_closing(
             };
             // Expiry must cover the longer of shrink/fade: fade_out
             // can outlast close_ms and previously popped mid-fade.
-            let ghost_ms = close_ms.max(if fade_ms > 0 { fade_ms as f64 } else { 0.0 });
             let t = started.elapsed().as_secs_f64() * 1000.0 / ghost_ms;
-            if t >= 1.0 {
+            if close_ms <= 0.0 || t >= 1.0 {
                 finished.push(client.window.clone());
                 continue;
             }
@@ -5287,7 +5329,7 @@ pub fn draw_closing(
     for window in &finished {
         state.finish_closing(window);
     }
-    if ghosts.is_empty() {
+    if close_ms <= 0.0 || ghosts.is_empty() {
         return Ok(());
     }
     if let Err(err) = renderer.wait_for_uploads() {
@@ -5705,9 +5747,24 @@ pub fn draw_overlay_windows(
     scale: f64,
     now: std::time::Instant,
 ) -> anyhow::Result<()> {
-    DRAW_OVERLAY_ONLY.with(|c| c.set(Some(true)));
+    let prev = WINDOW_DRAW_PASS.with(|c| c.replace(WindowDrawPass::Overlay));
     let result = draw_windows(renderer, target, state, scale, now);
-    DRAW_OVERLAY_ONLY.with(|c| c.set(None));
+    WINDOW_DRAW_PASS.with(|c| c.set(prev));
+    result
+}
+
+/// Fullscreen windows (and OR X11 menus) drawn between the Top and
+/// Overlay layer bands.
+pub fn draw_fullscreen_windows(
+    renderer: &mut copland::vulkan::NativeRenderer,
+    target: &mut copland::vulkan::VulkanTexture,
+    state: &mut Kitwm,
+    scale: f64,
+    now: std::time::Instant,
+) -> anyhow::Result<()> {
+    let prev = WINDOW_DRAW_PASS.with(|c| c.replace(WindowDrawPass::Fullscreen));
+    let result = draw_windows(renderer, target, state, scale, now);
+    WINDOW_DRAW_PASS.with(|c| c.set(prev));
     result
 }
 

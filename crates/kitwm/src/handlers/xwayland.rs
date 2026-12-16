@@ -54,19 +54,16 @@ impl XwmHandler for Kitwm {
         let x11_id = surface.window_id();
         // Match the existing space element by X11 window id: each
         // Window::new_x11_window call allocates a fresh Window identity.
-        let existing = self
-            .space
-            .elements()
-            .find(|w| w.x11_surface().is_some_and(|s| s.window_id() == x11_id))
-            .cloned();
+        let existing = self.x11_window_for_id(x11_id);
         let window = if let Some(window) = existing {
             self.space.relocate_element(&window, location);
             window
         } else {
-            let window = Window::new_x11_window(surface);
+            let window = Window::new_x11_window(surface.clone());
             self.space.map_element(window.clone(), location, false);
             window
         };
+        self.assign_or_workspace(&surface);
         // Apply recorded X11 stacking constraints; the whole OR band is
         // raised above managed clients in X11 order.
         self.reorder_or_windows();
@@ -74,33 +71,74 @@ impl XwmHandler for Kitwm {
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, surface: X11Surface) {
-        let window = self
-            .space
-            .elements()
-            .find(|window| window.x11_surface() == Some(&surface))
-            .cloned();
-        if let Some(window) = window {
+        let id = surface.window_id();
+        let managed = self
+            .x11_window_for_id(id)
+            .filter(|window| self.window_is_managed(window));
+        if let Some(window) = managed {
             self.remove_window(&window);
         }
         if surface.is_override_redirect() {
-            self.x11_or_above.remove(&surface.window_id());
+            self.x11_or_above.remove(&id);
+            self.x11_or_workspaces.remove(&id);
+            if let Some(window) = self.x11_window_for_id(id) {
+                if !self.window_is_managed(&window) {
+                    self.space.unmap_elem(&window);
+                }
+            }
             self.reorder_or_windows();
+            self.mark_dirty();
         } else {
             let _ = surface.set_mapped(false);
         }
     }
 
     fn destroyed_window(&mut self, _xwm: XwmId, surface: X11Surface) {
-        let window = self
-            .space
-            .elements()
-            .find(|window| window.x11_surface() == Some(&surface))
-            .cloned();
-        if window.is_some() || surface.is_override_redirect() {
-            self.x11_or_above.remove(&surface.window_id());
-        }
-        if let Some(window) = window {
+        let id = surface.window_id();
+        self.x11_or_above.remove(&id);
+        self.x11_or_workspaces.remove(&id);
+        // X11Surface's PartialEq requires both surfaces to be alive and
+        // Smithay calls handle_destroyed() before this callback, so
+        // comparing by surface value never matched a destroyed window.
+        // Match by X11 window id instead; otherwise killed X11 apps left
+        // permanent ghost client entries.
+        let managed = self
+            .x11_window_for_id(id)
+            .filter(|window| self.window_is_managed(window));
+        if let Some(window) = managed {
             self.remove_window(&window);
+        } else if let Some(window) = self.x11_window_for_id(id) {
+            self.space.unmap_elem(&window);
+        }
+        self.reorder_or_windows();
+        self.mark_dirty();
+    }
+
+    fn active_window_request(
+        &mut self,
+        _xwm: XwmId,
+        surface: X11Surface,
+        _timestamp: u32,
+        _currently_active_window: Option<X11Surface>,
+    ) {
+        let class = surface.class();
+        if crate::state::is_exe_class(&class) {
+            tracing::debug!(%class, "ignoring activation request from *.exe window");
+            return;
+        }
+        let Some(window) = self.x11_window_for_id(surface.window_id()) else {
+            return;
+        };
+        let visible = self.views.first().is_some_and(|view| {
+            view.clients
+                .iter()
+                .find(|client| client.window == window)
+                .is_some_and(|client| {
+                    !client.minimized && view.client_visible_on(client, view.active_tags)
+                })
+        });
+        if visible {
+            self.focus_window(Some(window));
         }
     }
 
@@ -156,10 +194,10 @@ impl XwmHandler for Kitwm {
             }
             self.mark_dirty();
         } else {
-            let _ = surface.configure(Some(Rectangle::new(
-                surface.last_configure().loc,
-                geometry.size,
-            )));
+            // Kit owns managed window geometry; arrange_views reconfigures
+            // from layout. Echoing a configure on every ConfigureNotify
+            // created a configure feedback loop with clients that resize
+            // themselves in response (Wine/GTK/AE), starving input.
         }
     }
 
@@ -184,11 +222,7 @@ impl XwmHandler for Kitwm {
     }
 
     fn move_request(&mut self, _xwm: XwmId, surface: X11Surface, button: u32) {
-        let window = self
-            .space
-            .elements()
-            .find(|window| window.x11_surface() == Some(&surface))
-            .cloned();
+        let window = self.x11_window_for_id(surface.window_id());
         let Some(window) = window else {
             return;
         };
@@ -226,11 +260,7 @@ impl XwmHandler for Kitwm {
         edges: smithay::xwayland::xwm::ResizeEdge,
     ) {
         use smithay::xwayland::xwm::ResizeEdge;
-        let window = self
-            .space
-            .elements()
-            .find(|window| window.x11_surface() == Some(&surface))
-            .cloned();
+        let window = self.x11_window_for_id(surface.window_id());
         let Some(window) = window else {
             return;
         };
@@ -284,9 +314,95 @@ impl XwmHandler for Kitwm {
 }
 
 impl Kitwm {
+    /// Finds a managed or unmanaged window by its X11 window id. Never
+    /// compares `X11Surface` values: that `PartialEq` requires both
+    /// surfaces to still be alive and fails after `handle_destroyed()`.
+    pub(crate) fn x11_window_for_id(&self, id: u32) -> Option<Window> {
+        self.views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| {
+                client
+                    .window
+                    .x11_surface()
+                    .is_some_and(|surface| surface.window_id() == id)
+            })
+            .map(|client| client.window.clone())
+            .or_else(|| {
+                self.space
+                    .elements()
+                    .find(|window| {
+                        window
+                            .x11_surface()
+                            .is_some_and(|surface| surface.window_id() == id)
+                    })
+                    .cloned()
+            })
+    }
+
+    /// Records which workspace an override-redirect X11 window belongs to.
+    /// Prefer the focused/latest managed window of the same process or
+    /// class (so AE splash/menus stay with AE's window even if the user
+    /// already switched away); fall back to the active workspace.
+    fn assign_or_workspace(&mut self, surface: &X11Surface) {
+        let id = surface.window_id();
+        if self.x11_or_workspaces.contains_key(&id) {
+            return;
+        }
+        let pid = surface.pid();
+        let class = surface.class();
+        let mut pick: Option<(u8, crate::state::X11OrWorkspace)> = None;
+        for view in &self.views {
+            for client in &view.clients {
+                let (_, app_id) = crate::state::window_title(&client.window);
+                let pid_match = pid.is_some()
+                    && client
+                        .window
+                        .x11_surface()
+                        .and_then(|s| s.pid())
+                        == pid;
+                let class_match =
+                    !class.is_empty() && app_id.eq_ignore_ascii_case(&class);
+                if !pid_match && !class_match {
+                    continue;
+                }
+                let priority = if self.focused.as_ref() == Some(&client.window) {
+                    0
+                } else if view.client_visible_on(client, view.active_tags) {
+                    1
+                } else {
+                    2
+                };
+                if pick.as_ref().is_none_or(|(best, _)| priority < *best) {
+                    pick = Some((
+                        priority,
+                        crate::state::X11OrWorkspace {
+                            tags: client.tags,
+                            special: client.special.clone(),
+                        },
+                    ));
+                }
+                if priority == 0 {
+                    break;
+                }
+            }
+            if pick.as_ref().is_some_and(|(best, _)| *best == 0) {
+                break;
+            }
+        }
+        let owner = pick.map(|(_, ws)| ws).unwrap_or_else(|| {
+            let view = self.views.first();
+            crate::state::X11OrWorkspace {
+                tags: view.map_or(1, |view| view.active_tags),
+                special: view.and_then(|view| view.active_special.clone()),
+            }
+        });
+        self.x11_or_workspaces.insert(id, owner);
+    }
+
     /// Rebuilds the override-redirect X11 window band above managed clients
     /// in the order implied by recorded X11 `above_sibling` hints.
-    fn reorder_or_windows(&mut self) {
+    pub(crate) fn reorder_or_windows(&mut self) {
         let mut ors: Vec<Window> = self
             .space
             .elements()
@@ -345,12 +461,7 @@ impl Kitwm {
 
     /// Marks an X11 window fullscreen/maximized in Kit's tag model.
     fn set_x11_fullscreen(&mut self, surface: &X11Surface, fullscreen: bool) {
-        let window = self
-            .space
-            .elements()
-            .find(|window| window.x11_surface() == Some(surface))
-            .cloned();
-        if let Some(window) = window {
+        if let Some(window) = self.x11_window_for_id(surface.window_id()) {
             self.set_window_fullscreen(&window, fullscreen);
         }
     }

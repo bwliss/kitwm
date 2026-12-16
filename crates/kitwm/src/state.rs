@@ -71,6 +71,17 @@ pub struct PendingShmReadback {
     pub height: i32,
 }
 
+/// Workspace ownership of an unmanaged X11 override-redirect window
+/// (Wine splash/menus/tooltips). Assigned when the window maps so it stays
+/// on its app's workspace instead of following workspace switches.
+#[derive(Clone, Debug)]
+pub struct X11OrWorkspace {
+    /// Tag bitmask where this OR window belongs.
+    pub tags: u32,
+    /// Special workspace name it belongs to, if any.
+    pub special: Option<String>,
+}
+
 /// Maximize/unmaximize waiting for its old-appearance snapshot
 /// (mirrors the workspace-switch deferral pattern).
 #[derive(Clone, Debug)]
@@ -468,6 +479,11 @@ pub struct Kitwm {
     /// on screen indefinitely. Bounded — cleared on the next arrange
     /// whose sizes all match, and expires on its own regardless.
     pub geometry_settle_until: Option<std::time::Instant>,
+    /// The current settle episode already expired without the client
+    /// matching the configured size. Prevents re-arming forever (which
+    /// pinned the compositor in full-speed rendering) until a new configure
+    /// target is sent.
+    pub geometry_settle_spent: bool,
     /// Frame content size kit last configured for a floating client that the
     /// client has not committed yet (client id -> (target size, deadline)).
     /// The expected client geometry is `target + client.geometry_bias`. Client
@@ -481,6 +497,8 @@ pub struct Kitwm {
     /// Recorded from ConfigureNotify before/after MapNotify so the OR window
     /// band can mirror X11 order above managed clients.
     pub x11_or_above: std::collections::HashMap<u32, Option<u32>>,
+    /// X11 override-redirect workspace ownership: window id -> workspace.
+    pub x11_or_workspaces: std::collections::HashMap<u32, X11OrWorkspace>,
     /// Recently configured frame content sizes per floating client (client id
     /// -> (size, sent at)). Recognizes delayed client commits acking superseded
     /// drag/restore configures even after `geometry_configure_guard` expires.
@@ -915,9 +933,11 @@ impl Kitwm {
             sizes_dirty: false,
             last_sizes_write: None,
             geometry_settle_until: None,
+            geometry_settle_spent: false,
             geometry_configure_guard: std::collections::HashMap::new(),
             geometry_configure_history: std::collections::HashMap::new(),
             x11_or_above: std::collections::HashMap::new(),
+            x11_or_workspaces: std::collections::HashMap::new(),
             hovered_window: None,
             keymap: crate::bindings::Keymap::from_bindings(&settings.bindings),
             titlebar_style: settings.titlebar.clone(),
@@ -1499,7 +1519,9 @@ impl Kitwm {
             let output_geo = self.space.output_geometry(&output)?;
             let map = layer_map_for_output(&output);
             let local = pos - output_geo.loc.to_f64();
-            for band in [Layer::Overlay, Layer::Top] {
+            // Overlay layers are topmost.
+            {
+                let band = Layer::Overlay;
                 for layer in map.layers_on(band).rev() {
                     let Some(geo) = map.layer_geometry(layer) else {
                         continue;
@@ -1517,9 +1539,36 @@ impl Kitwm {
                     }
                 }
             }
-            // Windows sit above Bottom/Background layers: test them now,
-            // before falling through to the lower bands below.
-            if let Some(hit) = self.window_surface_under(pos) {
+            // Fullscreen windows and OR X11 menus draw above Top layers.
+            if let Some(hit) = self.window_surface_under_pass(pos, true) {
+                if debug {
+                    debug_log(format!("pos=({:.0},{:.0}) WINDOW-UPPER hit", pos.x, pos.y));
+                }
+                return Some(hit);
+            }
+            // Top layers (shell bar/dock) sit above normal windows.
+            {
+                let band = Layer::Top;
+                for layer in map.layers_on(band).rev() {
+                    let Some(geo) = map.layer_geometry(layer) else {
+                        continue;
+                    };
+                    if let Some((surface, point)) =
+                        layer.surface_under(local - geo.loc.to_f64(), WindowSurfaceType::ALL)
+                    {
+                        if debug {
+                            debug_log(format!(
+                                "pos=({:.0},{:.0}) band={band:?} hit={}@{:?}{}x{}",
+                                pos.x, pos.y, layer.namespace(), geo.loc, geo.size.w, geo.size.h
+                            ));
+                        }
+                        return Some((surface, (point + geo.loc).to_f64()));
+                    }
+                }
+            }
+            // Normal windows sit above Bottom/Background layers: test them
+            // now, before falling through to the lower bands below.
+            if let Some(hit) = self.window_surface_under_pass(pos, false) {
                 if debug {
                     debug_log(format!(
                         "pos=({:.0},{:.0}) WINDOW hit",
@@ -1617,19 +1666,49 @@ impl Kitwm {
         None
     }
 
-    /// Topmost window surface under a point, skipping noinput windows.
-    fn window_surface_under(
+    /// Topmost window surface under a point in the upper window band
+    /// (`upper=true`: fullscreen managed windows + visible OR X11 windows)
+    /// or the normal band (`upper=false`: non-fullscreen managed windows).
+    fn window_surface_under_pass(
         &self,
         pos: Point<f64, Logical>,
+        upper: bool,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
         for window in self.space.elements().rev() {
-            let blocked = self
+            let is_or = window
+                .x11_surface()
+                .is_some_and(|surface| surface.is_override_redirect());
+            let managed = self
                 .views
                 .iter()
                 .flat_map(|view| view.clients.iter())
-                .any(|client| {
-                    &client.window == window && (client.noinput || client.closing_since.is_some())
-                });
+                .find(|client| &client.window == window);
+            if upper {
+                if is_or {
+                    if !self.or_window_visible(window) {
+                        continue;
+                    }
+                } else {
+                    let Some(client) = managed else {
+                        continue;
+                    };
+                    if client.minimized || !client.fullscreen {
+                        continue;
+                    }
+                }
+            } else {
+                if is_or {
+                    continue;
+                }
+                let Some(client) = managed else {
+                    continue;
+                };
+                if client.minimized || client.fullscreen {
+                    continue;
+                }
+            }
+            let blocked = managed
+                .is_some_and(|client| client.noinput || client.closing_since.is_some());
             if blocked {
                 continue;
             }
@@ -1643,6 +1722,15 @@ impl Kitwm {
             }
         }
         None
+    }
+
+    /// Topmost window surface under a point, skipping noinput windows.
+    fn window_surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        self.window_surface_under_pass(pos, true)
+            .or_else(|| self.window_surface_under_pass(pos, false))
     }
 
     /// Whether any layer surface has a frame callback outstanding.
@@ -3599,6 +3687,43 @@ impl Kitwm {
                 tags = 1 << (workspace - 1);
             }
         }
+        // Windows apps (*.exe, e.g. After Effects under Wine) that open a
+        // new window from the background should stay on the workspace of
+        // their existing window instead of appearing on whatever workspace
+        // the user switched to, and must not steal focus there.
+        let is_exe = is_exe_class(&app_id);
+        let existing_exe = if is_exe {
+            let managed = self
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter())
+                .find(|client| {
+                    let (_, class) = window_title(&client.window);
+                    class.eq_ignore_ascii_case(&app_id)
+                })
+                .map(|client| (client.tags, client.special.clone(), true));
+            managed.or_else(|| {
+                // App still starting: follow its override-redirect splash's
+                // workspace so the main window appears where the app was
+                // launched instead of on whichever workspace the user
+                // switched to while it loaded.
+                self.x11_or_workspaces.iter().find_map(|(id, owner)| {
+                    let window = self.x11_window_for_id(*id)?;
+                    let surface = window.x11_surface()?;
+                    (!surface.class().is_empty()
+                        && surface.class().eq_ignore_ascii_case(&app_id))
+                    .then(|| (owner.tags, owner.special.clone(), false))
+                })
+            })
+        } else {
+            None
+        };
+        let had_existing_exe = existing_exe.as_ref().is_some_and(|(_, _, managed)| *managed);
+        let mut special = None;
+        if let Some((existing_tags, existing_special, _)) = existing_exe {
+            tags = existing_tags;
+            special = existing_special;
+        }
         let Some(view) = self.views.first_mut() else {
             return;
         };
@@ -3643,13 +3768,14 @@ impl Kitwm {
             titlebar_visible,
             initial_placement: floating,
             last_float_adopt: None,
-            geometry_bias: Size::from((0, 0)),
+            float_adopt_streak: 0,
+            geometry_bias: crate::view::GeometryBias::ZERO,
             home: None,
             master_eligible: true,
             frame: None,
             titlebar: crate::titlebar::Bar::new(),
             foreign,
-            special: None,
+            special,
             fake_fullscreen: false,
             overlay: false,
             global: false,
@@ -3727,7 +3853,19 @@ impl Kitwm {
                 .find(|client| client.window == window)
                 .is_some_and(|client| view.client_visible_on(client, view.active_tags))
         });
-        if visible_now {
+        let focused_same_exe = is_exe
+            && self.focused.as_ref().is_some_and(|focused| {
+                let (_, class) = window_title(focused);
+                class.eq_ignore_ascii_case(&app_id)
+            });
+        // First window of an exe app behaves like a normal launch. Later
+        // windows/dialogs/helpers never steal focus from another app or
+        // workspace (focus_on_activate disabled for *.exe).
+        let allow_focus = !is_exe
+            || !had_existing_exe
+            || focused_same_exe
+            || self.focused.is_none();
+        if visible_now && allow_focus {
             self.focus_window(Some(window));
         }
     }
@@ -3796,6 +3934,8 @@ impl Kitwm {
                     for client in &mut view.clients {
                         if client.window == window {
                             client.float_size = Some(clamped);
+                            client.last_float_adopt = None;
+                            client.float_adopt_streak = 0;
                             self.geometry_configure_guard.insert(
                                 client.id,
                                 (
@@ -3863,7 +4003,7 @@ impl Kitwm {
             .iter()
             .flat_map(|view| view.clients.iter())
             .find(|client| client.id == client_id)
-            .map_or(Size::from((0, 0)), |client| client.geometry_bias);
+            .map_or(crate::view::GeometryBias::ZERO, |client| client.geometry_bias);
         let current_frame = self
             .views
             .iter()
@@ -3915,16 +4055,28 @@ impl Kitwm {
             // Throttle size adoption to one per refresh: a client that
             // re-commits a different size in response to each configure
             // must not spin kit in a configure loop that starves input.
-            let adopt_due = self
+            // Also cap consecutive client-driven adoptions: a client that
+            // keeps answering every configure with yet another size (some
+            // GTK/X11/Wine windows report their own constrained geometry)
+            // must not creep or oscillate the frame forever. A real user
+            // resize resets the streak below.
+            let adopt_state = self
                 .views
                 .iter()
                 .flat_map(|view| view.clients.iter())
                 .find(|client| client.id == client_id)
-                .is_none_or(|client| {
-                    client
-                        .last_float_adopt
-                        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(8))
+                .map_or((None, 0u8), |client| {
+                    (client.last_float_adopt, client.float_adopt_streak)
                 });
+            let recent_adopt = adopt_state.0.is_some_and(|at| {
+                now.checked_duration_since(at).unwrap_or_default()
+                    < GEOMETRY_ADOPT_STREAK_WINDOW
+            });
+            let adopt_due = adopt_state
+                .0
+                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(8));
+            let adopt_allowed =
+                !recent_adopt || adopt_state.1 < GEOMETRY_MAX_ADOPT_STREAK;
             if !guard_active && !guard_matched {
                 let mut new_bias = bias;
                 let mut adopt_frame = None;
@@ -3955,11 +4107,19 @@ impl Kitwm {
                             if plausible_geometry_bias(candidate) {
                                 new_bias = candidate;
                             }
-                        } else if surface_changed && adopt_due && !recently_configured {
+                        } else if surface_changed
+                            && adopt_due
+                            && adopt_allowed
+                            && !recently_configured
+                        {
                             adopt_frame = Some(proposed);
                         }
                     }
-                } else if surface_changed && adopt_due && !recently_configured {
+                } else if surface_changed
+                    && adopt_due
+                    && adopt_allowed
+                    && !recently_configured
+                {
                     adopt_frame = Some(clamp_window_size(
                         &window,
                         size_without_bias(reported, bias),
@@ -3976,6 +4136,11 @@ impl Kitwm {
                                 && !client.fullscreen
                             {
                                 client.float_size = Some(frame_size);
+                                client.float_adopt_streak = if recent_adopt {
+                                    client.float_adopt_streak.saturating_add(1)
+                                } else {
+                                    1
+                                };
                                 client.last_float_adopt = Some(now);
                                 if let Some(frame) = &mut client.frame {
                                     frame.content.size = frame_size;
@@ -4010,9 +4175,30 @@ impl Kitwm {
         self.arrange_views();
     }
 
-    /// Finishes a closing animation: drops the ghost client for real.
-    pub fn finish_closing(&mut self, window: &Window) {
-        self.closing_snapshots.retain(|(w, _)| w != window);
+    /// Drops per-client maps and protocol handles for a window that is
+    /// leaving. Safe to call more than once.
+    fn cleanup_window_state(&mut self, window: &Window) {
+        for view in &mut self.views {
+            for client in &mut view.clients {
+                if &client.window == window {
+                    self.seen_window_geometry.remove(&client.id);
+                    self.geometry_configure_guard.remove(&client.id);
+                    self.geometry_configure_history.remove(&client.id);
+                    if let Some(handle) = client.foreign.take() {
+                        handle.send_closed();
+                    }
+                    for handle in client.wlr_handles.drain(..) {
+                        handle.closed();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes a window from views, space, workspaces, genie state and
+    /// focus without any closing animation. Safe to call for dead windows.
+    fn detach_window(&mut self, window: &Window) {
+        self.cleanup_window_state(window);
         for view in &mut self.views {
             if let Some(cid) = view
                 .clients
@@ -4033,6 +4219,11 @@ impl Kitwm {
             self.genie = None;
         }
         self.space.unmap_elem(window);
+        if let Some(x11) = window.x11_surface() {
+            let id = x11.window_id();
+            self.x11_or_above.remove(&id);
+            self.x11_or_workspaces.remove(&id);
+        }
         if self.focused.as_ref() == Some(window) {
             self.focused = None;
             let next = self
@@ -4043,7 +4234,74 @@ impl Kitwm {
                 .next();
             self.focus_window_inner(next, false);
         }
+    }
+
+    /// Finishes a closing animation: drops the ghost client for real.
+    pub fn finish_closing(&mut self, window: &Window) {
+        self.closing_snapshots.retain(|(w, _)| w != window);
+        self.detach_window(window);
         self.arrange_views();
+    }
+
+    /// Drops any managed client or unmanaged X11 surface whose underlying
+    /// Wayland/X11 window is already dead. Backstop for missed destroy
+    /// notifications (killed apps must never leave ghost entries behind).
+    pub fn prune_dead_windows(&mut self) {
+        use smithay::utils::IsAlive as _;
+        let dead_managed: Vec<Window> = self
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .filter(|client| !client.window.alive())
+            .map(|client| client.window.clone())
+            .collect();
+        let mut changed = false;
+        for window in dead_managed {
+            self.remove_window(&window);
+            changed = true;
+        }
+        let dead_space: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|window| !window.alive())
+            .cloned()
+            .collect();
+        for window in dead_space {
+            if let Some(x11) = window.x11_surface() {
+                let id = x11.window_id();
+                self.x11_or_above.remove(&id);
+                self.x11_or_workspaces.remove(&id);
+            }
+            self.space.unmap_elem(&window);
+            changed = true;
+        }
+        if changed {
+            self.reorder_or_windows();
+            self.mark_dirty();
+        }
+    }
+
+    /// Whether an unmanaged X11 override-redirect window belongs to the
+    /// currently active tag/special. Managed windows use their client
+    /// entries; OR windows have their own recorded workspace ownership.
+    #[must_use]
+    pub fn or_window_visible(&self, window: &Window) -> bool {
+        let Some(surface) = window.x11_surface() else {
+            return true;
+        };
+        if !surface.is_override_redirect() {
+            return true;
+        }
+        let Some(owner) = self.x11_or_workspaces.get(&surface.window_id()) else {
+            return true;
+        };
+        let Some(view) = self.views.first() else {
+            return true;
+        };
+        match &view.active_special {
+            Some(active) => owner.special.as_deref() == Some(active.as_str()),
+            None => owner.special.is_none() && owner.tags & view.active_tags != 0,
+        }
     }
 
     /// Removes a destroyed toplevel.
@@ -4131,37 +4389,47 @@ impl Kitwm {
     }
 
     pub fn remove_window(&mut self, window: &Window) {
+        use smithay::utils::IsAlive as _;
+        let found = self
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| &client.window == window)
+            .map(|client| {
+                (
+                    !client.noanimation,
+                    client.game_mode_active(),
+                    client.frame.is_some(),
+                    client.closing_since.is_some(),
+                )
+            });
+        let Some((animation_allowed, game_mode, has_frame, already_closing)) = found else {
+            // Unmanaged X11 element or already-detached ghost.
+            if let Some(x11) = window.x11_surface() {
+                let id = x11.window_id();
+                self.x11_or_above.remove(&id);
+                self.x11_or_workspaces.remove(&id);
+            }
+            self.space.unmap_elem(window);
+            return;
+        };
         self.remember_window_size(window);
         self.flush_window_sizes(true);
-        for view in &mut self.views {
-            for client in &mut view.clients {
-                if &client.window == window {
-                    self.seen_window_geometry.remove(&client.id);
-                    self.geometry_configure_guard.remove(&client.id);
-                    self.geometry_configure_history.remove(&client.id);
-                    if let Some(handle) = client.foreign.take() {
-                        handle.send_closed();
-                    }
-                    for handle in client.wlr_handles.drain(..) {
-                        handle.closed();
-                    }
-                }
-            }
-        }
+        self.cleanup_window_state(window);
         self.emit_window_event("close", window);
         // Animated close: keep the client as a ghost until the curve ends.
-        let animate_close = self.settings.effects.close_ms > 0 && {
-            let found = self
-                .views
-                .iter()
-                .flat_map(|view| view.clients.iter())
-                .find(|client| &client.window == window);
-            found.is_some_and(|client| !client.noanimation && !client.game_mode_active())
-        };
+        // Dead clients with no frame have nothing to animate (and used to
+        // become permanent ghosts because draw_closing skipped frame-less
+        // entries and the render loop stopped).
+        let animate_close = self.settings.effects.close_ms > 0
+            && animation_allowed
+            && !game_mode
+            && has_frame
+            && (window.alive() || already_closing);
         if animate_close {
             for view in &mut self.views {
                 for client in &mut view.clients {
-                    if &client.window == window {
+                    if &client.window == window && client.closing_since.is_none() {
                         client.closing_since = Some(std::time::Instant::now());
                     }
                 }
@@ -4169,37 +4437,7 @@ impl Kitwm {
             self.arrange_views();
             return;
         }
-        for view in &mut self.views {
-            if let Some(cid) = view
-                .clients
-                .iter()
-                .find(|client| &client.window == window)
-                .map(|client| client.id)
-            {
-                self.workspaces.remove_window(cid);
-            }
-            view.clients.retain(|client| &client.window != window);
-        }
-        self.genie_minimized.retain(|entry| &entry.window != window);
-        if self
-            .genie
-            .as_ref()
-            .is_some_and(|animation| &animation.window == window)
-        {
-            self.genie = None;
-        }
-        self.space.unmap_elem(window);
-        let was_focused = self.focused.as_ref() == Some(window);
-        if was_focused {
-            self.focused = None;
-            let next = self
-                .views
-                .iter()
-                .flat_map(|view| view.visible().into_iter().rev())
-                .map(|client| client.window.clone())
-                .next();
-            self.focus_window_inner(next, false);
-        }
+        self.detach_window(window);
         self.arrange_views();
     }
 
@@ -4623,24 +4861,33 @@ impl Kitwm {
                 .iter()
                 .flat_map(|view| view.clients.iter())
                 .find(|client| client.window == target.window)
-                .map_or(Size::from((0, 0)), |client| client.geometry_bias);
+                .map_or(crate::view::GeometryBias::ZERO, |client| client.geometry_bias);
             !sizes_near(
                 size_plus_bias(size, bias),
                 target.window.geometry().size,
                 GEOMETRY_ROUNDING_TOLERANCE,
             )
         });
+        let now = std::time::Instant::now();
         if !unsettled {
             self.geometry_settle_until = None;
-        } else if self
-            .geometry_settle_until
-            .is_none_or(|deadline| deadline <= std::time::Instant::now())
-        {
-            // Arm once per settle episode: re-arming on every arrange
-            // (every client commit) would extend the keepalive
-            // indefinitely while a client commits slowly.
-            self.geometry_settle_until =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            self.geometry_settle_spent = false;
+        } else {
+            match self.geometry_settle_until {
+                Some(deadline) if deadline > now => {}
+                Some(_) => {
+                    // The episode expired while the client geometry still
+                    // differs. Stop presenting for it; don't re-arm for the
+                    // same configure target (a client that can never match
+                    // used to pin full-speed rendering forever).
+                    self.geometry_settle_until = None;
+                    self.geometry_settle_spent = true;
+                }
+                None if !self.geometry_settle_spent => {
+                    self.geometry_settle_until = Some(now + GEOMETRY_SETTLE_TIMEOUT);
+                }
+                None => {}
+            }
         }
         for view in &mut self.views {
             for client in &mut view.clients {
@@ -4843,19 +5090,19 @@ impl Kitwm {
         self.mark_dirty();
         content.size = clamp_window_size(window, content.size);
         let previous = self.window_frame(window).map(|frame| frame.content);
-        let mut geometry_bias = Size::from((0, 0));
         for view in &mut self.views {
             for client in &mut view.clients {
                 if &client.window != window {
                     continue;
                 }
-                geometry_bias = client.geometry_bias;
                 client.home = Some(content.loc);
                 if client.floating && !client.maximized && !client.fullscreen {
                     // `float_size` is what arrange restores floating
                     // windows to; leaving it stale makes the next
                     // arrange snap the window back to the pre-drag size.
                     client.float_size = Some(content.size);
+                    client.last_float_adopt = None;
+                    client.float_adopt_streak = 0;
                     self.geometry_configure_guard.insert(
                         client.id,
                         (
@@ -4890,17 +5137,6 @@ impl Kitwm {
             .relocate_element(window, content.loc - window_inset(window));
         configure_window(window, content.size, false, content.loc);
         self.record_configured_geometry(window, content.size);
-        if !sizes_near(
-            size_plus_bias(content.size, geometry_bias),
-            window.geometry().size,
-            GEOMETRY_ROUNDING_TOLERANCE,
-        ) && self
-            .geometry_settle_until
-            .is_none_or(|deadline| deadline <= std::time::Instant::now())
-        {
-            self.geometry_settle_until =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
-        }
         if previous != Some(content) {
             if previous.is_none_or(|previous| previous.loc != content.loc) {
                 self.emit_window_event("move", window);
@@ -4934,25 +5170,43 @@ impl Kitwm {
             return;
         };
         let now = std::time::Instant::now();
-        let history = self
-            .geometry_configure_history
-            .entry(client_id)
-            .or_default();
-        history.retain(|(_, at)| {
-            now.checked_duration_since(*at)
-                .unwrap_or_default()
-                <= GEOMETRY_CONFIGURE_HISTORY_TTL
-        });
-        if let Some(last) = history.last_mut() {
-            if last.0 == size {
-                last.1 = now;
-                return;
+        let mut changed = false;
+        {
+            let history = self
+                .geometry_configure_history
+                .entry(client_id)
+                .or_default();
+            history.retain(|(_, at)| {
+                now.checked_duration_since(*at)
+                    .unwrap_or_default()
+                    <= GEOMETRY_CONFIGURE_HISTORY_TTL
+            });
+            if let Some(last) = history.last_mut() {
+                if last.0 == size {
+                    last.1 = now;
+                } else {
+                    changed = true;
+                    if history.len() >= GEOMETRY_CONFIGURE_HISTORY_MAX {
+                        history.remove(0);
+                    }
+                    history.push((size, now));
+                }
+            } else {
+                changed = true;
+                history.push((size, now));
             }
         }
-        if history.len() >= GEOMETRY_CONFIGURE_HISTORY_MAX {
-            history.remove(0);
+        if changed {
+            // A new configure target starts a fresh settle episode even if
+            // the previous one exhausted without the client matching.
+            self.geometry_settle_spent = false;
+            if self
+                .geometry_settle_until
+                .is_none_or(|deadline| deadline <= now)
+            {
+                self.geometry_settle_until = Some(now + GEOMETRY_SETTLE_TIMEOUT);
+            }
         }
-        history.push((size, now));
     }
 
     /// Records an edge-drag's final configured size so lagging client
@@ -4973,6 +5227,14 @@ impl Kitwm {
                     .map(|size| (client.id, size))
             });
         if let Some((id, size)) = found {
+            for view in &mut self.views {
+                for client in &mut view.clients {
+                    if client.id == id {
+                        client.last_float_adopt = None;
+                        client.float_adopt_streak = 0;
+                    }
+                }
+            }
             self.geometry_configure_guard.insert(
                 id,
                 (size, std::time::Instant::now() + std::time::Duration::from_secs(2)),
@@ -5072,6 +5334,8 @@ impl Kitwm {
                     for client in &mut view.clients {
                         if &client.window == window {
                             client.float_size = Some(clamped);
+                            client.last_float_adopt = None;
+                            client.float_adopt_streak = 0;
                             self.geometry_configure_guard.insert(
                                 client.id,
                                 (
@@ -5936,22 +6200,99 @@ impl Kitwm {
         let Some(focused) = self.focused.clone() else {
             return;
         };
+        let fullscreen = self
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| client.window == focused)
+            .is_some_and(|client| client.fullscreen);
+        self.set_window_fullscreen(&focused, !fullscreen);
+    }
+
+    /// Keeps Kit's floating frame in sync while a client-side-decorated
+    /// Wayland client drives an interactive resize (xdg_toplevel.resize).
+    /// Without this, each client commit ran arrange_views with the old
+    /// frame size and configured the client back to it, producing a
+    /// configure ping-pong / resize storm.
+    pub fn sync_pointer_resize(
+        &mut self,
+        window: &Window,
+        edges: crate::grabs::resize_grab::ResizeEdge,
+        new_size: Size<i32, Logical>,
+    ) {
+        use crate::grabs::resize_grab::ResizeEdge;
+        let mut updated: Option<(u64, Point<i32, Logical>)> = None;
         for view in &mut self.views {
-            if let Some(client) = view
-                .clients
-                .iter_mut()
-                .find(|client| client.window == focused)
-            {
-                client.fullscreen = !client.fullscreen;
-                client.fs_since = if client.fullscreen {
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
-                break;
+            for client in &mut view.clients {
+                if &client.window != window
+                    || !client.floating
+                    || client.maximized
+                    || client.fullscreen
+                {
+                    continue;
+                }
+                let old = client
+                    .frame
+                    .as_ref()
+                    .map(|frame| frame.content)
+                    .unwrap_or_else(|| Rectangle::new((0, 0).into(), new_size));
+                let loc: Point<i32, Logical> = (
+                    if edges.intersects(ResizeEdge::LEFT) {
+                        old.loc.x + old.size.w - new_size.w
+                    } else {
+                        old.loc.x
+                    },
+                    if edges.intersects(ResizeEdge::TOP) {
+                        old.loc.y + old.size.h - new_size.h
+                    } else {
+                        old.loc.y
+                    },
+                )
+                    .into();
+                client.float_size = Some(new_size);
+                client.last_float_adopt = None;
+                client.float_adopt_streak = 0;
+                client.home = Some(loc);
+                if let Some(frame) = &mut client.frame {
+                    frame.content = Rectangle::new(loc, new_size);
+                    if let Some(bar_h) = frame.bar.as_ref().map(|bar| bar.size.h) {
+                        let plan = crate::titlebar_frame::plan_titlebar_frame(
+                            &crate::titlebar_frame::TitlebarFrameInput {
+                                outer: crate::titlebar_frame::IRect::new(
+                                    loc.x,
+                                    loc.y,
+                                    new_size.w,
+                                    new_size.h,
+                                ),
+                                attached: false,
+                                bar_visible: true,
+                                bar_height: bar_h,
+                                outer_radii: [0.0; 4],
+                                bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                                border_width: 0,
+                                scale: 1.0,
+                            },
+                        );
+                        if let Some(bar_rect) = plan.bar_rect {
+                            *frame.bar.as_mut().unwrap() = bar_rect.to_smithay();
+                        }
+                    }
+                }
+                updated = Some((client.id, loc));
             }
         }
-        self.arrange_views();
+        let Some((client_id, loc)) = updated else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        self.geometry_configure_guard.insert(
+            client_id,
+            (new_size, now + std::time::Duration::from_secs(2)),
+        );
+        self.space
+            .relocate_element(window, loc - window_inset(window));
+        self.record_configured_geometry(window, new_size);
+        self.mark_dirty();
     }
 
     /// Cycles keyboard focus within the first view's active tag.
@@ -7511,6 +7852,8 @@ impl Kitwm {
                         Size::from(((current.w + dx).max(1), (current.h + dy).max(1))),
                     );
                     client.float_size = Some(next);
+                    client.last_float_adopt = None;
+                    client.float_adopt_streak = 0;
                     self.geometry_configure_guard.insert(
                         client.id,
                         (
@@ -7535,7 +7878,7 @@ struct Wanted {
     frame: crate::view::WindowFrame,
 }
 
-/// Largest per-axis xdg geometry-to-content offset learned for a client.
+/// Largest per-axis geometry-to-content offset learned automatically.
 /// Chromium consistently reports one logical pixel more in each axis.
 const GEOMETRY_BIAS_LIMIT: i32 = 1;
 /// How long superseded configure targets remain recognizable as stale acks.
@@ -7546,34 +7889,56 @@ const GEOMETRY_CONFIGURE_HISTORY_MAX: usize = 1024;
 /// Difference tolerated between a configured frame size and a committed
 /// client geometry before it is treated as a real client-initiated resize.
 const GEOMETRY_ROUNDING_TOLERANCE: i32 = 1;
+/// Maximum time the compositor keeps presenting solely to wait for a client
+/// to commit a configured size. The episode is not re-armed until a new
+/// configure target is sent, so a client that never matches cannot pin the
+/// render loop forever.
+const GEOMETRY_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Window in which repeated client-driven size adoptions count as a loop.
+const GEOMETRY_ADOPT_STREAK_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(10);
+/// Consecutive client-driven adoptions allowed inside that window before
+/// freezing the frame until the user configures a new size.
+const GEOMETRY_MAX_ADOPT_STREAK: u8 = 2;
 
-fn size_plus_bias(base: Size<i32, Logical>, bias: Size<i32, Logical>) -> Size<i32, Logical> {
-    Size::from((base.w + bias.w, base.h + bias.h))
+/// Whether an app id/class matches the `*.exe` Windows-app pattern used by
+/// the desktop's focus rules. These apps must not steal focus when they
+/// request activation.
+#[must_use]
+pub fn is_exe_class(class: &str) -> bool {
+    class.trim().to_ascii_lowercase().ends_with(".exe")
+}
+
+fn size_plus_bias(base: Size<i32, Logical>, bias: crate::view::GeometryBias) -> Size<i32, Logical> {
+    Size::from(((base.w + bias.w).max(0), (base.h + bias.h).max(0)))
 }
 
 fn size_without_bias(
     reported: Size<i32, Logical>,
-    bias: Size<i32, Logical>,
+    bias: crate::view::GeometryBias,
 ) -> Size<i32, Logical> {
-    Size::from((reported.w - bias.w, reported.h - bias.h))
+    Size::from(((reported.w - bias.w).max(0), (reported.h - bias.h).max(0)))
 }
 
-fn size_difference(a: Size<i32, Logical>, b: Size<i32, Logical>) -> Size<i32, Logical> {
-    Size::from((a.w - b.w, a.h - b.h))
+fn size_difference(
+    a: Size<i32, Logical>,
+    b: Size<i32, Logical>,
+) -> crate::view::GeometryBias {
+    crate::view::GeometryBias::new(a.w - b.w, a.h - b.h)
 }
 
 fn sizes_near(a: Size<i32, Logical>, b: Size<i32, Logical>, tolerance: i32) -> bool {
     (a.w - b.w).abs() <= tolerance && (a.h - b.h).abs() <= tolerance
 }
 
-fn plausible_geometry_bias(bias: Size<i32, Logical>) -> bool {
+fn plausible_geometry_bias(bias: crate::view::GeometryBias) -> bool {
     bias.w.abs() <= GEOMETRY_BIAS_LIMIT && bias.h.abs() <= GEOMETRY_BIAS_LIMIT
 }
 
 fn reported_matches_configure_history(
     history: &[(Size<i32, Logical>, std::time::Instant)],
     reported: Size<i32, Logical>,
-    bias: Size<i32, Logical>,
+    bias: crate::view::GeometryBias,
     now: std::time::Instant,
 ) -> bool {
     history.iter().any(|(size, at)| {
@@ -7854,7 +8219,27 @@ pub(crate) fn configure_window(
         // X11 rootless coordinates must match the compositor's global
         // position: Wine/GTK query the X11 root pointer position to place
         // menus/dialogs, and XWayland adds the configured window origin.
-        let _ = x11.configure(Some(Rectangle::new(location, size)));
+        //
+        // GTK/CSD X11 windows include invisible shadow margins inside
+        // the X window and advertise them through _GTK_FRAME_EXTENTS.
+        // Smithay's X11 configure takes the full X window rectangle, so
+        // grow by the extents (and shift the origin) to make the client's
+        // visible geometry match Kit's content rect. Without this the
+        // reported geometry stayed smaller by the extents, re-arming the
+        // settle keepalive forever and shrinking the frame after every
+        // guard expiry.
+        let ext = x11.frame_extents();
+        let outer = Rectangle::new(
+            (location.x - ext.left, location.y - ext.top).into(),
+            (
+                (size.w + ext.left + ext.right).max(1),
+                (size.h + ext.top + ext.bottom).max(1),
+            )
+                .into(),
+        );
+        if x11.last_configure() != outer {
+            let _ = x11.configure(Some(outer));
+        }
         return;
     }
     let Some(toplevel) = window.toplevel() else {
@@ -10125,7 +10510,7 @@ mod anim_helper_tests {
     #[test]
     fn geometry_bias_maps_chromium_reported_size_to_frame_size() {
         let frame = Size::from((500, 539));
-        let bias = Size::from((1, 1));
+        let bias = crate::view::GeometryBias::new(1, 1);
         let reported = size_plus_bias(frame, bias);
         assert_eq!((reported.w, reported.h), (501, 540));
         assert_eq!(size_without_bias(reported, bias), frame);
@@ -10141,15 +10526,20 @@ mod anim_helper_tests {
             GEOMETRY_ROUNDING_TOLERANCE
         ));
         assert!(plausible_geometry_bias(size_difference(reported, frame)));
-        assert!(plausible_geometry_bias(Size::from((0, 0))));
-        assert!(!plausible_geometry_bias(Size::from((2, 0))));
+        assert!(plausible_geometry_bias(crate::view::GeometryBias::ZERO));
+        assert!(!plausible_geometry_bias(crate::view::GeometryBias::new(2, 0)));
+        // A smaller client report yields a negative delta without panicking
+        // (Size::from would panic on negative components).
+        let smaller = size_difference(Size::from((650, 450)), Size::from((700, 500)));
+        assert_eq!((smaller.w, smaller.h), (-50, -50));
+        assert!(!plausible_geometry_bias(smaller));
     }
 
     #[test]
     fn configure_history_recognizes_stale_ack_after_guard_expiry() {
         let now = std::time::Instant::now();
         let frame = Size::from((500, 539));
-        let bias = Size::from((1, 1));
+        let bias = crate::view::GeometryBias::new(1, 1);
         let history = vec![(frame, now)];
         assert!(reported_matches_configure_history(
             &history,
@@ -10180,7 +10570,7 @@ mod anim_helper_tests {
     #[test]
     fn geometry_bias_supports_per_axis_offsets() {
         let frame = Size::from((700, 500));
-        let bias = Size::from((1, 0));
+        let bias = crate::view::GeometryBias::new(1, 0);
         let reported = size_plus_bias(frame, bias);
         assert_eq!((reported.w, reported.h), (701, 500));
         assert_eq!(size_without_bias(reported, bias), frame);

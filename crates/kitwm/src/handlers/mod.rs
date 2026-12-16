@@ -205,7 +205,7 @@ impl XdgActivationHandler for Kitwm {
     fn request_activation(
         &mut self,
         token: XdgActivationToken,
-        _token_data: XdgActivationTokenData,
+        token_data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
         self.activation_state.remove_token(&token);
@@ -218,6 +218,15 @@ impl XdgActivationHandler for Kitwm {
             })
             .map(|client| client.window.clone());
         if let Some(window) = window {
+            let (_, class) = crate::state::window_title(&window);
+            let requested_exe = token_data
+                .app_id
+                .as_deref()
+                .is_some_and(crate::state::is_exe_class);
+            if crate::state::is_exe_class(&class) || requested_exe {
+                tracing::debug!(%class, "ignoring activation request for *.exe app");
+                return;
+            }
             self.focus_window(Some(window));
         }
     }

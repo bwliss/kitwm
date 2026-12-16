@@ -420,6 +420,7 @@ impl VulkanNested {
     ) -> anyhow::Result<bool> {
         state.flush_window_sizes(false);
         state.poll_lock();
+        state.prune_dead_windows();
         let scale = _output.current_scale().fractional_scale();
         if state.session_locked {
             // The lock screen draws over `target`; the cached clean
@@ -671,7 +672,7 @@ impl VulkanNested {
             layers_ms = frame_start.elapsed().as_millis();
             let phase = std::time::Instant::now();
             let present_now = std::time::Instant::now();
-            crate::scene::set_window_draw_filter(Some(false));
+            crate::scene::set_window_draw_filter(crate::scene::WindowDrawPass::Normal);
             if state.settings.effects.blur_enabled {
                 crate::scene::draw_windows_local_blur(
                     &mut self.renderer,
@@ -685,17 +686,40 @@ impl VulkanNested {
             } else {
                 crate::scene::draw_windows(&mut self.renderer, target, state, scale, present_now)?;
             }
-            crate::scene::set_window_draw_filter(None);
+            crate::scene::set_window_draw_filter(crate::scene::WindowDrawPass::All);
             windows_ms = phase.elapsed().as_millis();
             if phase.elapsed() > std::time::Duration::from_millis(50) {
                 tracing::warn!(elapsed = ?phase.elapsed(), "slow windows phase");
             }
-            // Input-method popups belong to their window's stack
-            // position (below Top/Overlay layers), like xdg popups.
+            crate::scene::draw_layers(
+                &mut self.renderer,
+                target,
+                state,
+                _output,
+                smithay::wayland::shell::wlr_layer::Layer::Top,
+                xray_wall.as_ref(),
+                &mut self.blur,
+            )?;
+            if state.settings.effects.blur_enabled {
+                crate::scene::draw_fullscreen_windows_blur(
+                    &mut self.renderer,
+                    target,
+                    state,
+                    xray_wall.as_ref(),
+                    &mut self.blur,
+                    scale,
+                    present_now,
+                )?;
+            } else {
+                crate::scene::draw_fullscreen_windows(
+                    &mut self.renderer,
+                    target,
+                    state,
+                    scale,
+                    present_now,
+                )?;
+            }
             crate::scene::draw_im_popups(&mut self.renderer, target, state, scale)?;
-            // Genie flights and closing ghosts are windows: draw
-            // them in the window plane (below Top/Overlay), not
-            // above every layer.
             crate::genie::draw(&mut self.renderer, target, state, scale, &mut self.blur)?;
             crate::scene::draw_closing(
                 &mut self.renderer,
@@ -705,20 +729,15 @@ impl VulkanNested {
                 &mut self.blur,
                 self.clean_target.as_ref(),
             )?;
-            for band in [
-                smithay::wayland::shell::wlr_layer::Layer::Top,
+            crate::scene::draw_layers(
+                &mut self.renderer,
+                target,
+                state,
+                _output,
                 smithay::wayland::shell::wlr_layer::Layer::Overlay,
-            ] {
-                crate::scene::draw_layers(
-                    &mut self.renderer,
-                    target,
-                    state,
-                    _output,
-                    band,
-                    xray_wall.as_ref(),
-                    &mut self.blur,
-                )?;
-            }
+                xray_wall.as_ref(),
+                &mut self.blur,
+            )?;
             let phase = std::time::Instant::now();
             if state.settings.effects.blur_enabled {
                 crate::scene::draw_overlay_windows_blur(
