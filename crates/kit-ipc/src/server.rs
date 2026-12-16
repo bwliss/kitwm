@@ -158,8 +158,22 @@ fn handle_client(
     };
 
     if let Request::Watch { sub, args } = request {
+        // Watches only write after the one request line. Non-blocking reads
+        // let them notice a closed subscriber (peek EOF) instead of leaking a
+        // thread polling the compositor forever.
+        stream.set_nonblocking(true)?;
         if sub == "genie" {
             return watch_genie(stream, events);
+        }
+        if sub == "pointer" {
+            return watch_client_interval(
+                stream,
+                requests,
+                events,
+                sub,
+                args,
+                Duration::from_millis(8),
+            );
         }
         return watch_client(stream, requests, events, sub, args);
     }
@@ -184,6 +198,9 @@ fn handle_client(
 fn watch_genie(mut stream: UnixStream, events: &EventBus) -> io::Result<()> {
     let receiver = events.subscribe();
     loop {
+        if peer_closed(&mut stream) {
+            return Ok(());
+        }
         match receiver.recv_timeout(Duration::from_secs(2)) {
             Ok(message) => {
                 if write_json(&mut stream, &message).is_err() {
@@ -201,15 +218,38 @@ fn watch_genie(mut stream: UnixStream, events: &EventBus) -> io::Result<()> {
 /// at a 500ms fallback cadence otherwise. Identical payloads are suppressed
 /// so bars only see real changes.
 fn watch_client(
-    mut stream: UnixStream,
+    stream: UnixStream,
     requests: &LoopSender<Message>,
     events: &EventBus,
     sub: String,
     args: Vec<String>,
 ) -> io::Result<()> {
+    watch_client_interval(
+        stream,
+        requests,
+        events,
+        sub,
+        args,
+        Duration::from_millis(500),
+    )
+}
+
+/// Like [`watch_client`], with an explicit requery cadence for low-latency
+/// streams such as `watch pointer` (cursor position for shell animations).
+fn watch_client_interval(
+    mut stream: UnixStream,
+    requests: &LoopSender<Message>,
+    events: &EventBus,
+    sub: String,
+    args: Vec<String>,
+    interval: Duration,
+) -> io::Result<()> {
     let wake = events.subscribe();
     let mut last: Option<String> = None;
     loop {
+        if peer_closed(&mut stream) {
+            return Ok(());
+        }
         let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         if requests
             .send(Message {
@@ -233,13 +273,25 @@ fn watch_client(
             }
             last = Some(response);
         }
-        match wake.recv_timeout(Duration::from_millis(500)) {
+        match wake.recv_timeout(interval) {
             Ok(_) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(interval);
             }
         }
+    }
+}
+
+/// Whether the subscriber has closed its end (non-blocking read).
+fn peer_closed(stream: &mut UnixStream) -> bool {
+    let mut byte = [0_u8; 1];
+    match stream.read(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => false,
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => false,
+        Err(_) => true,
     }
 }
 
@@ -264,7 +316,104 @@ fn read_line(stream: &mut UnixStream) -> io::Result<String> {
 }
 
 fn write_json(stream: &mut UnixStream, body: &str) -> io::Result<()> {
-    stream.write_all(body.as_bytes())?;
-    stream.write_all(b"\n")?;
+    write_all(stream, body.as_bytes())?;
+    write_all(stream, b"\n")?;
     stream.flush()
+}
+
+fn write_all(stream: &mut UnixStream, mut bytes: &[u8]) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !bytes.is_empty() {
+        match stream.write(bytes) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write IPC response",
+                ));
+            }
+            Ok(written) => bytes = &bytes[written..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "IPC client stopped reading",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::sync::Mutex;
+
+    #[test]
+    fn watch_pointer_streams_fast_coordinate_updates() {
+        let path = std::env::temp_dir().join(format!(
+            "kit-ipc-watch-pointer-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (sender, channel) = calloop::channel::channel::<Message>();
+        let server = Server::start(path.clone(), sender).unwrap();
+        let coords = Arc::new(Mutex::new((10_i32, 20_i32)));
+        let responder_coords = Arc::clone(&coords);
+        let responder = thread::spawn(move || {
+            loop {
+                let message = match channel.recv() {
+                    Ok(message) => message,
+                    Err(_) => return,
+                };
+                let response = match message.request {
+                    Request::Get { ref sub, .. } if sub == "pointer" => {
+                        let (x, y) = *responder_coords.lock().unwrap();
+                        format!(r#"{{"x":{x},"y":{y}}}"#)
+                    }
+                    _ => r#"{"error":"unexpected request"}"#.to_string(),
+                };
+                let _ = message.reply.send(response);
+            }
+        });
+
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        stream.write_all(b"watch pointer\n").unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), r#"{"x":10,"y":20}"#);
+
+        *coords.lock().unwrap() = (42, 84);
+        let started = std::time::Instant::now();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line.trim() == r#"{"x":42,"y":84}"# {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_millis(300),
+                "unexpected pointer payload: {line}"
+            );
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "pointer updates should arrive on the fast watch cadence"
+        );
+
+        drop(stream);
+        drop(reader);
+        drop(server);
+        responder.join().unwrap();
+    }
 }
