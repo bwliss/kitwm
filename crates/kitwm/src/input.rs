@@ -862,7 +862,13 @@ impl Kitwm {
                         if state.session_locked {
                             return FilterResult::Forward;
                         }
-                        state.caps_lock = modifiers.caps_lock;
+                        let layout = modifiers.serialized.layout_effective as usize;
+                        let caps = modifiers.caps_lock;
+                        if state.kb_layout_index != layout || state.caps_lock != caps {
+                            state.kb_layout_index = layout;
+                            state.caps_lock = caps;
+                            state.publish_ipc();
+                        }
                         if state.shortcuts_inhibited() {
                             return FilterResult::Forward;
                         }

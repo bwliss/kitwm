@@ -4,7 +4,10 @@ use copland::vulkan::VulkanTexture;
 use smithay::{
     desktop::{PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output},
     input::pointer::CursorImageStatus,
-    input::{Seat, SeatState},
+    input::{
+        Seat, SeatState,
+        keyboard::{Layout, XkbConfig},
+    },
     output::Output,
     reexports::{
         calloop::{EventLoop, Interest, LoopSignal, Mode, PostAction, generic::Generic},
@@ -588,6 +591,8 @@ pub struct Kitwm {
     pub key_mode: String,
     /// Keyboard layout index into the advertised layout list.
     pub kb_layout_index: usize,
+    /// Last XKB RMLVO settings applied to the seat keyboard.
+    applied_xkb: (String, String, String),
     /// Caps lock state from the last keyboard event.
     pub caps_lock: bool,
     /// Group id counter for groupjoin.
@@ -806,7 +811,8 @@ impl Kitwm {
 
         // Notify clients that we have a keyboard, for the sake of the example we assume that keyboard is always present.
         // You may want to track keyboard hot-plug in real compositor.
-        seat.add_keyboard(Default::default(), 200, 25).unwrap();
+        let xkb = xkb_config(&settings.input);
+        seat.add_keyboard(xkb, 200, 25).unwrap();
 
         // Notify clients that we have a pointer (mouse)
         // Here we assume that there is always pointer plugged in
@@ -824,6 +830,11 @@ impl Kitwm {
 
         // Get the loop signal, used to stop the event loop
         let loop_signal = event_loop.get_signal();
+        let applied_xkb = (
+            settings.input.xkb_layout.clone(),
+            settings.input.xkb_variant.clone(),
+            settings.input.xkb_options.clone(),
+        );
 
         Self {
             start_time,
@@ -983,6 +994,7 @@ impl Kitwm {
             previous_focused: None,
             key_mode: "default".to_string(),
             kb_layout_index: 0,
+            applied_xkb,
             caps_lock: false,
             next_group_id: 1,
             kb_grab: None,
@@ -1079,6 +1091,15 @@ impl Kitwm {
         };
         serde_json::to_string(&response)
             .unwrap_or_else(|_| r#"{"error":"failed to serialize response"}"#.to_string())
+    }
+
+    fn keyboard_layouts(&self) -> Vec<&str> {
+        let layouts = keyboard_layout_names(&self.settings.input.xkb_layout);
+        if layouts.is_empty() {
+            vec!["us"]
+        } else {
+            layouts
+        }
     }
 
     fn ipc_get(&self, sub: &str, args: &[String]) -> JsonValue {
@@ -1205,10 +1226,15 @@ impl Kitwm {
             "layouts" => {
                 json!({ "layouts": LAYOUTS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>() })
             }
-            "keyboardlayout" => json!({
-                "layout": KEYBOARD_LAYOUTS[self.kb_layout_index.min(KEYBOARD_LAYOUTS.len() - 1)],
-                "caps_lock": self.caps_lock,
-            }),
+            "keyboardlayout" => {
+                let layouts = self.keyboard_layouts();
+                let index = self.kb_layout_index.min(layouts.len().saturating_sub(1));
+                let layout = layouts.get(index).copied().unwrap_or("us");
+                json!({
+                    "layout": layout,
+                    "caps_lock": self.caps_lock,
+                })
+            }
             other => json!({ "error": format!("unknown get command: {other}") }),
         }
     }
@@ -3536,6 +3562,34 @@ impl Kitwm {
     pub fn apply_config(&mut self) {
         self.settings_fp = crate::scene::settings_fingerprint(&self.settings);
         self.keymap = crate::bindings::Keymap::from_bindings(&self.settings.bindings);
+        let wanted_xkb = (
+            self.settings.input.xkb_layout.clone(),
+            self.settings.input.xkb_variant.clone(),
+            self.settings.input.xkb_options.clone(),
+        );
+        if self.applied_xkb != wanted_xkb {
+            let layout = wanted_xkb.0.clone();
+            let variant = wanted_xkb.1.clone();
+            let options = wanted_xkb.2.clone();
+            let config = XkbConfig {
+                layout: &layout,
+                variant: &variant,
+                options: Some(options),
+                ..Default::default()
+            };
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                match keyboard.set_xkb_config(self, config) {
+                    Ok(()) => {
+                        self.applied_xkb = wanted_xkb;
+                        self.kb_layout_index = 0;
+                        self.publish_ipc();
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, "failed to apply XKB input settings");
+                    }
+                }
+            }
+        }
         if self.titlebar_style != self.settings.titlebar {
             self.titlebar_style = self.settings.titlebar.clone();
             self.titlebar_revision = self.titlebar_revision.wrapping_add(1);
@@ -4953,7 +5007,7 @@ impl Kitwm {
         {
             let pending_window = self.pending_maximize.as_ref().map(|p| p.window.clone());
             let drag_window = self.titlebar_drag.as_ref().map(|d| d.window.clone());
-            let mut actions: Vec<(Window, u64, crate::view::WindowFrame, smithay::utils::Rectangle<i32, Logical>)> = Vec::new();
+            let mut actions: Vec<(Window, u64, crate::view::WindowFrame, crate::view::WindowFrame)> = Vec::new();
             for (window, pre) in &pre_frames {
                 let Some(client) = self
                     .views
@@ -4984,12 +5038,13 @@ impl Kitwm {
                 if cur.content == pre.content {
                     continue;
                 }
-                actions.push((window.clone(), client.id, pre.clone(), cur.content));
+                actions.push((window.clone(), client.id, pre.clone(), cur.clone()));
             }
-            for (window, client_id, pre, to) in actions {
+            for (window, client_id, pre, target) in actions {
                 use crate::anim_tree::{AnimKey, Leaf};
-                let bar_dy = pre.bar.map_or(0, |b| pre.content.loc.y - b.loc.y);
-                let from = pre.content;
+                let start = windows_move_start_frame(&pre, &target);
+                let from = start.content;
+                let to = target.content;
                 if self.space.element_location(&window).is_some() {
                     self.space
                         .relocate_element(&window, from.loc - window_inset(&window));
@@ -5019,8 +5074,7 @@ impl Kitwm {
                                     self.anim.begin(key, rect_to_geom(from), goal_geom, now);
                                 }
                             }
-                            let _ = bar_dy;
-                            client.frame = Some(pre.clone());
+                            client.frame = Some(start.clone());
                         }
                     }
                 }
@@ -7727,8 +7781,29 @@ impl Kitwm {
                 }
             }
             "switch_keyboard_layout" => {
-                let index = parse_int(arg0).max(0) as usize;
-                self.kb_layout_index = index.min(KEYBOARD_LAYOUTS.len() - 1);
+                let Some(keyboard) = self.seat.get_keyboard() else {
+                    return;
+                };
+                let count = self.keyboard_layouts().len().max(1);
+                let arg = arg0.to_string();
+                let index = keyboard.with_xkb_state(self, |mut ctx| {
+                    let active = {
+                        let xkb = ctx.xkb().lock().unwrap();
+                        xkb.active_layout().0 as usize
+                    };
+                    let next = if arg == "prev" {
+                        (active + count - 1) % count
+                    } else if let Ok(wanted) = arg.parse::<usize>() {
+                        wanted.min(count - 1)
+                    } else {
+                        (active + 1) % count
+                    };
+                    if next != active {
+                        ctx.set_layout(Layout(next as u32));
+                    }
+                    next
+                });
+                self.kb_layout_index = index;
                 self.publish_ipc();
             }
             "dismiss-error" | "dismiss_error" => {
@@ -8219,6 +8294,43 @@ fn geom_to_rect(geom: crate::anim_tree::WindowGeom) -> smithay::utils::Rectangle
     smithay::utils::Rectangle::new((x0, y0).into(), ((x1 - x0).max(1), (y1 - y0).max(1)).into())
 }
 
+/// Builds the visual starting frame for a layout move animation.
+///
+/// Leaving fullscreen hands over a fullscreen frame with `bar: None` and a
+/// restored frame carrying the target titlebar. The move animation can only
+/// morph `content` and moves an existing bar with it, so restore the target
+/// bar at the top of the old outer box and shift the starting content below
+/// it: the titlebar is visible from the first unfullscreen frame, and the
+/// animated outer box still begins at the fullscreen rect.
+fn windows_move_start_frame(
+    pre: &crate::view::WindowFrame,
+    target: &crate::view::WindowFrame,
+) -> crate::view::WindowFrame {
+    let Some(target_bar) = target.bar else {
+        return pre.clone();
+    };
+    if pre.bar.is_some() || pre.content.size.h <= 1 {
+        return pre.clone();
+    }
+    let bar_h = target_bar
+        .size
+        .h
+        .max(1)
+        .min(pre.content.size.h.saturating_sub(1));
+    let bar = smithay::utils::Rectangle::new(
+        pre.content.loc,
+        (pre.content.size.w.max(1), bar_h).into(),
+    );
+    let content = smithay::utils::Rectangle::new(
+        (pre.content.loc.x, pre.content.loc.y.saturating_add(bar_h)).into(),
+        (pre.content.size.w.max(1), pre.content.size.h - bar_h).into(),
+    );
+    crate::view::WindowFrame {
+        bar: Some(bar),
+        content,
+    }
+}
+
 /// Maximize visual rect at eased progress `e`: edge lerp old -> new
 /// with `e` unclamped (overshoot travels past the goal, as a real
 /// animated var does), size clamped to >= 1 px per component so
@@ -8418,7 +8530,23 @@ const LAYOUTS: [(&str, &str, kit_layout::LayoutKind); 14] = [
     ("vertical-fair", "VF", kit_layout::LayoutKind::VerticalFair),
 ];
 
-const KEYBOARD_LAYOUTS: [&str; 6] = ["us", "de", "fr", "es", "it", "gb"];
+/// Splits an XKB layout list into its configured names.
+fn keyboard_layout_names(raw: &str) -> Vec<&str> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The seat keyboard's XKB configuration from input settings.
+fn xkb_config(input: &crate::settings::Input) -> XkbConfig<'_> {
+    XkbConfig {
+        layout: &input.xkb_layout,
+        variant: &input.xkb_variant,
+        options: Some(input.xkb_options.clone()),
+        ..Default::default()
+    }
+}
 
 fn layout_from_name(name: &str) -> Option<kit_layout::LayoutKind> {
     let lower = name.to_ascii_lowercase();
@@ -10723,6 +10851,43 @@ mod anim_helper_tests {
         assert_eq!((reported.w, reported.h), (701, 500));
         assert_eq!(size_without_bias(reported, bias), frame);
         assert!(plausible_geometry_bias(bias));
+    }
+
+    #[test]
+    fn unfullscreen_move_start_restores_titlebar_before_animation() {
+        let fullscreen = crate::view::WindowFrame {
+            bar: None,
+            content: rect(0, 0, 1920, 1080),
+        };
+        let target = crate::view::WindowFrame {
+            bar: Some(rect(100, 50, 800, 32)),
+            content: rect(100, 82, 800, 600),
+        };
+        let start = windows_move_start_frame(&fullscreen, &target);
+        // The bar is present from frame zero, at the top of the fullscreen
+        // outer box, and its content begins below it without moving the box.
+        assert_eq!(start.bar, Some(rect(0, 0, 1920, 32)));
+        assert_eq!(start.content, rect(0, 32, 1920, 1048));
+        assert_eq!(start.outer(), fullscreen.outer());
+        // The tick offset matches the target's, so the bar lands on the
+        // target bar when the content animation settles.
+        let start_dy = start.content.loc.y - start.bar.map_or(0, |b| b.loc.y);
+        let target_dy = target.content.loc.y - target.bar.map_or(0, |b| b.loc.y);
+        assert_eq!(start_dy, target_dy);
+        assert_eq!(
+            rect(
+                target.content.loc.x,
+                target.content.loc.y - start_dy,
+                target.content.size.w,
+                start_dy,
+            ),
+            target.bar.unwrap()
+        );
+
+        // Existing framed moves keep their pre-arrange frame unchanged; a
+        // target without a bar has no titlebar to restore.
+        assert_eq!(windows_move_start_frame(&target, &target), target);
+        assert_eq!(windows_move_start_frame(&target, &fullscreen), target);
     }
 
     #[test]

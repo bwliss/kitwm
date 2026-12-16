@@ -418,6 +418,12 @@ pub struct Input {
     pub touchpad_accel_speed: f64,
     /// Touchpad scroll multiplier (1 = unchanged).
     pub touchpad_scroll_speed: f64,
+    /// XKB RMLVO layout list (comma separated). Empty uses the environment.
+    pub xkb_layout: String,
+    /// XKB RMLVO variant list (comma separated).
+    pub xkb_variant: String,
+    /// XKB RMLVO options (comma separated).
+    pub xkb_options: String,
 }
 
 impl Default for Input {
@@ -443,6 +449,10 @@ impl Default for Input {
             cursor_accel_enabled: false,
             touchpad_accel_speed: 0.0,
             touchpad_scroll_speed: 1.0,
+            xkb_layout: std::env::var("XKB_DEFAULT_LAYOUT")
+                .unwrap_or_else(|_| "us".to_string()),
+            xkb_variant: std::env::var("XKB_DEFAULT_VARIANT").unwrap_or_default(),
+            xkb_options: std::env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default(),
         }
     }
 }
@@ -1110,6 +1120,9 @@ impl Settings {
             self.input.touchpad_scroll_speed = 1.0;
         }
         self.input.touchpad_scroll_speed = self.input.touchpad_scroll_speed.clamp(0.1, 4.0);
+        self.input.xkb_layout.truncate(256);
+        self.input.xkb_variant.truncate(256);
+        self.input.xkb_options.truncate(512);
         if self.input.focus_mode != "hover" {
             self.input.focus_mode = "click".to_string();
         }
