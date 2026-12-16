@@ -413,6 +413,7 @@ impl PointerGrab<Kitwm> for EdgeResizeGrab {
             data.set_window_geometry(&self.window, rect);
         }
         data.note_edge_drag_released(&self.window);
+        data.set_window_resizing(&self.window, false);
         data.edge_resize_active = false;
         for view in &mut data.views {
             for client in &mut view.clients {

@@ -3762,6 +3762,7 @@ impl Kitwm {
             border_seen_size: (0, 0),
             border_regen_at: None,
             decoration_frozen: false,
+            resize_active: false,
             shadow_stale_frames: 0,
             border_stale_frames: 0,
             minimized: false,
@@ -5393,7 +5394,6 @@ impl Kitwm {
             }
         }
         let pointer = self.seat.get_pointer().unwrap();
-        self.edge_resize_active = true;
         let grab =
             crate::grabs::EdgeResizeGrab::new(start_data, window.clone(), edges, frame.content);
         pointer.set_grab(
@@ -5402,6 +5402,24 @@ impl Kitwm {
             smithay::utils::SERIAL_COUNTER.next_serial(),
             smithay::input::pointer::Focus::Clear,
         );
+        // Set after set_grab: installing a grab unsets the previous one,
+        // whose unset clears its own target and the global flag.
+        self.edge_resize_active = true;
+        self.set_window_resizing(window, true);
+    }
+
+    /// Marks whether an interactive resize grab currently targets `window`.
+    /// Per-window so another client's resize cannot alter this window's
+    /// content transform.
+    pub fn set_window_resizing(&mut self, window: &Window, resizing: bool) {
+        for view in &mut self.views {
+            for client in &mut view.clients {
+                if &client.window == window {
+                    client.resize_active = resizing;
+                }
+            }
+        }
+        self.mark_dirty();
     }
 
     /// Moves a window and its titlebar to a new content position.

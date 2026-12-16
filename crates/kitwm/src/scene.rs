@@ -348,7 +348,13 @@ fn window_has_buffer(window: &smithay::desktop::Window) -> bool {
 /// margin rect (whose corner arc sits in transparent margin space,
 /// leaving visible corners square).
 fn visible_margins(window: &smithay::desktop::Window, content: smithay::utils::Size<i32, smithay::utils::Logical>) -> (i32, i32, i32, i32) {
-    let g = window.geometry();
+    visible_margins_for(window.geometry(), content)
+}
+
+fn visible_margins_for(
+    g: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
+    content: smithay::utils::Size<i32, smithay::utils::Logical>,
+) -> (i32, i32, i32, i32) {
     // Kit's frame content rect is the xdg geometry (visible) rect,
     // and the buffer is placed so the geometry lands exactly on it
     // (window_inset). No margin inset applies: insetting the clip
@@ -1556,6 +1562,37 @@ fn content_transform_source(
     Rectangle::new(content_phys.loc, buffer_geo)
 }
 
+/// Stretch transform for a non-animated window. A lagging buffer (resize
+/// transition) is remapped onto the content rect so the single content draw
+/// covers the window; an interactive resize target and a settled
+/// geometry-bias buffer (Chromium's +1px xdg geometry) are left at natural
+/// size and clipped instead. Resampling even one pixel softens text, and
+/// consulting a global resize flag made every other window blur/shift
+/// whenever one window resized.
+fn lagging_content_transform(
+    buffer_geo: Size<i32, Physical>,
+    content_phys: Rectangle<i32, Physical>,
+    resizing: bool,
+    scale: f64,
+) -> Option<(Rectangle<i32, Physical>, Rectangle<i32, Physical>)> {
+    if resizing
+        || content_phys.size.w <= 0
+        || content_phys.size.h <= 0
+        || buffer_geo.w <= 0
+        || buffer_geo.h <= 0
+        || crate::window_frame::buffer_matches_target(buffer_geo, content_phys.size, scale)
+    {
+        return None;
+    }
+    Some((
+        // Source origin is the visible frame rect, not the space element
+        // (content - geometry inset): anchoring the element at content_phys
+        // drops window_inset and shifts Chromium/CSD buffers bottom-right.
+        content_transform_source(content_phys, buffer_geo),
+        content_phys,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_content_element(
     frame: &mut copland::vulkan::NativeFrame<'_>,
@@ -2005,6 +2042,8 @@ pub fn draw_windows(
         /// one coherent image covers the window (see draws loop).
         buffer_geo: Size<i32, Physical>,
         natural_visual: bool,
+        /// An interactive resize grab currently targets this window.
+        resizing: bool,
         border: Option<crate::decor::Decoration>,
         maximize_anim: bool,
         titlebar: Option<(
@@ -2060,6 +2099,7 @@ pub fn draw_windows(
                 visual: None,
                 buffer_geo,
                 natural_visual: true,
+                resizing: false,
                 border: None,
                 maximize_anim: false,
                 titlebar: None,
@@ -2139,9 +2179,19 @@ pub fn draw_windows(
                 )
                 .size
             };
-            (max_visual.is_some() && buffer_geo == visible_for(content_rect))
-                || move_goal_rect(state, client)
-                    .is_some_and(|goal| buffer_geo == visible_for(goal))
+            (max_visual.is_some()
+                && crate::window_frame::buffer_matches_target(
+                    buffer_geo,
+                    visible_for(content_rect),
+                    scale,
+                ))
+                || move_goal_rect(state, client).is_some_and(|goal| {
+                    crate::window_frame::buffer_matches_target(
+                        buffer_geo,
+                        visible_for(goal),
+                        scale,
+                    )
+                })
         };
                 let goal_content = client
             .frame
@@ -2198,6 +2248,7 @@ pub fn draw_windows(
             visual,
             buffer_geo,
             natural_visual,
+            resizing: client.resize_active,
             border: client.border.clone(),
             titlebar: client.frame.as_ref().and_then(|frame| {
                 let pad = client.titlebar.pad;
@@ -2339,29 +2390,18 @@ pub fn draw_windows(
         // buffer 1:1 at the new location and clipping it left the
         // right/bottom strips uncovered (stale retained pixels / patch
         // showing through as a second offset copy of the window).
-        // Settled windows (buffer geometry == frame content) keep the
-        // identity path; CSD margins scale with the buffer either way.
+        // Settled windows (buffer geometry == frame content, including a
+        // settled 1px geometry-bias oversize) keep the identity path;
+        // CSD margins scale with the buffer either way. Interactive resize
+        // applies only to the window that owns the grab.
         let transform = match entry.visual {
             Some(visual) => Some((content_phys, phys_rect(visual, scale))),
-            // Interactive resize (Hyprland): buffer at natural size,
-            // cropped by the clip; exposed edges show live blur.
-            None if state.edge_resize_active => None,
-            None if entry.buffer_geo != content_phys.size
-                && entry.buffer_geo.w > 0
-                && entry.buffer_geo.h > 0
-                && content_phys.size.w > 0
-                && content_phys.size.h > 0 =>
-            {
-                Some((
-                    // Source origin is the visible frame rect, not the
-                    // space element (content - geometry inset): anchoring
-                    // the element at content_phys drops window_inset and
-                    // shifts Chromium/CSD buffers bottom-right.
-                    content_transform_source(content_phys, entry.buffer_geo),
-                    content_phys,
-                ))
-            }
-            None => None,
+            None => lagging_content_transform(
+                entry.buffer_geo,
+                content_phys,
+                entry.resizing,
+                scale,
+            ),
         };
         let gpu_shadow = entry.gpu_shadow.as_ref().map(|spec| {
             let sil = if spec.attached {
@@ -3492,7 +3532,12 @@ pub fn draw_windows_local_blur(
             let b: Point<i32, Physical> = (g.loc + g.size).to_physical_precise_round(scale);
             let buffer_geo = Size::from(((b.x - a.x).max(1), (b.y - a.y).max(1)));
             plan_buffer_geo = buffer_geo;
-            let src_rect = if buffer_geo != content_phys.size
+            let buffer_settled = crate::window_frame::buffer_matches_target(
+                buffer_geo,
+                content_phys.size,
+                scale,
+            );
+            let src_rect = if !buffer_settled
                 && buffer_geo.w > 0
                 && buffer_geo.h > 0
                 && content_phys.size.w > 0
@@ -3523,14 +3568,25 @@ pub fn draw_windows_local_blur(
                 )
                 .size
             };
-            natural_visual = (max_visual.is_some() && buffer_geo == visible_phys_size(frame.content))
-                || move_goal_rect(state, client)
-                    .is_some_and(|goal| buffer_geo == visible_phys_size(goal));
+            natural_visual = (max_visual.is_some()
+                && crate::window_frame::buffer_matches_target(
+                    buffer_geo,
+                    visible_phys_size(frame.content),
+                    scale,
+                ))
+                || move_goal_rect(state, client).is_some_and(|goal| {
+                    crate::window_frame::buffer_matches_target(
+                        buffer_geo,
+                        visible_phys_size(goal),
+                        scale,
+                    )
+                });
             let dst_rect = visual_phys.unwrap_or(content_phys);
-            // Interactive resize: natural, cropped by the clip.
+            // Interactive resize: natural, cropped by the clip; only for
+            // the window that owns the grab.
             // Maximize morph: anchored to the visual rect (natural
             // after the goal buffer commits, stretched before it).
-            if state.edge_resize_active && visual_phys.is_none() {
+            if client.resize_active && visual_phys.is_none() {
                 None
             } else if max_visual.is_some() {
                 Some((src_rect, visual_phys.unwrap_or(content_phys)))
@@ -6307,5 +6363,56 @@ mod tests {
             visible_y + (buffer_geo.h as f64 * scale_y).round() as i32;
         assert!((right - (content.loc.x + content.size.w)).abs() <= 1);
         assert!((bottom - (content.loc.y + content.size.h)).abs() <= 1);
+    }
+
+    #[test]
+    fn settled_chromium_oversize_is_never_resampled_or_shifted() {
+        let content =
+            Rectangle::<i32, Physical>::new((164, 198).into(), (1546, 699).into());
+        // Chromium xdg geometry is one logical pixel larger per axis.
+        let buffer = Size::<i32, Physical>::from((1547, 700));
+        // Settled (no resize grab) stays on the identity draw: no 1px
+        // downsample, so text is crisp.
+        assert_eq!(lagging_content_transform(buffer, content, false, 1.0), None);
+        // The same window resizing still crops naturally instead of
+        // stretching the old buffer.
+        assert_eq!(lagging_content_transform(buffer, content, true, 1.0), None);
+        // An unrelated window resizing no longer touches this decision:
+        // `resizing` is per-window, so still identity.
+        let unrelated = false;
+        assert_eq!(
+            lagging_content_transform(buffer, content, unrelated, 1.0),
+            None
+        );
+
+        // A genuine lag (buffer far from the frame) still stretches...
+        let lagging = Size::<i32, Physical>::from((1600, 720));
+        assert_eq!(
+            lagging_content_transform(lagging, content, false, 1.0),
+            Some((content_transform_source(content, lagging), content))
+        );
+        // ...except while this window itself owns the resize grab.
+        assert_eq!(lagging_content_transform(lagging, content, true, 1.0), None);
+
+        // Natural 1:1 crop keeps the buffer's top-left and pixel size
+        // (no fractional shift compared with a resample onto 1546x699).
+        let element = Rectangle::new(content.loc, buffer);
+        let cropped = remap_content_dst(element, content, content, true);
+        assert_eq!(cropped.loc, element.loc);
+        assert_eq!(cropped.size, buffer);
+    }
+
+    #[test]
+    fn visible_margins_clamp_biased_oversize_to_zero() {
+        use smithay::utils::{Logical, Size as LSize};
+        let geometry = Rectangle::<i32, Logical>::new((0, 0).into(), (1547, 700).into());
+        let content = LSize::<i32, Logical>::from((1546, 699));
+        // Chromium's geometry is larger than the frame content: every
+        // margin clamps to zero instead of nudging the clip rect.
+        assert_eq!(visible_margins_for(geometry, content), (0, 0, 0, 0));
+        // A geometry offset inside a larger frame still maps to margins.
+        let padded = Rectangle::<i32, Logical>::new((16, 10).into(), (100, 80).into());
+        let padded_content = LSize::<i32, Logical>::from((132, 100));
+        assert_eq!(visible_margins_for(padded, padded_content), (0, 0, 32, 20));
     }
 }

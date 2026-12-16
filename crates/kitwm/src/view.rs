@@ -141,6 +141,12 @@ pub struct ClientEntry {
     /// shadow/border/titlebar masks are frozen (stretched) instead of
     /// rebuilt per size change; rebuilt once on grab release.
     pub decoration_frozen: bool,
+    /// An interactive resize grab (compositor edge resize or client
+    /// xdg_toplevel.resize) currently targets this client. Scene uses
+    /// this per-window flag instead of the global `edge_resize_active`
+    /// so resizing one window never changes another window's content
+    /// draw path (Chromium text blurred/shifted while a sibling resized).
+    pub resize_active: bool,
     /// Calls since the shadow size last changed (rebuild hysteresis).
     pub shadow_stale_frames: u32,
     /// Calls since the border size last changed.

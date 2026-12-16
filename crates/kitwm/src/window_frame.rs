@@ -104,7 +104,8 @@ pub struct FrameInput {
     /// Committed surface geometry size, physical pixels
     /// (`window.geometry()` size converted by scale, as `buffer_geo`
     /// in `scene.rs`). This is the *visible* surface size, i.e. the
-    /// content size minus `content_insets`.
+    /// content size minus `content_insets`, plus any settled geometry
+    /// bias (see [`buffer_matches_target`]).
     pub buffer_size: Size<i32, Physical>,
     /// Client margins `(left, top, right, bottom)`, logical pixels:
     /// transparent margin around the visible surface inside the
@@ -275,6 +276,41 @@ pub fn sanitize_scale(scale: f64) -> f64 {
     } else {
         1.0
     }
+}
+
+/// Physical-pixel oversize treated as a settled geometry bias rather than
+/// resize lag: one logical pixel (Chromium reports xdg window geometry one
+/// logical pixel larger per axis than the configured content), rounded up
+/// for fractional output scales.
+#[must_use]
+pub(crate) fn settled_oversize_tolerance(scale: f64) -> i32 {
+    (sanitize_scale(scale).ceil() as i32).max(1)
+}
+
+/// Whether the committed buffer matches the target visible size, allowing
+/// only the small settled oversize caused by client geometry bias.
+///
+/// Such a buffer must be drawn 1:1 anchored at the visible top-left and
+/// clipped, never resampled: a one-pixel downsample subtly blurs text, and
+/// toggling that transform made Chromium text look clearer yet shift by a
+/// fraction of a pixel whenever another window resized.
+#[must_use]
+pub(crate) fn buffer_matches_target(
+    buffer: Size<i32, Physical>,
+    target: Size<i32, Physical>,
+    scale: f64,
+) -> bool {
+    if buffer == target {
+        return true;
+    }
+    if target.w <= 0 || target.h <= 0 || buffer.w <= 0 || buffer.h <= 0 {
+        return false;
+    }
+    let tolerance = settled_oversize_tolerance(scale);
+    buffer.w >= target.w
+        && buffer.h >= target.h
+        && buffer.w - target.w <= tolerance
+        && buffer.h - target.h <= tolerance
 }
 
 /// Clamps an eased alpha into `0..=1`. NaN becomes 0; infinities clamp
@@ -513,7 +549,7 @@ pub fn plan_window_frame(input: &FrameInput) -> WindowFramePlan {
             margin_physical(mb, scale, 1.0),
         ),
     );
-    let buffer_matches_goal = buffer_size == goal_visible_rect.size;
+    let buffer_matches_goal = buffer_matches_target(buffer_size, goal_visible_rect.size, scale);
     let current_differs = content_rect != goal_content_rect;
 
     // Mode decision, in priority order:
@@ -521,7 +557,9 @@ pub fn plan_window_frame(input: &FrameInput) -> WindowFramePlan {
     //    natural maximize/move visuals).
     // 2. Buffer lagging the goal: stretch when allowed (squish onto
     //    the current visible rect); otherwise crop at natural size
-    //    (edge-resize without a stretch permit).
+    //    (edge-resize without a stretch permit). A buffer matching the
+    //    goal within the settled geometry-bias tolerance counts as
+    //    matching: crop 1:1 instead of resampling.
     // 3. Buffer at goal but the current rect animating away from it:
     //    stretch onto the current rect (pop-in / visual scaling).
     // 4. Settled: natural identity draw.
@@ -794,6 +832,65 @@ mod tests {
         assert_eq!(plan.draw_content_rect, phys(10, 20, 200, 150));
         assert_eq!(plan.clip_rect, phys(10, 20, 400, 300));
         assert_eq!(plan.content_transform, None);
+    }
+
+    #[test]
+    fn settled_oversize_bias_crops_instead_of_stretching() {
+        // Chromium commit: configured content 1546x699, reported/committed
+        // buffer geometry 1547x700. This is settled, not resize lag.
+        let mut input = base();
+        input.goal_outer = rect(164, 198, 1546, 699);
+        input.goal_content = input.goal_outer;
+        input.buffer_size = Size::from((1547, 700));
+        input.stretch_allowed = true;
+        let plan = plan_window_frame(&input);
+        assert_eq!(plan.mode, ContentMode::NaturalCrop);
+        assert_eq!(plan.content_transform, None);
+        // Natural size anchored at the visible top-left, clipped by the
+        // frame content rect: no 1px resample, no fractional shift.
+        assert_eq!(plan.draw_content_rect, phys(164, 198, 1547, 700));
+        assert_eq!(plan.clip_rect, phys(164, 198, 1546, 699));
+
+        // Still stretching a real resize lag to cover the goal.
+        input.buffer_size = Size::from((1500, 680));
+        let plan = plan_window_frame(&input);
+        assert_eq!(plan.mode, ContentMode::Stretch);
+        assert_eq!(
+            plan.content_transform,
+            Some((phys(164, 198, 1500, 680), phys(164, 198, 1546, 699)))
+        );
+
+        // A larger oversize is not a settled bias and still stretches.
+        input.buffer_size = Size::from((1548, 700));
+        assert_eq!(plan_window_frame(&input).mode, ContentMode::Stretch);
+
+        // Fractional scale: one logical pixel rounds up to ceil(scale)
+        // physical pixels, and the settled plan stays a natural crop.
+        let mut scaled = base();
+        scaled.goal_outer = rect(10, 20, 100, 100);
+        scaled.goal_content = scaled.goal_outer;
+        scaled.buffer_size = Size::from((152, 151));
+        scaled.scale = 1.5;
+        scaled.stretch_allowed = true;
+        let plan = plan_window_frame(&scaled);
+        assert_eq!(plan.mode, ContentMode::NaturalCrop);
+        assert_eq!(plan.content_transform, None);
+        assert_eq!(plan.draw_content_rect, phys(15, 30, 152, 151));
+        assert_eq!(plan.clip_rect, phys(15, 30, 150, 150));
+    }
+
+    #[test]
+    fn buffer_matches_target_tolerates_only_settled_oversize() {
+        let target = Size::from((1546, 699));
+        assert!(buffer_matches_target(Size::from((1546, 699)), target, 1.0));
+        assert!(buffer_matches_target(Size::from((1547, 700)), target, 1.0));
+        assert!(buffer_matches_target(Size::from((1547, 699)), target, 1.0));
+        assert!(!buffer_matches_target(Size::from((1548, 700)), target, 1.0));
+        assert!(!buffer_matches_target(Size::from((1545, 699)), target, 1.0));
+        assert!(!buffer_matches_target(Size::from((1546, 698)), target, 1.0));
+        assert!(buffer_matches_target(Size::from((1546, 699)), target, 0.0));
+        assert!(buffer_matches_target(Size::from((152, 151)), Size::from((150, 150)), 1.5));
+        assert!(!buffer_matches_target(Size::from((153, 150)), Size::from((150, 150)), 1.5));
     }
 
     #[test]

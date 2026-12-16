@@ -134,13 +134,16 @@ impl XdgShellHandler for Kitwm {
 
             let grab = ResizeSurfaceGrab::start(
                 start_data,
-                window,
+                window.clone(),
                 edges.into(),
                 Rectangle::new(initial_window_location, initial_window_size),
             );
 
-            self.edge_resize_active = true;
             pointer.set_grab(self, grab, serial, Focus::Clear);
+            // Set after set_grab: installing a grab unsets the previous one,
+            // whose unset clears its own target and the global flag.
+            self.edge_resize_active = true;
+            self.set_window_resizing(&window, true);
         }
     }
 

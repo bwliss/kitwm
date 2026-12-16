@@ -310,6 +310,7 @@ impl PointerGrab<Kitwm> for ResizeSurfaceGrab {
             data.sync_pointer_resize(&self.window, self.edges, target);
         }
         data.note_edge_drag_released(&self.window);
+        data.set_window_resizing(&self.window, false);
         data.edge_resize_active = false;
         for view in &mut data.views {
             for client in &mut view.clients {
