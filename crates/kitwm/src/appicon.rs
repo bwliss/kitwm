@@ -473,11 +473,9 @@ pub fn load_icon_file(path: &Path) -> Option<DecodedIcon> {
 }
 
 /// Filters an icon down so its longest edge fits `max_edge`
-/// (Lanczos3, aspect preserved). Blitting a large source into a
-/// ~26px slot skips several texels per step and aliases hard, so
-/// the bar pre-filters to about twice the slot and lets its own
-/// bilinear fit handle the rest. Returns `None` for degenerate or
-/// already-small input, leaving the caller the original.
+/// (Lanczos3, aspect preserved, premultiplied alpha). Returns
+/// `None` for degenerate or already-small input, leaving the
+/// caller the original.
 pub fn downscale_for_slot(
     icon: &DecodedIcon,
     max_edge: u32,
@@ -491,13 +489,33 @@ pub fn downscale_for_slot(
     }
     let new_w = ((f64::from(icon.w) * scale).round() as u32).max(1);
     let new_h = ((f64::from(icon.h) * scale).round() as u32).max(1);
-    let image = image::RgbaImage::from_raw(icon.w, icon.h, icon.rgba.clone())?;
+    // Filter with premultiplied alpha: resizing straight RGBA lets
+    // the colour of transparent border pixels bleed into antialiased
+    // icon edges (the pale fringe around dark rounded tiles).
+    let mut image = image::RgbaImage::from_raw(icon.w, icon.h, icon.rgba.clone())?;
+    for pixel in image.pixels_mut() {
+        let alpha = u32::from(pixel[3]);
+        for c in 0..3 {
+            pixel[c] = ((u32::from(pixel[c]) * alpha + 127) / 255) as u8;
+        }
+    }
     let resized =
-        image::imageops::resize(&image, new_w, new_h, image::imageops::FilterType::Triangle);
+        image::imageops::resize(&image, new_w, new_h, image::imageops::FilterType::Lanczos3);
+    let mut rgba = resized.into_raw();
+    for pixel in rgba.chunks_exact_mut(4) {
+        let alpha = u32::from(pixel[3]);
+        if alpha == 0 {
+            pixel[..3].fill(0);
+        } else if alpha < 255 {
+            for c in 0..3 {
+                pixel[c] = ((u32::from(pixel[c]) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
     Some(std::sync::Arc::new(DecodedIcon {
         w: new_w,
         h: new_h,
-        rgba: resized.into_raw(),
+        rgba,
     }))
 }
 

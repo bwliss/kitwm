@@ -5134,7 +5134,7 @@ pub fn draw_layers(
             ),
             Uniform::new("alpha", UniformValue::_1f(alpha)),
         ];
-        MASK_TEXTURES.with(|cell| {
+        let result = MASK_TEXTURES.with(|cell| {
             let mut textures = cell.borrow_mut();
             for (name, tex) in [
                 ("clarion_tex", blur_tex.clone()),
@@ -5147,17 +5147,23 @@ pub fn draw_layers(
                     textures.insert(name.to_owned(), tex);
                 }
             }
-            if let Err(err) = frame.draw_animation_shader(
+            let result = frame.draw_animation_shader(
                 program,
                 &textures,
                 &uniforms,
                 Rectangle::<f64, Buffer>::new((0.0, 0.0).into(), (1.0, 1.0).into()),
                 inner,
                 &[Rectangle::from_size(inner.size)],
-            ) {
-                tracing::warn!(?err, "layer glass masked draw failed");
-            }
+            );
+            // The draw cloned its texture references into the frame;
+            // release this cache's extra holds so retired glass captures
+            // can be recycled/reused instead of staying pinned.
+            textures.clear();
+            result
         });
+        if let Err(err) = result {
+            tracing::warn!(?err, "layer glass masked draw failed");
+        }
     }
 
     // Fast path: every entry is cached/skipped, so the whole band is
@@ -5217,10 +5223,35 @@ pub fn draw_layers(
                 let capture_size: smithay::utils::Size<i32, Buffer> =
                     (capture.size.w, capture.size.h).into();
                 let started = std::time::Instant::now();
+                // Reuse the previous capture/blur textures for this entry
+                // when the miss is a fresh backdrop (the common case for
+                // an animating scene under glass): the cache entry was
+                // marked stale, not dropped. Otherwise a 60fps visualiser
+                // under the dock allocates new Vulkan images every frame.
+                let mut reusable_sharp = None;
+                if let Some((_, _, _, old_blurred, old_sharp, _)) =
+                    state.layer_blur_cache.remove(&entry.id)
+                {
+                    if old_sharp.width == capture.size.w as u32
+                        && old_sharp.height == capture.size.h as u32
+                        && old_sharp.format() == Some(capture_format)
+                    {
+                        reusable_sharp = Some(old_sharp);
+                    } else {
+                        renderer.recycle_offscreen(old_sharp);
+                    }
+                    // Drop the stale blurred output before blur.render so
+                    // NativeBlur can rotate its own retired output back in.
+                    drop(old_blurred);
+                }
                 // One capture serves both the sharp replacement mix
                 // and the blur input (the blur job only reads it).
                 let source: &mut copland::vulkan::VulkanTexture = &mut *target;
-                let captured = match renderer.create_buffer(capture_format, capture_size) {
+                let sharp = match reusable_sharp {
+                    Some(sharp) => Ok(sharp),
+                    None => renderer.create_buffer(capture_format, capture_size),
+                };
+                let captured = match sharp {
                     Ok(sharp) => match capture_target_region_deadline(
                         renderer,
                         source,

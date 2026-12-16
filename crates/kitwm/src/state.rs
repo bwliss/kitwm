@@ -2149,98 +2149,33 @@ impl Kitwm {
     /// are drawn after the windows phase and cannot affect window
     /// backdrops.
     ///
-    /// Layer backdrops (`layer_backdrop_version`) are invalidated
-    /// separately: any commit drawn below a layer surface whose
-    /// geometry intersects that layer surface — Background/Bottom
-    /// commits under Top/Overlay glass, window commits under it
-    /// (even a lone window the panel sits over), or a lower layer
-    /// surface committing under it. The committing surface's own
-    /// layer is excluded: a panel animating its own content does
-    /// not change the scene beneath itself, so self-commits must
-    /// not churn its patch (Lucid panels commit at animation rate).
-    /// Both bumps are intersect-gated so a localized widget commit
-    /// (clock, visualizer) invalidates nothing it does not cover.
+    /// Layer glass backdrops are invalidated per affected surface:
+    /// any commit below a glass layer target whose damage intersects
+    /// that target's frosted bbox removes just that target's cached
+    /// backdrop (the next present recaptures it). This keeps an
+    /// animating desktop visualiser realtime under the dock without
+    /// forcing the top bar or unrelated glass panels to recapture,
+    /// and keeps window animations from invalidating layer glass they
+    /// never overlap.
     ///
-    /// Gating is tighter than whole-surface geometry:
-    /// - When the commit carries damage and the surface is a root
-    ///   with a known output origin (layer root -> layer geometry,
-    ///   window root -> frame content), only the damaged rects
-    ///   (translated, +2px slack) count. A fullscreen shell canvas
-    ///   ticking its clock no longer bumps anything the clock does
-    ///   not overlap. Damage-less commits, subsurfaces/popups and
-    ///   scaled/offset/rotated buffers fall back to whole geometry.
-    /// - Layer targets use their glass content rect (alpha bbox
-    ///   from the mask cache) expanded by the blur margin instead
-    ///   of the full layer geometry; surfaces whose cached mask
-    ///   proves they draw no patch (max alpha ~0) never bump.
-    /// - Same-band targets only count when stacked *above* the
-    ///   committer: captures are sequential in draw order, so a
-    ///   lower surface's backdrop cannot contain the committer.
-    /// Compositor-side geometry changes (drags, layout) are not
-    /// commits and stay covered by `layer_scene_hash` in the
-    /// renderer; window backdrops additionally keep the
-    /// rect-exact cache key (a moved window recaptures by rect
-    /// mismatch on the next present).
+    /// Both bumps are damage/intersection gated so localized widget
+    /// commits (clock, visualizer) invalidate only what they cover.
+    /// Same-band targets only count when stacked *above* the committer:
+    /// captures are sequential in draw order.
     pub fn note_backdrop_commit(&mut self, surface: &WlSurface) {
-        // Layer-surface commits (shell-internal animations: clocks,
-        // media, dock jelly) must not bump backdrop versions: the
-        // scene beneath glass/windows does not change when the shell
-        // animates its own widgets, and recapturing on every shell
-        // tick was a dominant frame cost (layers ~35ms/frame). Real
-        // backdrop changes come from window commits (below) and from
-        // compositor-side geometry changes (layer scene hash).
-        if self.is_layer_owned_surface(surface) {
-            // Lower-band layer content is part of every backdrop
-            // above the band: bump the per-band epochs the shared
-            // xray sources key on (Background bumps both, Bottom
-            // bumps full only). No per-window invalidation here —
-            // window backdrops fold these epochs into their
-            // per-entry signatures, and layer glass keeps its own
-            // version.
-            let root = Self::surface_root_surface(surface);
-            'owned: for output in self.space.outputs() {
-                let map = layer_map_for_output(output);
-                for layer in map.layers() {
-                    let layer_root = layer.wl_surface();
-                    if layer_root == surface
-                        || layer_root == &root
-                        || PopupManager::popups_for_surface(layer_root).any(
-                            |(popup, _)| {
-                                popup.wl_surface() == surface
-                                    || popup.wl_surface() == &root
-                            },
-                        )
-                    {
-                        match layer.layer() {
-                            Layer::Background => {
-                                self.xray_epoch_bg = self.xray_epoch_bg.wrapping_add(1);
-                                self.xray_epoch_full = self.xray_epoch_full.wrapping_add(1);
-                            }
-                            Layer::Bottom => {
-                                self.xray_epoch_full = self.xray_epoch_full.wrapping_add(1);
-                            }
-                            _ => {}
-                        }
-                        break 'owned;
-                    }
-                }
-            }
-            return;
-        }
         use smithay::reexports::wayland_server::Resource as _;
 
         let root = Self::surface_root_surface(surface);
         // Some(true): below-windows layer owning this surface.
         // Some(false): Top/Overlay layer owning it.
-        // None: no layer owns it; fall through to the window check.
+        // None: no layer owns it; treat as a window commit.
         let mut layer_owned: Option<bool> = None;
         let mut layer_geo: Option<Rectangle<i32, smithay::utils::Logical>> = None;
         // Rank of the committing surface (2 = window phase).
         let mut commit_rank: i32 = 2;
         // Object id of the owning layer root, to exclude self below.
         let mut commit_layer_root: Option<ObjectId> = None;
-        // Band position of the committer for the same-band stacking
-        // gate below (draw order within its band on its output).
+        // Band position of the committer for same-band stacking gate.
         let mut commit_output_name: Option<String> = None;
         let mut commit_band_index: Option<usize> = None;
         for output in self.space.outputs() {
@@ -2263,6 +2198,16 @@ impl Kitwm {
                         .layers_on(layer.layer())
                         .position(|candidate| candidate.wl_surface().id() == layer_root.id());
                     layer_geo = map.layer_geometry(layer);
+                    match layer.layer() {
+                        Layer::Background => {
+                            self.xray_epoch_bg = self.xray_epoch_bg.wrapping_add(1);
+                            self.xray_epoch_full = self.xray_epoch_full.wrapping_add(1);
+                        }
+                        Layer::Bottom => {
+                            self.xray_epoch_full = self.xray_epoch_full.wrapping_add(1);
+                        }
+                        _ => {}
+                    }
                     break;
                 }
             }
@@ -2270,10 +2215,7 @@ impl Kitwm {
                 break;
             }
         }
-        // Does this commit intersect any layer surface drawn at or
-        // above its rank (excluding its own layer)? Unknown commit
-        // geometry (surface with no buffer/geometry yet, window
-        // popup) counts as intersecting, mirroring the window rule.
+        // Does this commit intersect any window surface below?
         let commit_geo = match layer_geo {
             Some(geo) => Some(geo),
             None => self
@@ -2400,64 +2342,73 @@ impl Kitwm {
                 },
             }
         };
-        let hits_layer = {
-            let mut hits = false;
-            'outputs: for output in self.space.outputs() {
-                let scale = output.current_scale().fractional_scale();
-                let map = layer_map_for_output(output);
-                for layer in map.layers() {
-                    let rank = Self::layer_band_rank(layer.layer());
-                    if rank < commit_rank {
-                        continue;
-                    }
-                    if commit_layer_root == Some(layer.wl_surface().id()) {
-                        continue;
-                    }
-                    // Same band: only surfaces stacked above the
-                    // committer (later in draw order) can contain
-                    // its pixels in a sequential capture.
-                    if rank == commit_rank
-                        && commit_output_name.as_deref() == Some(output.name().as_str())
-                        && let (Some(commit_index), Some(index)) = (
-                            commit_band_index,
-                            map.layers_on(layer.layer())
-                                .position(|c| c.wl_surface().id() == layer.wl_surface().id()),
-                        )
-                        && index <= commit_index
+        // Which layer-glass targets sit above this commit and overlap
+        // its damage? Only those caches are dropped; unaffected glass
+        // (e.g. the top bar during a bottom visualiser tick) stays
+        // cached.
+        let mut hit_layer_glass: Vec<ObjectId> = Vec::new();
+        for output in self.space.outputs() {
+            let scale = output.current_scale().fractional_scale();
+            let map = layer_map_for_output(output);
+            for layer in map.layers() {
+                let band = layer.layer();
+                let rank = Self::layer_band_rank(band);
+                if rank < commit_rank {
+                    continue;
+                }
+                let id = layer.wl_surface().id();
+                if commit_layer_root == Some(id.clone()) {
+                    continue;
+                }
+                // Same band: only surfaces stacked above the committer
+                // (later in draw order) can contain its pixels in a
+                // sequential capture.
+                if rank == commit_rank
+                    && commit_output_name.as_deref() == Some(output.name().as_str())
+                    && let (Some(commit_index), Some(index)) = (
+                        commit_band_index,
+                        map.layers_on(band)
+                            .position(|candidate| candidate.wl_surface().id() == id),
+                    )
+                    && index <= commit_index
+                {
+                    continue;
+                }
+                let Some(geo) = map.layer_geometry(layer) else {
+                    if commit_rects.is_none() && commit_geo.is_none()
+                        && self.layer_blur_cache.contains_key(&id)
                     {
-                        continue;
+                        hit_layer_glass.push(id);
                     }
-                    let Some(geo) = map.layer_geometry(layer) else {
-                        if commit_rects.is_none() && commit_geo.is_none() {
-                            hits = true;
-                            break 'outputs;
-                        }
-                        continue;
-                    };
-                    let target = match glass_inner(layer.wl_surface().id(), geo, scale) {
-                        Some(None) => continue,
-                        Some(Some(inner)) => expand(inner, blur_margin),
-                        None => geo,
-                    };
-                    if intersects_commit(target) {
-                        hits = true;
-                        break 'outputs;
-                    }
+                    continue;
+                };
+                let target = match glass_inner(id.clone(), geo, scale) {
+                    Some(None) => continue,
+                    Some(Some(inner)) => expand(inner, blur_margin),
+                    None => geo,
+                };
+                if self.layer_blur_cache.contains_key(&id) && intersects_commit(target) {
+                    hit_layer_glass.push(id);
                 }
             }
-            hits
-        };
+        }
+        for id in hit_layer_glass {
+            // Keep the cached textures alive (marked stale) so the next
+            // present can reuse them in place instead of allocating a
+            // fresh capture/blur pair every animation frame.
+            if let Some(entry) = self.layer_blur_cache.get_mut(&id)
+                && entry.0 != u64::MAX
+            {
+                entry.0 = u64::MAX;
+                if Self::zdebug() {
+                    tracing::debug!(?id, "layer glass invalidated");
+                }
+            }
+        }
         match layer_owned {
             Some(true) => {
-                // Only invalidate when the committing surface can
-                // actually be part of a blurred window's backdrop:
-                // its geometry must intersect some window's outer
-                // rect. Localized below-window widgets (clocks,
-                // visualizers) committing at animation rate used to
-                // churn the global version every present, forcing a
-                // capture+blur per window per present (88% cache
-                // misses measured under Lucid) and strobing the
-                // whole shell through uneven frame times.
+                // Layer content below the windows phase can also be
+                // part of a blurred window's backdrop.
                 let hits_window = match &commit_rects {
                     Some(rects) => self
                         .views
@@ -2481,40 +2432,8 @@ impl Kitwm {
                         tracing::debug!(version = self.backdrop_version, damage = commit_rects.is_some(), "backdrop bump: layer-below commit");
                     }
                 }
-                if hits_layer {
-                    self.layer_backdrop_version =
-                        self.layer_backdrop_version.wrapping_add(1);
-                    if Self::zdebug() {
-                        tracing::debug!(version = self.layer_backdrop_version, damage = commit_rects.is_some(), "layer backdrop bump: layer-below commit");
-                    }
-                }
             }
-            Some(false) => {
-                if hits_layer {
-                    self.layer_backdrop_version =
-                        self.layer_backdrop_version.wrapping_add(1);
-                    if Self::zdebug() {
-                        tracing::debug!(version = self.layer_backdrop_version, damage = commit_rects.is_some(), "layer backdrop bump: upper-layer commit");
-                    }
-                }
-            }
-            None => {
-                // Window commits no longer bump the global backdrop
-                // version: each blurred window folds the identity,
-                // geometry and texture commits of every window beneath
-                // it into a per-entry signature (see
-                // draw_windows_local_blur), so a lower window's commit
-                // invalidates exactly the backdrops that can contain
-                // it — and typing in an upper window invalidates
-                // nothing at all.
-                if hits_layer {
-                    self.layer_backdrop_version =
-                        self.layer_backdrop_version.wrapping_add(1);
-                    if Self::zdebug() {
-                        tracing::debug!(version = self.layer_backdrop_version, damage = commit_rects.is_some(), "layer backdrop bump: window commit");
-                    }
-                }
-            }
+            Some(false) | None => {}
         }
     }
 

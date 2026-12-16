@@ -2184,19 +2184,20 @@ impl Bar {
         if let Some(icon_x) = icon_x {
             let icon_y = shadow_pad + (self.height - icon_size) / 2;
             if let Some(icon_arc) = &self.icon {
-                // Resolved app icon: bilinear-sampled into the icon
-                // box (fit-inside, centered) under the rounded clip.
-                // Large sources are filtered down to about twice the
-                // slot first (see appicon::downscale_for_slot):
-                // sampling a 256px raster at ~26px skips texels and
-                // the artwork's own edges come out jagged. The bar
-                // raster is cached, so this runs once per style.
-                // Prefilter to exactly the slot size: the blit then
-                // samples ~1:1 (no spaced bilinear taps aliasing the
-                // glyph edges), and the triangle kernel is the AA.
+                // Resolved app icon, rendered supersampled into the
+                // icon box (fit-inside, centered) under the rounded
+                // clip. Sampling a 256px raster at ~18px skips texels
+                // and styles the nonlinear monochrome mask per final
+                // pixel, which leaves jagged white fringes on detailed
+                // glyphs. Pre-filter to a
+                // supersampled grid, evaluate colour/alpha and the
+                // monochrome mask per subpixel, then box-average into
+                // the slot pixel so the mask edges stay smooth.
+                const SS: u32 = 4;
                 let slot = icon_size.max(1) as u32;
-                let filtered = if icon_arc.w > slot || icon_arc.h > slot {
-                    crate::appicon::downscale_for_slot(icon_arc, slot)
+                let hi_edge = slot.saturating_mul(SS).max(1);
+                let filtered = if icon_arc.w > hi_edge || icon_arc.h > hi_edge {
+                    crate::appicon::downscale_for_slot(icon_arc, hi_edge)
                 } else {
                     None
                 };
@@ -2302,26 +2303,87 @@ impl Bar {
                     (bg, opaque.len() <= 2)
                 };
                 let bg_luma = (0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2]) / 255.0;
+                let mut accent = style.buttons[MAXIMIZE].color;
+                if accent[0] + accent[1] + accent[2] < 0.08 {
+                    accent = style.foreground;
+                }
+                let inv_ss = 1.0 / SS as f32;
+                let inv_samples = 1.0 / (SS * SS) as f32;
                 for py in 0..icon_size {
                     for px in 0..icon_size {
-                        let sdf = rounded_sdf(
+                        // The rounded slot clip keeps its analytic
+                        // pixel-centre AA; supersampling only feeds
+                        // the icon's own alpha/colour and glyph mask.
+                        let cov = fill_coverage(rounded_sdf(
                             px as f32 + 0.5,
                             py as f32 + 0.5,
                             dst,
                             dst,
                             radii,
-                        );
-                        let cov = fill_coverage(sdf);
+                        ));
                         if cov <= 0.0 {
                             continue;
                         }
-                        let fx = ((px as f32 + 0.5 - off_x) / fit - 0.5)
-                            .clamp(0.0, iw - 1.0);
-                        let fy = ((py as f32 + 0.5 - off_y) / fit - 0.5)
-                            .clamp(0.0, ih - 1.0);
-                        let src = sample(fx, fy);
-                        let fa = (src[3] / 255.0) * cov;
-                        if fa <= 0.0 {
+                        let mut sum_rgb = [0.0f32; 3];
+                        let mut sum_a = 0.0f32;
+                        for sy in 0..SS {
+                            let y_dst = py as f32 + (sy as f32 + 0.5) * inv_ss;
+                            for sx in 0..SS {
+                                let x_dst = px as f32 + (sx as f32 + 0.5) * inv_ss;
+                                let fx = ((x_dst - off_x) / fit - 0.5)
+                                    .clamp(0.0, iw - 1.0);
+                                let fy = ((y_dst - off_y) / fit - 0.5)
+                                    .clamp(0.0, ih - 1.0);
+                                let src = sample(fx, fy);
+                                let fa = src[3] / 255.0;
+                                if fa <= 0.0 {
+                                    continue;
+                                }
+                                let alpha = if style.icon_monochrome {
+                                    let mask = if symbolic {
+                                        1.0
+                                    } else {
+                                        let luma = (0.299 * src[0]
+                                            + 0.587 * src[1]
+                                            + 0.114 * src[2])
+                                            / 255.0;
+                                        if bg_luma > 0.5 {
+                                            (luma / bg_luma.max(0.001))
+                                                .clamp(0.0, 1.0)
+                                                .powi(2)
+                                        } else {
+                                            let d = (((src[0] - bg_rgb[0]).powi(2)
+                                                + (src[1] - bg_rgb[1]).powi(2)
+                                                + (src[2] - bg_rgb[2]).powi(2))
+                                                / 3.0)
+                                                .sqrt()
+                                                / 255.0;
+                                            let n = (d * 1.8).clamp(0.0, 1.0);
+                                            let t = ((n - 0.15) / 0.6).clamp(0.0, 1.0);
+                                            t * t * (3.0 - 2.0 * t)
+                                        }
+                                    };
+                                    fa * mask
+                                } else {
+                                    fa
+                                };
+                                if alpha <= 0.0 {
+                                    continue;
+                                }
+                                if style.icon_monochrome {
+                                    for c in 0..3 {
+                                        sum_rgb[c] += accent[c] * alpha;
+                                    }
+                                } else {
+                                    for c in 0..3 {
+                                        sum_rgb[c] += (src[c] / 255.0) * fa;
+                                    }
+                                }
+                                sum_a += alpha;
+                            }
+                        }
+                        let a = (sum_a * inv_samples * cov).clamp(0.0, 1.0);
+                        if a <= 0.0 {
                             continue;
                         }
                         if let Some(index) = pixel_index(
@@ -2330,73 +2392,16 @@ impl Bar {
                             shadow_pad + icon_x + px,
                             icon_y + py,
                         ) {
-                            // Monochrome: symbolic icons (transparent
-                            // background) use their alpha as the mask;
-                            // full-bleed art uses luminance so the logo
-                            // survives. The result is then tinted with
-                            // the accent. With the option off the
-                            // artwork keeps its colours.
-                            let mut accent = style.buttons[MAXIMIZE].color;
-                            if accent[0] + accent[1] + accent[2] < 0.08 {
-                                accent = style.foreground;
+                            for c in 0..3 {
+                                let contribution = sum_rgb[c] * inv_samples * cov * 255.0;
+                                let dst_v = pixels[index + c] as f32;
+                                pixels[index + c] = (contribution
+                                    + dst_v * (1.0 - a))
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8;
                             }
-                            let blend_alpha = if style.icon_monochrome {
-                                let mask = if symbolic {
-                                    1.0
-                                } else {
-                                    let luma = (0.299 * src[0]
-                                        + 0.587 * src[1]
-                                        + 0.114 * src[2])
-                                        / 255.0;
-                                    if bg_luma > 0.5 {
-                                        // Light tile: tint the tile itself
-                                        // and let darker logo shapes shade
-                                        // through, matching the dock's
-                                        // grayscale-then-accent pass.
-                                        (luma / bg_luma.max(0.001))
-                                            .clamp(0.0, 1.0)
-                                            .powi(2)
-                                    } else {
-                                        // Dark tile: drop the backdrop and
-                                        // keep contrasting ink as the accent
-                                        // silhouette; threshold kills tile
-                                        // gradients so no dark/outlined box
-                                        // shows around the glyph.
-                                        let d = (((src[0] - bg_rgb[0]).powi(2)
-                                            + (src[1] - bg_rgb[1]).powi(2)
-                                            + (src[2] - bg_rgb[2]).powi(2))
-                                            / 3.0)
-                                            .sqrt()
-                                            / 255.0;
-                                        let n = (d * 1.8).clamp(0.0, 1.0);
-                                        let t = ((n - 0.15) / 0.6).clamp(0.0, 1.0);
-                                        t * t * (3.0 - 2.0 * t)
-                                    }
-                                };
-                                let alpha = fa * mask;
-                                for c in 0..3 {
-                                    let contribution = accent[c] * 255.0 * alpha;
-                                    let dst_v = pixels[index + c] as f32;
-                                    pixels[index + c] = (contribution
-                                        + dst_v * (1.0 - alpha))
-                                        .round()
-                                        .clamp(0.0, 255.0) as u8;
-                                }
-                                alpha
-                            } else {
-                                for c in 0..3 {
-                                    let contribution = src[c] * fa;
-                                    let dst_v = pixels[index + c] as f32;
-                                    pixels[index + c] = (contribution
-                                        + dst_v * (1.0 - fa))
-                                        .round()
-                                        .clamp(0.0, 255.0) as u8;
-                                }
-                                fa
-                            };
                             let dst_a = pixels[index + 3] as f32;
-                            pixels[index + 3] = (blend_alpha * 255.0
-                                + dst_a * (1.0 - blend_alpha))
+                            pixels[index + 3] = (a * 255.0 + dst_a * (1.0 - a))
                                 .round()
                                 .clamp(0.0, 255.0) as u8;
                         }

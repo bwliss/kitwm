@@ -46,10 +46,28 @@ impl SeatHandler for Kitwm {
         // so PointerHandle::current_focus() here would re-lock it and
         // self-deadlock the main thread. The input handler tracks the
         // focus surface in `pointer_focus_surface` instead.
+        let mut changed = false;
         if let Some(surface) = &self.pointer_focus_surface {
-            self.client_cursor = Some((surface.clone(), image.clone()));
+            let same = self
+                .client_cursor
+                .as_ref()
+                .is_some_and(|(known, status)| known == surface && status == &image);
+            if !same {
+                self.client_cursor = Some((surface.clone(), image.clone()));
+                changed = true;
+            }
         }
-        self.cursor_status = image;
+        if self.cursor_status != image {
+            self.cursor_status = image;
+            changed = true;
+        }
+        // Cursor-shape requests (wp_cursor_shape / wl_pointer.set_cursor,
+        // including XWayland surfaces) arrive asynchronously after the
+        // motion frame. Without a redraw the previous arrow stays on
+        // screen over text fields and buttons.
+        if changed {
+            self.mark_dirty();
+        }
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
