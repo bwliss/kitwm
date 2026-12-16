@@ -182,6 +182,12 @@ impl VulkanTexture {
         self.inner.image
     }
 
+    /// Whether sampling this texture needs its vertical coordinate flipped.
+    #[must_use]
+    pub fn is_y_inverted(&self) -> bool {
+        self.y_inverted
+    }
+
     /// Debug accessors used by Kit's integration probes.
     #[must_use]
     pub fn debug_layout(&self) -> vk::ImageLayout {

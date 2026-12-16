@@ -667,14 +667,50 @@ impl VulkanRenderer {
         self.update_memory_texture_regions_impl(texture, data, None, regions, false)
     }
 
-    fn update_memory_texture_regions_impl(
+    pub(super) fn update_memory_texture_packed_regions_filled_deferred<T, E>(
         &self,
         texture: &VulkanTexture,
-        data: &[u8],
-        source_stride: Option<usize>,
         regions: &[Rectangle<i32, Buffer>],
-        wait: bool,
-    ) -> Result<Option<PendingUpload>, vk::Result> {
+        fill: impl FnOnce(&mut [u8]) -> Result<T, E>,
+    ) -> Result<(Option<PendingUpload>, T), PackedUploadError<E>> {
+        let plan = self
+            .packed_upload_plan(texture, regions)
+            .map_err(PackedUploadError::Vk)?;
+        if plan.regions.is_empty() {
+            let value = fill(&mut []).map_err(PackedUploadError::Fill)?;
+            return Ok((None, value));
+        }
+        let ctx = self
+            .ctx
+            .as_ref()
+            .ok_or(PackedUploadError::Vk(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        let mut upload =
+            Upload::acquire(ctx, plan.size, texture).map_err(PackedUploadError::Vk)?;
+        let device = &ctx.device;
+        let value = unsafe {
+            let ptr = device
+                .map_memory(
+                    upload.memory(),
+                    0,
+                    vk::WHOLE_SIZE,
+                    vk::MemoryMapFlags::empty(),
+                )
+                .map_err(PackedUploadError::Vk)? as *mut u8;
+            let result = fill(std::slice::from_raw_parts_mut(ptr, plan.size));
+            device.unmap_memory(upload.memory());
+            result.map_err(PackedUploadError::Fill)?
+        };
+        let pending = self
+            .submit_packed_upload(texture, upload, &plan.copies, false)
+            .map_err(PackedUploadError::Vk)?;
+        Ok((pending, value))
+    }
+
+    fn packed_upload_plan(
+        &self,
+        texture: &VulkanTexture,
+        regions: &[Rectangle<i32, Buffer>],
+    ) -> Result<PackedUploadPlan, vk::Result> {
         let invalid = vk::Result::ERROR_INITIALIZATION_FAILED;
         let ctx = self.ctx.as_ref().ok_or(invalid)?;
         if !Arc::ptr_eq(ctx, &texture.inner.ctx)
@@ -697,9 +733,6 @@ impl VulkanRenderer {
         } else {
             4
         };
-        if let Some(stride) = source_stride {
-            source_layout_bpp(texture.width, texture.height, stride, data.len(), bpp)?;
-        }
         let mut size = 0usize;
         let mut copies = Vec::new();
         let mut nonempty = Vec::new();
@@ -716,7 +749,6 @@ impl VulkanRenderer {
             if region.size.is_empty() {
                 continue;
             }
-            // Vulkan copy regions must not overlap in destination memory.
             if nonempty
                 .iter()
                 .any(|other: &Rectangle<i32, Buffer>| other.overlaps(*region))
@@ -749,38 +781,24 @@ impl VulkanRenderer {
             size = size.checked_add(bytes).ok_or(invalid)?;
             nonempty.push(*region);
         }
-        if source_stride.is_none() && data.len() != size {
-            return Err(invalid);
-        }
-        if nonempty.is_empty() {
-            return Ok(None);
-        }
-        let mut upload = Upload::acquire(ctx, size, texture)?;
+        Ok(PackedUploadPlan {
+            bpp,
+            size,
+            copies,
+            regions: nonempty,
+        })
+    }
+
+    fn submit_packed_upload(
+        &self,
+        texture: &VulkanTexture,
+        mut upload: Upload,
+        copies: &[vk::BufferImageCopy],
+        wait: bool,
+    ) -> Result<Option<PendingUpload>, vk::Result> {
+        let invalid = vk::Result::ERROR_INITIALIZATION_FAILED;
+        let ctx = self.ctx.as_ref().ok_or(invalid)?;
         let device = &ctx.device;
-        unsafe {
-            let ptr = device.map_memory(
-                upload.memory(),
-                0,
-                vk::WHOLE_SIZE,
-                vk::MemoryMapFlags::empty(),
-            )? as *mut u8;
-            for (region, copy) in nonempty.iter().zip(&copies) {
-                let row = region.size.w as usize * bpp;
-                for y in 0..region.size.h as usize {
-                    let offset = if let Some(stride) = source_stride {
-                        (region.loc.y as usize + y) * stride + region.loc.x as usize * bpp
-                    } else {
-                        copy.buffer_offset as usize + y * row
-                    };
-                    std::ptr::copy_nonoverlapping(
-                        data.as_ptr().add(offset),
-                        ptr.add(copy.buffer_offset as usize + y * row),
-                        row,
-                    );
-                }
-            }
-            device.unmap_memory(upload.memory());
-        }
         {
             let _lock = ctx.command_lock.lock().unwrap();
             unsafe {
@@ -817,7 +835,7 @@ impl VulkanRenderer {
                     upload.buffer(),
                     texture.image(),
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &copies,
+                    copies,
                 );
                 let after = vk::ImageMemoryBarrier::default()
                     .image(texture.image())
@@ -844,7 +862,6 @@ impl VulkanRenderer {
                     upload.fence,
                 )?;
                 upload.submitted = true;
-                // A timeout does not roll back a successful GPU submission.
                 texture
                     .current_layout()
                     .set(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
@@ -853,11 +870,78 @@ impl VulkanRenderer {
         if wait {
             super::wait_for_fences(device, &[upload.fence])?;
             upload.submitted = false;
+            Ok(None)
         } else {
-            return Ok(Some(upload.into_pending()));
+            Ok(Some(upload.into_pending()))
         }
-        Ok(None)
     }
+
+    fn update_memory_texture_regions_impl(
+        &self,
+        texture: &VulkanTexture,
+        data: &[u8],
+        source_stride: Option<usize>,
+        regions: &[Rectangle<i32, Buffer>],
+        wait: bool,
+    ) -> Result<Option<PendingUpload>, vk::Result> {
+        let invalid = vk::Result::ERROR_INITIALIZATION_FAILED;
+        let plan = self.packed_upload_plan(texture, regions)?;
+        if let Some(stride) = source_stride {
+            source_layout_bpp(
+                texture.width,
+                texture.height,
+                stride,
+                data.len(),
+                plan.bpp,
+            )?;
+        }
+        if source_stride.is_none() && data.len() != plan.size {
+            return Err(invalid);
+        }
+        if plan.regions.is_empty() {
+            return Ok(None);
+        }
+        let ctx = self.ctx.as_ref().ok_or(invalid)?;
+        let mut upload = Upload::acquire(ctx, plan.size, texture)?;
+        let device = &ctx.device;
+        unsafe {
+            let ptr = device.map_memory(
+                upload.memory(),
+                0,
+                vk::WHOLE_SIZE,
+                vk::MemoryMapFlags::empty(),
+            )? as *mut u8;
+            for (region, copy) in plan.regions.iter().zip(&plan.copies) {
+                let row = region.size.w as usize * plan.bpp;
+                for y in 0..region.size.h as usize {
+                    let offset = if let Some(stride) = source_stride {
+                        (region.loc.y as usize + y) * stride + region.loc.x as usize * plan.bpp
+                    } else {
+                        copy.buffer_offset as usize + y * row
+                    };
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr().add(offset),
+                        ptr.add(copy.buffer_offset as usize + y * row),
+                        row,
+                    );
+                }
+            }
+            device.unmap_memory(upload.memory());
+        }
+        self.submit_packed_upload(texture, upload, &plan.copies, wait)
+    }
+}
+
+struct PackedUploadPlan {
+    bpp: usize,
+    size: usize,
+    copies: Vec<vk::BufferImageCopy>,
+    regions: Vec<Rectangle<i32, Buffer>>,
+}
+
+pub(super) enum PackedUploadError<E> {
+    Vk(vk::Result),
+    Fill(E),
 }
 
 /// Own partially initialized upload/download resources with pooled buffer/fences.

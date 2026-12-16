@@ -117,20 +117,23 @@ fn init_vulkan(
             }
             NativeWindowEvent::Redraw => {
                 if state.frame_needed() {
-                    let (callbacks_due, failed) =
+                    let (callbacks_due, retry_delay) =
                         match vulkan.render(window.as_ref(), state, &output, &mut damage_tracker) {
-                            Ok(due) => (due, false),
+                            Ok(due) => (due, None),
                             Err(err) => {
-                                tracing::error!(?err, "Vulkan frame failed");
-                                (false, true)
+                                if is_busy_error(&err) {
+                                    tracing::debug!(?err, "Vulkan frame deferred");
+                                    (false, Some(Duration::from_millis(1)))
+                                } else {
+                                    tracing::error!(?err, "Vulkan frame failed");
+                                    (false, Some(Duration::from_millis(16)))
+                                }
                             }
                         };
                     finish_frame(state, &output, callbacks_due);
                     if state.frame_needed() {
-                        if failed {
-                            // No present happened to pace us; avoid a
-                            // busy retry loop on a persistent failure.
-                            std::thread::sleep(Duration::from_millis(16));
+                        if let Some(delay) = retry_delay {
+                            std::thread::sleep(delay);
                         }
                         window.request_redraw();
                     }
@@ -266,6 +269,14 @@ fn make_output(state: &mut Kitwm, mode: Mode, transform: Transform) -> Output {
     output.set_preferred(mode);
     state.add_output(output.clone());
     output
+}
+
+fn is_busy_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<copland::vulkan::NativeError>()
+            .is_some_and(copland::vulkan::NativeError::is_busy)
+    })
 }
 
 fn finish_frame(state: &mut Kitwm, output: &Output, callbacks_due: bool) {

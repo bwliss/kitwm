@@ -565,7 +565,7 @@ impl Kitwm {
             self.mark_dirty();
         } else if pos_changed {
             // Pure cursor motion: dirty only for a cursor-only present.
-            self.motion_pure_cursor = true;
+            self.motion_pure_cursor |= !self.needs_redraw;
             self.needs_redraw = true;
             if let Some(ping) = &self.redraw_ping {
                 ping.ping();

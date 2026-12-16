@@ -267,9 +267,6 @@ pub fn draw_cursor(
     if client_elements.is_empty() && arrow.is_none() && themed.is_none() {
         return Ok(());
     }
-    if let Err(err) = renderer.wait_for_uploads() {
-        tracing::trace!(?err, "texture uploads pending; drawing cursor anyway");
-    }
 
     let size: Size<i32, Physical> = (target.width as i32, target.height as i32).into();
     let mut framebuffer = renderer.bind(target).context("binding the cursor target")?;

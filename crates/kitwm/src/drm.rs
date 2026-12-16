@@ -1244,9 +1244,6 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             // per-window rounded-corner radii. Xray blur sources a
             // snapshot of this target taken after the bands below
             // its consumer (see refresh_xray_blur below).
-            if let Err(err) = renderer.wait_for_uploads() {
-                tracing::trace!(?err, "texture uploads pending; continuing frame");
-            }
             {
                 let mut framebuffer = renderer
                     .bind(&mut target)

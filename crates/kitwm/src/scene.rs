@@ -1982,6 +1982,36 @@ fn window_pass_allows(pass: WindowDrawPass, overlay: bool, fullscreen: bool) -> 
     }
 }
 
+fn pass_has_windows(state: &Kitwm, pass: WindowDrawPass, require_frame: bool) -> bool {
+    state.space.elements().any(|window| {
+        let client = state
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| &client.window == window);
+        match client {
+            Some(client) => {
+                !state
+                    .genie
+                    .as_ref()
+                    .is_some_and(|genie| &genie.window == window)
+                    && client.closing_since.is_none()
+                    && (!require_frame || client.frame.is_some())
+                    && window_pass_allows(pass, client.overlay, client.fullscreen)
+                    && window_has_buffer(window)
+            }
+            None => {
+                matches!(pass, WindowDrawPass::Fullscreen | WindowDrawPass::All)
+                    && window
+                        .x11_surface()
+                        .is_some_and(|surface| surface.is_override_redirect())
+                    && window_has_buffer(window)
+                    && state.or_window_visible(window)
+            }
+        }
+    })
+}
+
 /// Sets the window draw-pass filter for the next draw call.
 pub fn set_window_draw_filter(pass: WindowDrawPass) {
     WINDOW_DRAW_PASS.with(|c| c.set(pass));
@@ -1995,6 +2025,13 @@ pub fn draw_windows(
     now: std::time::Instant,
 ) -> anyhow::Result<()> {
     let _guest_skip = begin_draw_pass(state, now);
+    if !pass_has_windows(
+        state,
+        WINDOW_DRAW_PASS.with(|c| c.get()),
+        false,
+    ) {
+        return Ok(());
+    }
     use smithay::backend::renderer::element::AsRenderElements as _;
 
     let focused = state.focused.clone();
@@ -2458,9 +2495,6 @@ pub fn draw_windows(
         });
     }
 
-    if let Err(err) = renderer.wait_for_uploads() {
-        tracing::trace!(?err, "texture uploads pending; continuing frame");
-    }
     let size: smithay::utils::Size<i32, Physical> =
         (target.width as i32, target.height as i32).into();
     let full = [Rectangle::from_size(size)];
@@ -2561,9 +2595,6 @@ pub fn draw_chrome(
     let Some(element) = error_card_element(renderer, state, scale) else {
         return Ok(());
     };
-    if let Err(err) = renderer.wait_for_uploads() {
-        tracing::trace!(?err, "texture uploads pending; continuing frame");
-    }
     let size: smithay::utils::Size<i32, Physical> =
         (target.width as i32, target.height as i32).into();
     let full = [Rectangle::from_size(size)];
@@ -2589,9 +2620,6 @@ pub fn draw_backdrop(
     target: &mut copland::vulkan::VulkanTexture,
     texture: &copland::vulkan::VulkanTexture,
 ) -> anyhow::Result<()> {
-    if let Err(err) = renderer.wait_for_uploads() {
-        tracing::trace!(?err, "texture uploads pending; continuing frame");
-    }
     let size: smithay::utils::Size<i32, Physical> =
         (target.width as i32, target.height as i32).into();
     let full = [Rectangle::from_size(size)];
@@ -2728,9 +2756,6 @@ pub fn draw_blurred_windows(
         });
     }
 
-    if let Err(err) = renderer.wait_for_uploads() {
-        tracing::trace!(?err, "texture uploads pending; continuing frame");
-    }
     let size: smithay::utils::Size<i32, Physical> =
         (target.width as i32, target.height as i32).into();
     let full = [Rectangle::from_size(size)];
@@ -3207,6 +3232,13 @@ pub fn draw_windows_local_blur(
         opaque: bool,
     }
 
+    if !pass_has_windows(
+        state,
+        WINDOW_DRAW_PASS.with(|c| c.get()),
+        true,
+    ) {
+        return Ok(());
+    }
     let focused = state.focused.clone();
     refresh_shadows_gated(
         &mut state.views,
@@ -4037,6 +4069,14 @@ pub fn draw_windows_local_blur(
         Ok(())
     };
 
+    type FreshJob = (
+        copland::vulkan::PreparedBlur,
+        copland::vulkan::VulkanTexture,
+        Rectangle<i32, Physical>,
+        u64,
+        (u8, f64, bool, u32, bool),
+    );
+
     // Draw runs: consecutive Invisible/Bare/Ready entries share ONE
     // render pass; a Fresh plan closes nothing by itself — its capture
     // runs pass-free between runs (the previous run's pass has
@@ -4045,6 +4085,7 @@ pub fn draw_windows_local_blur(
     // single pass for every window.
     let mut idx = 0usize;
     while idx < entries.len() {
+        let mut fresh_job: Option<FreshJob> = None;
         if let PatchPlan::Fresh {
             capture_rect,
             blur_key,
@@ -4059,30 +4100,12 @@ pub fn draw_windows_local_blur(
             let capture_size: smithay::utils::Size<i32, Buffer> =
                 (capture_rect.size.w, capture_rect.size.h).into();
             let started = std::time::Instant::now();
-            let patch = match renderer.create_buffer(capture_format, capture_size) {
-                Ok(capture) => match capture_target_region_deadline(
-                    renderer,
-                    target,
-                    &capture,
-                    (capture_rect.loc.x, capture_rect.loc.y).into(),
-                    std::time::Duration::from_millis(2),
-                ) {
-                    Ok(()) => match blur.render(renderer, &capture, options) {
-                        // Sampled by this entry's own draw, later in
-                        // the same submission order — no CPU wait.
-                        // The blur chain consumed the capture into its
-                        // own output: pool the scratch.
-                        Ok((output, _sync)) => {
-                            renderer.recycle_offscreen(capture);
-                            Some((output, true, capture_rect))
-                        }
-                        Err(err) => {
-                            tracing::warn!(?err, "window backdrop blur failed");
-                            None
-                        }
-                    },
+            fresh_job = match renderer.create_buffer(capture_format, capture_size) {
+                Ok(capture) => match blur.prepare_in_frame(renderer, &capture, options) {
+                    Ok(job) => Some((job, capture, capture_rect, below_sig, blur_key)),
                     Err(err) => {
-                        tracing::warn!(?err, "window backdrop capture failed");
+                        renderer.recycle_offscreen(capture);
+                        tracing::warn!(?err, "window backdrop blur failed");
                         None
                     }
                 },
@@ -4098,43 +4121,27 @@ pub fn draw_windows_local_blur(
                     "slow backdrop capture"
                 );
             }
-            if let Some((tex, _, _)) = &patch {
-                state.backdrop_cache.insert(
-                    entry.id,
-                    (
-                        below_sig,
-                        capture_rect,
-                        blur_key,
-                        tex.clone(),
-                        std::time::Instant::now(),
-                    ),
-                );
-            }
-            plans[idx] = match patch {
-                Some((tex, captured, rect)) => PatchPlan::Ready(tex, captured, rect),
-                None => {
-                    // Transient capture failure: keep the last
-                    // same-position frost if one exists (the titlebar
-                    // keeps its blur instead of flashing sharp), and
-                    // arm a timed retry so a static desktop still
-                    // retries without waiting for unrelated damage.
-                    if state.backdrop_retry_at.is_none() {
-                        state.backdrop_retry_at =
-                            Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
-                    }
-                    let stale = state
-                        .backdrop_cache
-                        .get(&entry.id)
-                        .and_then(|(_, cached_rect, _, tex, _)| {
-                            (*cached_rect == capture_rect).then(|| tex.clone())
-                        });
-                    match stale {
-                        Some(tex) => PatchPlan::Ready(tex, true, capture_rect),
-                        None => PatchPlan::Bare,
-                    }
+            if fresh_job.is_none() {
+                // Transient capture failure: keep the last
+                // same-position frost if one exists (the titlebar
+                // keeps its blur instead of flashing sharp), and
+                // arm a timed retry so a static desktop still
+                // retries without waiting for unrelated damage.
+                if state.backdrop_retry_at.is_none() {
+                    state.backdrop_retry_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
                 }
-            };
-            continue;
+                let stale = state
+                    .backdrop_cache
+                    .get(&entry.id)
+                    .and_then(|(_, cached_rect, _, tex, _)| {
+                        (*cached_rect == capture_rect).then(|| tex.clone())
+                    });
+                plans[idx] = match stale {
+                    Some(tex) => PatchPlan::Ready(tex, true, capture_rect),
+                    None => PatchPlan::Bare,
+                };
+            }
         }
         let mut framebuffer = renderer.bind(target)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
@@ -4147,6 +4154,57 @@ pub fn draw_windows_local_blur(
                 Err(err) => return Err(err.into()),
             }
         };
+        let mut recycle_capture = None;
+        if let Some((job, capture, capture_rect, below_sig, blur_key)) = fresh_job {
+            let rendered = match frame.capture_into(
+                &capture,
+                (capture_rect.loc.x, capture_rect.loc.y).into(),
+            ) {
+                Ok(()) => match job.render(&mut frame) {
+                    Ok(tex) => Some(tex),
+                    Err(err) => {
+                        tracing::warn!(?err, "window backdrop blur failed");
+                        None
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(?err, "window backdrop capture failed");
+                    None
+                }
+            };
+            match rendered {
+                Some(tex) => {
+                    state.backdrop_cache.insert(
+                        entries[idx].id,
+                        (
+                            below_sig,
+                            capture_rect,
+                            blur_key,
+                            tex.clone(),
+                            std::time::Instant::now(),
+                        ),
+                    );
+                    plans[idx] = PatchPlan::Ready(tex, true, capture_rect);
+                }
+                None => {
+                    if state.backdrop_retry_at.is_none() {
+                        state.backdrop_retry_at =
+                            Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
+                    }
+                    let stale = state
+                        .backdrop_cache
+                        .get(&entries[idx].id)
+                        .and_then(|(_, cached_rect, _, tex, _)| {
+                            (*cached_rect == capture_rect).then(|| tex.clone())
+                        });
+                    plans[idx] = match stale {
+                        Some(tex) => PatchPlan::Ready(tex, true, capture_rect),
+                        None => PatchPlan::Bare,
+                    };
+                }
+            }
+            recycle_capture = Some(capture);
+        }
         while idx < entries.len() {
             let patch: Option<PatchTuple> = match &plans[idx] {
                 PatchPlan::Invisible => {
@@ -4162,6 +4220,9 @@ pub fn draw_windows_local_blur(
             idx += 1;
         }
         let _sync = frame.finish()?;
+        if let Some(capture) = recycle_capture {
+            renderer.recycle_offscreen(capture);
+        }
     }
     if crate::state::Kitwm::zdebug() && (bd_hits > 0 || bd_misses > 0) {
         tracing::debug!(bd_hits, bd_misses, "window backdrop cache");
@@ -4621,7 +4682,10 @@ pub fn draw_layers(
     blur: &mut copland::vulkan::NativeBlur,
 ) -> anyhow::Result<()> {
     use smithay::backend::renderer::element::AsRenderElements as _;
-    use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+    use smithay::backend::renderer::element::surface::{
+        WaylandSurfaceRenderElement, WaylandSurfaceTexture,
+    };
+    use smithay::backend::renderer::element::{Element as _, RenderElement as _};
     use smithay::desktop::layer_map_for_output;
     use smithay::reexports::wayland_server::Resource as _;
 
@@ -4794,9 +4858,6 @@ pub fn draw_layers(
             .collect();
         state.layer_seen_at.retain(|id, _| alive.contains(id));
     }
-    if let Err(err) = renderer.wait_for_uploads() {
-        tracing::trace!(?err, "texture uploads pending; continuing frame");
-    }
     let size: smithay::utils::Size<i32, Physical> =
         (target.width as i32, target.height as i32).into();
     let full = [Rectangle::from_size(size)];
@@ -4964,21 +5025,54 @@ pub fn draw_layers(
             // the full surface anyway; skip it per commit.
             let small = i64::from(entry.rect.size.w) * i64::from(entry.rect.size.h) * 4
                 <= i64::from(full_rect.size.w) * i64::from(full_rect.size.h);
-            layer_mask_texture(
-                renderer,
-                state,
-                &entry.surface,
-                entry.rect,
-                scale,
-                &entry.elements,
-                capture_format,
-                band,
-                huge || small,
-            )
-            .map(|(texture, bbox, max_alpha)| MaskInfo {
-                texture,
-                bbox,
-                max_alpha,
+            let full_mask = huge || small;
+            // A single untiled, axis-aligned surface drawn 1:1 into the
+            // full-sized mask texture carries exactly the texture's own
+            // alpha channel. Sample that texture directly as the mask and
+            // skip allocating/rendering a separate mask image per commit.
+            let direct = if full_mask && entry.elements.len() == 1 {
+                let element = &entry.elements[0];
+                if element.alpha() == 1.0
+                    && element.transform() == smithay::utils::Transform::Normal
+                    && element.geometry(Scale::from(scale)) == entry.rect
+                    && let WaylandSurfaceTexture::Texture(texture) = element.texture()
+                    && texture.has_alpha
+                    && !texture.is_y_inverted()
+                    && texture.width as i32 == entry.rect.size.w
+                    && texture.height as i32 == entry.rect.size.h
+                    && element.src()
+                        == Rectangle::<f64, Buffer>::from_size(
+                            (f64::from(texture.width), f64::from(texture.height)).into(),
+                        )
+                {
+                    Some(MaskInfo {
+                        texture: texture.clone(),
+                        bbox: None,
+                        max_alpha: 1.0,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            direct.or_else(|| {
+                layer_mask_texture(
+                    renderer,
+                    state,
+                    &entry.surface,
+                    entry.rect,
+                    scale,
+                    &entry.elements,
+                    capture_format,
+                    band,
+                    full_mask,
+                )
+                .map(|(texture, bbox, max_alpha)| MaskInfo {
+                    texture,
+                    bbox,
+                    max_alpha,
+                })
             })
         } else {
             None
@@ -5221,7 +5315,13 @@ pub fn draw_layers(
 
     // Sequential path: capture each miss after earlier entries drew.
     for ((entry, plan), mask_info) in entries.iter().zip(plans.iter()).zip(masks.iter()) {
-        let patch_data = match plan {
+        let mut prepared: Option<copland::vulkan::PreparedBlur> = None;
+        let mut prepared_patch: Option<(
+            Rectangle<i32, Physical>,
+            copland::vulkan::VulkanTexture,
+            Rectangle<i32, Physical>,
+        )> = None;
+        let mut patch_data = match plan {
             Plan::Skip => None,
             Plan::Cached(tex, sharp, capture, inner) => {
                 Some((tex.clone(), sharp.clone(), *capture, *inner))
@@ -5253,38 +5353,24 @@ pub fn draw_layers(
                 }
                 // One capture serves both the sharp replacement mix
                 // and the blur input (the blur job only reads it).
-                let source: &mut copland::vulkan::VulkanTexture = &mut *target;
                 let sharp = match reusable_sharp {
                     Some(sharp) => Ok(sharp),
                     None => renderer.create_buffer(capture_format, capture_size),
                 };
-                let captured = match sharp {
-                    Ok(sharp) => match capture_target_region_deadline(
-                        renderer,
-                        source,
-                        &sharp,
-                        (capture.loc.x, capture.loc.y).into(),
-                        std::time::Duration::from_millis(2),
-                    ) {
-                        Ok(()) => match blur.render(renderer, &sharp, options) {
-                            // The sharp stays in the glass cache for the
-                            // blur/sharp mix — not recycled.
-                            Ok((output, _sync)) => Some((output, sharp)),
-                            Err(err) => {
-                                tracing::warn!(?err, "layer backdrop blur failed");
-                                None
-                            }
-                        },
+                match sharp {
+                    Ok(sharp) => match blur.prepare_in_frame(renderer, &sharp, options) {
+                        Ok(job) => {
+                            prepared = Some(job);
+                            prepared_patch = Some((*capture, sharp, *inner));
+                        }
                         Err(err) => {
-                            tracing::warn!(?err, "layer backdrop capture failed");
-                            None
+                            tracing::warn!(?err, "layer backdrop blur failed");
                         }
                     },
                     Err(err) => {
                         tracing::warn!(?err, "layer backdrop texture allocation failed");
-                        None
                     }
-                };
+                }
                 if started.elapsed() > std::time::Duration::from_millis(100) {
                     tracing::warn!(
                         elapsed = ?started.elapsed(),
@@ -5292,27 +5378,7 @@ pub fn draw_layers(
                         "slow layer backdrop capture"
                     );
                 }
-                captured.map(|(tex, sharp)| {
-                    if program.is_some() {
-                        state.layer_blur_cache.insert(
-                            entry.id.clone(),
-                            (
-                                state.layer_backdrop_version,
-                                *capture,
-                                blur_key,
-                                tex.clone(),
-                                sharp.clone(),
-                                band,
-                            ),
-                        );
-                        CHROME_GATE.with(|gate| {
-                            gate.borrow_mut()
-                                .layer_capture_at
-                                .insert(entry.id.clone(), std::time::Instant::now());
-                        });
-                    }
-                    (tex, sharp, *capture, *inner)
-                })
+                None
             }
         };
 
@@ -5327,6 +5393,40 @@ pub fn draw_layers(
                 Err(err) => return Err(err.into()),
             }
         };
+        if let (Some(job), Some((capture, sharp, inner))) = (prepared, prepared_patch) {
+            let captured = frame.capture_into(&sharp, (capture.loc.x, capture.loc.y).into());
+            match captured.map_err(|err| {
+                tracing::warn!(?err, "layer backdrop capture failed");
+            }) {
+                Ok(()) => match job.render(&mut frame) {
+                    Ok(tex) => {
+                        if program.is_some() {
+                            state.layer_blur_cache.insert(
+                                entry.id.clone(),
+                                (
+                                    state.layer_backdrop_version,
+                                    capture,
+                                    blur_key,
+                                    tex.clone(),
+                                    sharp.clone(),
+                                    band,
+                                ),
+                            );
+                            CHROME_GATE.with(|gate| {
+                                gate.borrow_mut()
+                                    .layer_capture_at
+                                    .insert(entry.id.clone(), std::time::Instant::now());
+                            });
+                        }
+                        patch_data = Some((tex, sharp, capture, inner));
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, "layer backdrop blur failed");
+                    }
+                },
+                Err(()) => {}
+            }
+        }
         if let (Some((blur_tex, sharp_tex, capture, inner)), Some(info), Some(program)) =
             (&patch_data, &mask_info, &program)
         {
@@ -5425,9 +5525,6 @@ pub fn draw_closing(
     }
     if close_ms <= 0.0 || ghosts.is_empty() {
         return Ok(());
-    }
-    if let Err(err) = renderer.wait_for_uploads() {
-        tracing::trace!(?err, "texture uploads pending; continuing frame");
     }
     let size: smithay::utils::Size<i32, Physical> =
         (target.width as i32, target.height as i32).into();
@@ -6292,9 +6389,6 @@ pub fn draw_im_popups(
     }
     if all_elements.is_empty() {
         return Ok(());
-    }
-    if let Err(err) = renderer.wait_for_uploads() {
-        tracing::trace!(?err, "texture uploads pending; continuing frame");
     }
     let mut framebuffer = renderer.bind(target)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);

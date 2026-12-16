@@ -11,8 +11,9 @@ use smithay::backend::renderer::{
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::utils::{Buffer, Rectangle};
 use smithay::wayland::compositor::SurfaceData;
-use smithay::wayland::shm::{shm_format_to_fourcc, with_buffer_contents};
+use smithay::wayland::shm::{BufferData, shm_format_to_fourcc, with_buffer_contents};
 
+use super::memory::PackedUploadError;
 use super::native::{NativeError, NativeRenderer};
 use super::VulkanTexture;
 
@@ -226,140 +227,147 @@ impl NativeRenderer {
         damage: &[Rectangle<i32, Buffer>],
         pixels: &mut Vec<u8>,
     ) -> Result<VulkanTexture, NativeError> {
-        pixels.clear();
         let id = self.context_id();
         let cache = surface.map(|s| s.data_map.get_or_insert(ShmCache::default));
         let cached = cache.and_then(|c| c.get(&id));
-        let snapshot = with_buffer_contents(buffer, |ptr, len, data| {
-            let format = shm_format_to_fourcc(data.format)
-                .filter(|f| {
-                    matches!(
-                        f,
-                        Fourcc::Argb8888
-                            | Fourcc::Xrgb8888
-                            | Fourcc::Abgr8888
-                            | Fourcc::Xbgr8888
-                            | Fourcc::Abgr16161616f
-                            | Fourcc::Xbgr16161616f
-                    )
-                })
-                .ok_or_else(|| NativeError::Other("unsupported Vulkan SHM format".into()))?;
-            let invalid = || NativeError::Other("invalid SHM offset, dimensions or stride".into());
-            if data.offset < 0 || data.width <= 0 || data.height <= 0 || data.stride <= 0 {
-                return Err(invalid());
-            }
-            let bpp = if matches!(format, Fourcc::Abgr16161616f | Fourcc::Xbgr16161616f) {
-                8
-            } else {
-                4
-            };
-            let row = (data.width as usize).checked_mul(bpp).ok_or_else(invalid)?;
-            let stride = data.stride as usize;
-            let offset = data.offset as usize;
-            let end = (data.height as usize - 1)
-                .checked_mul(stride)
-                .and_then(|n| n.checked_add(row))
-                .and_then(|n| n.checked_add(offset))
-                .ok_or_else(invalid)?;
-            if stride < row || end > len {
-                return Err(invalid());
-            }
-            // Validate the new buffer metadata even on cache hits. Existing
-            // textures need only the disjoint damaged rectangles copied out
-            // while the SHM buffer is protected against truncation.
-            let same_texture = cached.as_ref().is_some_and(|t| {
-                t.width == data.width as u32
-                    && t.height == data.height as u32
-                    && t.format() == Some(format)
-            });
-            let mut regions = Vec::new();
-            if same_texture {
-                regions = upload_regions(damage, data.width as u32, data.height as u32);
-                if regions.is_empty() {
-                    return Ok((false, format, data.width, data.height, row, regions));
-                }
-            }
-            let size = if same_texture {
-                regions
-                    .iter()
-                    .try_fold(0usize, |total, rect: &Rectangle<i32, Buffer>| {
-                        (rect.size.w as usize)
-                            .checked_mul(bpp)
-                            .and_then(|row| row.checked_mul(rect.size.h as usize))
-                            .and_then(|bytes| total.checked_add(bytes))
-                            .ok_or_else(invalid)
-                    })?
-            } else {
-                row.checked_mul(data.height as usize).ok_or_else(invalid)?
-            };
-            pixels
-                .try_reserve_exact(size)
-                .map_err(|e| NativeError::Other(e.to_string()))?;
-            // Never form a Rust reference into client-writable shared memory.
-            // Smithay protects these raw reads against truncated-pool SIGBUS.
-            // Write directly into reserved storage: zero-filling it first only
-            // doubles CPU writes for every SHM upload. Keep len at zero until
-            // every byte has been copied, including on the protected SIGBUS path.
-            if same_texture {
-                let mut position = 0;
-                for region in &regions {
-                    let patch_row = region.size.w as usize * bpp;
-                    for y in 0..region.size.h as usize {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                ptr.add(
-                                    offset
-                                        + (region.loc.y as usize + y) * stride
-                                        + region.loc.x as usize * bpp,
-                                ),
-                                pixels.as_mut_ptr().add(position),
-                                patch_row,
-                            );
-                        }
-                        position += patch_row;
-                    }
-                }
-            } else {
-                for y in 0..data.height as usize {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            ptr.add(offset + y * stride),
-                            pixels.as_mut_ptr().add(y * row),
-                            row,
-                        );
-                    }
-                }
-            }
-            // SAFETY: both branches initialize exactly `size` bytes: full rows
-            // use row * height, packed regions use the checked sum of their row
-            // sizes. The allocation covers size, and no slice of this storage
-            // was exposed before the copy completed.
-            unsafe { pixels.set_len(size) };
-            Ok((true, format, data.width, data.height, row, regions))
-        })
-        .map_err(|e| NativeError::Other(format!("SHM buffer access failed: {e:?}")))??;
-        let (has_pixels, format, width, height, stride, regions) = snapshot;
-        let previous = cached.filter(|t| {
-            t.width == width as u32 && t.height == height as u32 && t.format() == Some(format)
+        let layout = with_buffer_contents(buffer, |_, len, data| shm_layout(&data, len))
+            .map_err(|e| NativeError::Other(format!("SHM buffer access failed: {e:?}")))??;
+        let same_texture = cached.as_ref().is_some_and(|t| {
+            t.width == layout.width as u32
+                && t.height == layout.height as u32
+                && t.format() == Some(layout.format)
         });
-        if !has_pixels {
-            return previous
-                .ok_or_else(|| NativeError::Other("missing unchanged SHM texture".into()));
+        let regions = if same_texture {
+            upload_regions(damage, layout.width as u32, layout.height as u32)
+        } else {
+            Vec::new()
+        };
+        let previous = cached.filter(|t| {
+            t.width == layout.width as u32
+                && t.height == layout.height as u32
+                && t.format() == Some(layout.format)
+        });
+        if previous.is_some() && regions.is_empty() {
+            return Ok(previous.unwrap());
         }
         let permit = self.reserve_upload()?;
         let (mut texture, upload) = if let Some(texture) = previous {
-            let upload = self
+            let (upload, ()) = self
                 .vulkan()
-                .update_memory_texture_packed_regions_deferred(&texture, pixels, &regions)?;
+                .update_memory_texture_packed_regions_filled_deferred(
+                    &texture,
+                    &regions,
+                    |dst| {
+                        with_buffer_contents(buffer, |ptr, len, data| {
+                            let current = shm_layout(&data, len)?;
+                            if current.format != layout.format
+                                || current.width != layout.width
+                                || current.height != layout.height
+                                || current.stride != layout.stride
+                                || current.offset != layout.offset
+                            {
+                                return Err(NativeError::Other(
+                                    "SHM buffer metadata changed during upload".into(),
+                                ));
+                            }
+                            let mut position = 0usize;
+                            for region in &regions {
+                                let row = region.size.w as usize * layout.bpp;
+                                let src = layout.offset
+                                    + (region.loc.y as usize) * layout.stride
+                                    + region.loc.x as usize * layout.bpp;
+                                if row == layout.stride
+                                    && region.size.w as usize * layout.bpp == layout.row
+                                {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            ptr.add(src),
+                                            dst.as_mut_ptr().add(position),
+                                            row * region.size.h as usize,
+                                        );
+                                    }
+                                    position += row * region.size.h as usize;
+                                    continue;
+                                }
+                                for y in 0..region.size.h as usize {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            ptr.add(src + y * layout.stride),
+                                            dst.as_mut_ptr().add(position),
+                                            row,
+                                        );
+                                    }
+                                    position += row;
+                                }
+                            }
+                            if position != dst.len() {
+                                return Err(NativeError::Other(
+                                    "SHM packed upload size mismatch".into(),
+                                ));
+                            }
+                            Ok(())
+                        })
+                        .map_err(|e| {
+                            NativeError::Other(format!("SHM buffer access failed: {e:?}"))
+                        })??;
+                        Ok(())
+                    },
+                )
+                .map_err(|error| match error {
+                    PackedUploadError::Vk(error) => NativeError::from(error),
+                    PackedUploadError::Fill(error) => error,
+                })?;
             (texture, upload)
         } else {
-            // First use or size/format change needs all pixels even with empty damage.
+            pixels.clear();
+            let size = layout
+                .row
+                .checked_mul(layout.height as usize)
+                .ok_or_else(|| NativeError::Other("SHM snapshot size overflow".into()))?;
+            pixels
+                .try_reserve_exact(size)
+                .map_err(|e| NativeError::Other(e.to_string()))?;
+            with_buffer_contents(buffer, |ptr, len, data| {
+                let current = shm_layout(&data, len)?;
+                if current.format != layout.format
+                    || current.width != layout.width
+                    || current.height != layout.height
+                    || current.stride != layout.stride
+                    || current.offset != layout.offset
+                {
+                    return Err(NativeError::Other(
+                        "SHM buffer metadata changed during upload".into(),
+                    ));
+                }
+                if layout.stride == layout.row {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            ptr.add(layout.offset),
+                            pixels.as_mut_ptr(),
+                            size,
+                        );
+                    }
+                } else {
+                    for y in 0..layout.height as usize {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                ptr.add(layout.offset + y * layout.stride),
+                                pixels.as_mut_ptr().add(y * layout.row),
+                                layout.row,
+                            );
+                        }
+                    }
+                }
+                unsafe { pixels.set_len(size) };
+                Ok(())
+            })
+            .map_err(|e| NativeError::Other(format!("SHM buffer access failed: {e:?}")))??;
             let (texture, upload) = self.vulkan().import_memory_texture_deferred(
                 pixels,
-                format,
-                width as u32,
-                height as u32,
-                stride,
+                layout.format,
+                layout.width as u32,
+                layout.height as u32,
+                layout.row,
             )?;
             (texture, Some(upload))
         };
@@ -376,6 +384,61 @@ impl NativeRenderer {
         }
         Ok(texture)
     }
+}
+
+struct ShmLayout {
+    format: Fourcc,
+    width: i32,
+    height: i32,
+    row: usize,
+    bpp: usize,
+    stride: usize,
+    offset: usize,
+}
+
+fn shm_layout(data: &BufferData, len: usize) -> Result<ShmLayout, NativeError> {
+    let format = shm_format_to_fourcc(data.format)
+        .filter(|f| {
+            matches!(
+                f,
+                Fourcc::Argb8888
+                    | Fourcc::Xrgb8888
+                    | Fourcc::Abgr8888
+                    | Fourcc::Xbgr8888
+                    | Fourcc::Abgr16161616f
+                    | Fourcc::Xbgr16161616f
+            )
+        })
+        .ok_or_else(|| NativeError::Other("unsupported Vulkan SHM format".into()))?;
+    let invalid = || NativeError::Other("invalid SHM offset, dimensions or stride".into());
+    if data.offset < 0 || data.width <= 0 || data.height <= 0 || data.stride <= 0 {
+        return Err(invalid());
+    }
+    let bpp = if matches!(format, Fourcc::Abgr16161616f | Fourcc::Xbgr16161616f) {
+        8
+    } else {
+        4
+    };
+    let row = (data.width as usize).checked_mul(bpp).ok_or_else(invalid)?;
+    let stride = data.stride as usize;
+    let offset = data.offset as usize;
+    let end = (data.height as usize - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(row))
+        .and_then(|n| n.checked_add(offset))
+        .ok_or_else(invalid)?;
+    if stride < row || end > len {
+        return Err(invalid());
+    }
+    Ok(ShmLayout {
+        format,
+        width: data.width,
+        height: data.height,
+        row,
+        bpp,
+        stride,
+        offset,
+    })
 }
 
 #[cfg(test)]

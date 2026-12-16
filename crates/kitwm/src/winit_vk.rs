@@ -295,6 +295,7 @@ impl VulkanNested {
             .map_err(|err| anyhow!("Vulkan renderer initialization failed: {err}"))?;
         let mut renderer = NativeRenderer::new(renderer)
             .map_err(|err| anyhow!("Vulkan adapter initialization failed: {err}"))?;
+        renderer.set_completion_export_required(false);
         renderer
             .install_completion_wakeup(event_loop)
             .map_err(|err| anyhow!("Vulkan completion wakeup failed: {err}"))?;
@@ -566,8 +567,10 @@ impl VulkanNested {
         // still change buffer or damage when their pixels change.
         let (revision, callbacks_pending) = scene_revision(state);
         let revision_matches = self.scene_revision.as_ref() == Some(&revision);
-        let cursor_path_ok =
-            callbacks_pending == 0 && revision_matches && !cursor_path_blocked(state);
+        let cursor_path_ok = state.motion_pure_cursor
+            && callbacks_pending == 0
+            && revision_matches
+            && !cursor_path_blocked(state);
         // A queued cursor frame that the awaiting retry just
         // presented is done: finish this redraw instead of copying
         // and presenting the identical frame again (which pends,
@@ -582,10 +585,7 @@ impl VulkanNested {
             return self.present_cursor_only(window, state, _output);
         }
         let frame_start = std::time::Instant::now();
-        if let Err(err) = self.renderer.wait_for_uploads() {
-            tracing::trace!(?err, "texture uploads pending; continuing frame");
-        }
-        let uploads_elapsed = frame_start.elapsed();
+        let uploads_elapsed = std::time::Duration::ZERO;
         let format = self
             .wsi
             .format()
@@ -768,18 +768,30 @@ impl VulkanNested {
             crate::scene::draw_switcher(&mut self.renderer, target, state, scale)?;
             crate::workspace::draw_fade(&mut self.renderer, target, state, scale)?;
             // Cache the cursor-free scene for cursor-only presents
-            // (see `present_cursor_only`). One GPU copy per full
-            // render; a failed copy just disables the fast path.
-            self.clean_target = match self.renderer.create_buffer(format, buffer_size) {
-                Ok(clean) => crate::scene::capture_target_region(
-                    &mut self.renderer,
-                    target,
-                    &clean,
-                    (0, 0).into(),
-                )
-                .ok()
-                .map(|()| clean),
-                Err(_) => None,
+            // (see `present_cursor_only`). Skip the full-frame copy when
+            // a pending frame callback or active compositor animation
+            // keeps the cursor-only gate closed: the snapshot would be
+            // overwritten before it could ever be used, and its extra
+            // submission adds tail latency to every animated frame.
+            // Never leave an older snapshot behind under the new scene
+            // revision.
+            if let Some(clean) = self.clean_target.take() {
+                self.renderer.recycle_offscreen(clean);
+            }
+            self.clean_target = if callbacks_pending == 0 && !cursor_path_blocked(state) {
+                match self.renderer.create_buffer(format, buffer_size) {
+                    Ok(clean) => crate::scene::capture_target_region(
+                        &mut self.renderer,
+                        target,
+                        &clean,
+                        (0, 0).into(),
+                    )
+                    .ok()
+                    .map(|()| clean),
+                    Err(_) => None,
+                }
+            } else {
+                None
             };
             crate::scene::draw_dnd_icon(&mut self.renderer, target, state, scale)?;
             crate::cursor::draw_cursor(&mut self.renderer, target, state, scale)?;

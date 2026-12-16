@@ -848,7 +848,7 @@ impl NativeRenderer {
     /// capture/effect frames use VkFence retirement on the same ordered queue,
     /// avoiding a potentially blocking sync-file export. The default preserves
     /// existing standalone renderer consumers.
-    pub(crate) fn set_completion_export_required(&mut self, required: bool) {
+    pub fn set_completion_export_required(&mut self, required: bool) {
         self.completion_export_required = required;
     }
 
