@@ -300,6 +300,41 @@ fn desktop_icon_name(app_id: &str) -> Option<String> {
     None
 }
 
+fn parse_theme_inherits(content: &str) -> Vec<String> {
+    let mut in_icon_theme = false;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_icon_theme = line == "[Icon Theme]";
+            continue;
+        }
+        if !in_icon_theme {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "Inherits"
+        {
+            return value
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn theme_inherits(theme: &str, roots: &[PathBuf]) -> Vec<String> {
+    for root in roots {
+        let path = root.join(theme).join("index.theme");
+        if let Ok(content) = std::fs::read_to_string(path) {
+            return parse_theme_inherits(&content);
+        }
+    }
+    Vec::new()
+}
+
 fn icon_path_for_name(name: &str, preferred: &[String]) -> Option<PathBuf> {
     let name_path = Path::new(name);
     if name_path.is_absolute() {
@@ -312,11 +347,44 @@ fn icon_path_for_name(name: &str, preferred: &[String]) -> Option<PathBuf> {
         PathBuf::from("/usr/share/icons"),
         PathBuf::from("/usr/local/share/icons"),
     ];
-    // Every theme directory across every root, so the user's theme is
-    // searched everywhere before ANY hicolor copy wins. Root-first
-    // search used to let ~/.local/share/icons/hicolor beat the real
-    // theme installed in /usr/share/icons.
-    let mut themes: Vec<String> = preferred.to_vec();
+    // Resolve preferred themes (then their Inherits chain, e.g. a theme
+    // inheriting hicolor) before hicolor itself, across every root so a
+    // system-installed preferred theme beats a local hicolor copy. Other
+    // unrelated installed themes are only consulted after hicolor: the
+    // old alphabetical scan picked e.g. Pixie's SVG over the real
+    // hicolor icon named by a .desktop file.
+    let mut themes: Vec<String> = Vec::new();
+    fn visit_theme(
+        theme: &str,
+        roots: &[PathBuf],
+        themes: &mut Vec<String>,
+    ) {
+        if theme.is_empty() || themes.iter().any(|seen| seen == theme) {
+            return;
+        }
+        themes.push(theme.to_string());
+        for inherited in theme_inherits(theme, roots) {
+            visit_theme(&inherited, roots, themes);
+        }
+    }
+    // Depth-first per preferred theme: a theme's own Inherits chain (the
+    // active GTK/KDE theme inheriting hicolor) wins before the next
+    // fallback theme such as stale KDE config or unrelated installed ones.
+    for preferred_theme in preferred {
+        visit_theme(preferred_theme, &roots, &mut themes);
+    }
+    if !themes.iter().any(|theme| theme == "hicolor") {
+        themes.push("hicolor".to_string());
+    }
+    for theme in &themes {
+        for root in &roots {
+            if let Some(hit) = search_theme_dir(&root.join(theme), name) {
+                return Some(hit);
+            }
+        }
+    }
+    // Unrelated installed themes are a last resort after hicolor.
+    let mut extra: Vec<String> = Vec::new();
     for root in &roots {
         let Ok(read) = std::fs::read_dir(root) else {
             continue;
@@ -328,28 +396,19 @@ fn icon_path_for_name(name: &str, preferred: &[String]) -> Option<PathBuf> {
             .collect();
         entries.sort();
         for entry in entries {
-            if entry == "hicolor" {
-                continue;
-            }
-            let matched = preferred.iter().any(|pref| entry.starts_with(pref.as_str()));
-            if matched || !themes.contains(&entry) {
-                if !themes.contains(&entry) {
-                    themes.push(entry);
-                }
+            if entry != "hicolor"
+                && !themes.contains(&entry)
+                && !extra.contains(&entry)
+            {
+                extra.push(entry);
             }
         }
     }
-    for theme in &themes {
+    for theme in &extra {
         for root in &roots {
             if let Some(hit) = search_theme_dir(&root.join(theme), name) {
                 return Some(hit);
             }
-        }
-    }
-    // hicolor only after every real theme, in any root.
-    for root in &roots {
-        if let Some(hit) = search_theme_dir(&root.join("hicolor"), name) {
-            return Some(hit);
         }
     }
     for root in &roots {

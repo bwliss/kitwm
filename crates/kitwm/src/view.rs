@@ -50,9 +50,9 @@ pub struct MaximizeAnim {
     pub new_content: Rectangle<i32, Logical>,
 }
 
-/// Fullscreen auto-hide titlebar state: reveal started at
-/// `reveal_start`; slides back up 1.35s after the pointer leaves the
-/// top strip/bar (`hide_at`).
+/// Fullscreen auto-hide titlebar state: the top-edge dwell arms it,
+/// slide-down starts at `reveal_start`; slides back up 1.35s after the
+/// pointer leaves the strip/bar (`hide_at`).
 #[derive(Clone, Debug)]
 pub struct FullscreenBar {
     pub reveal_start: std::time::Instant,
@@ -131,6 +131,12 @@ pub struct ClientEntry {
     /// Last time kit adopted a client-committed floating size (throttles
     /// self-resize configure feedback loops).
     pub last_float_adopt: Option<std::time::Instant>,
+    /// Stable difference between the client's reported xdg window geometry
+    /// size and kit's frame content size (`geometry = content + bias`).
+    /// Chromium consistently reports one extra logical pixel per axis; learning
+    /// that offset keeps configure acks and delayed commits from resizing the
+    /// frame by a pixel (and feeding back into a creep loop).
+    pub geometry_bias: Size<i32, Logical>,
     /// Remembered free position for floating windows.
     pub home: Option<smithay::utils::Point<i32, Logical>>,
     /// May occupy a master slot.

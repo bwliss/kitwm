@@ -44,6 +44,7 @@ struct MotionSnapshot {
     focused: Option<smithay::desktop::Window>,
     hovered: Option<smithay::desktop::Window>,
     cursor: smithay::input::pointer::CursorImageStatus,
+    fs_bar_near: bool,
 }
 
 /// VT number (1..12) for an F1..F12 press, checking both the
@@ -325,7 +326,33 @@ impl Kitwm {
             focused: self.focused.clone(),
             hovered: self.hovered_window.clone(),
             cursor: self.cursor_status.clone(),
+            fs_bar_near: self.pointer_touches_fullscreen_bar(self.pointer_location),
         }
+    }
+
+    /// Whether the pointer is on a fullscreen client's narrow top-edge
+    /// titlebar trigger strip or its currently revealed titlebar.
+    fn pointer_touches_fullscreen_bar(&self, pos: Point<f64, Logical>) -> bool {
+        let bar_h = f64::from(self.titlebar_style.height.max(1));
+        self.views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .any(|client| {
+                if !client.fullscreen || !client.titlebar_visible {
+                    return false;
+                }
+                let Some(frame) = &client.frame else {
+                    return false;
+                };
+                let content = frame.content;
+                let x_inside = pos.x >= f64::from(content.loc.x)
+                    && pos.x < f64::from(content.loc.x + content.size.w);
+                if !x_inside || pos.y < f64::from(content.loc.y) {
+                    return false;
+                }
+                let y = pos.y - f64::from(content.loc.y);
+                y < 4.0 || (client.fs_bar.is_some() && y < bar_h + 6.0)
+            })
     }
 
     /// Dirties the frame iff motion changed pixels beyond a
@@ -336,10 +363,13 @@ impl Kitwm {
     /// already current — must not force a full render.
     fn mark_dirty_for_motion(&mut self, before: &MotionSnapshot, titlebar_changed: bool) {
         let pos_changed = self.pointer_location != before.pos;
+        let fs_bar_changed =
+            before.fs_bar_near != self.pointer_touches_fullscreen_bar(self.pointer_location);
         let other_changed = self.focused != before.focused
             || self.hovered_window != before.hovered
             || self.cursor_status != before.cursor
-            || titlebar_changed;
+            || titlebar_changed
+            || fs_bar_changed;
         if other_changed {
             self.mark_dirty();
         } else if pos_changed {
@@ -1220,7 +1250,10 @@ impl Kitwm {
                             .as_ref()
                             .and_then(|(surface, _)| self.window_for_surface(surface))
                             .or_else(|| {
-                                self.space.element_under(position).map(|(w, _)| w.clone())
+                                self.space
+                                    .element_under(position)
+                                    .map(|(w, _)| w.clone())
+                                    .filter(|w| self.window_is_managed(w))
                             })
                             .or_else(|| self.focused.clone())
                             .filter(|window| {
@@ -1350,9 +1383,10 @@ impl Kitwm {
                             .space
                             .element_under(position)
                             .map(|(w, l)| (w.clone(), l))
+                            .filter(|(w, _)| self.window_is_managed(w))
                         {
                             self.focus_window(Some(window));
-                        } else {
+                        } else if hit.is_none() {
                             self.focus_window_inner(None, false);
                         }
                     }

@@ -25,15 +25,21 @@ use crate::Kitwm;
 /// refresh without building the grouped chrome element.
 /// Advances fullscreen auto-hide titlebar state for one client and
 /// returns the bar Y offset relative to content top (0 shown,
-/// -bar_h hidden above). Hovering the top strip reveals (180ms
-/// ease-out slide-down); 1.35s after the pointer leaves the strip
-/// and the revealed bar, it slides back up.
+/// -bar_h hidden above). The titlebar stays out of the way while the
+/// pointer crosses the top edge for an application menu bar: only a
+/// narrow top-edge strip arms it, after a short dwell; leaving before
+/// the slide-down starts cancels it. Once revealed it slides back up
+/// 1.35s after the pointer leaves the strip/bar.
 fn fullscreen_bar_slide(
     client: &mut crate::view::ClientEntry,
     pointer: smithay::utils::Point<f64, smithay::utils::Logical>,
     bar_h: i32,
 ) -> i32 {
     use std::time::{Duration, Instant};
+    const TRIGGER_STRIP: f64 = 4.0;
+    const DWELL: Duration = Duration::from_millis(220);
+    const SLIDE_SECONDS: f64 = 0.18;
+    const HIDE_DELAY: Duration = Duration::from_millis(1350);
     let bar_h = bar_h.max(1);
     if !client.fullscreen || !client.titlebar_visible {
         client.fs_bar = None;
@@ -45,9 +51,12 @@ fn fullscreen_bar_slide(
     };
     let now = Instant::now();
     let progress_of = |fs: &crate::view::FullscreenBar| -> f32 {
+        if now < fs.reveal_start {
+            return 0.0;
+        }
         if let Some(hide_at) = fs.hide_at {
             if now >= hide_at {
-                let t = now.duration_since(hide_at).as_secs_f64() / 0.18;
+                let t = now.duration_since(hide_at).as_secs_f64() / SLIDE_SECONDS;
                 if t >= 1.0 {
                     return 0.0;
                 }
@@ -56,35 +65,46 @@ fn fullscreen_bar_slide(
                         as f32;
             }
         }
-        let t = now.duration_since(fs.reveal_start).as_secs_f64() / 0.18;
+        let t = now.duration_since(fs.reveal_start).as_secs_f64() / SLIDE_SECONDS;
         crate::workspace::bezier([0.25, 0.46, 0.45, 0.94], t.clamp(0.0, 1.0)) as f32
     };
     let current = client.fs_bar.as_ref().map_or(0.0, |fs| progress_of(fs));
-    let in_strip = pointer.x >= content.loc.x as f64
-        && pointer.x < (content.loc.x + content.size.w) as f64
+    let x_inside = pointer.x >= content.loc.x as f64
+        && pointer.x < (content.loc.x + content.size.w) as f64;
+    let in_strip = x_inside
         && pointer.y >= content.loc.y as f64
-        && pointer.y < (content.loc.y + bar_h) as f64 + 6.0;
+        && pointer.y < content.loc.y as f64 + TRIGGER_STRIP;
     let bar_top = content.loc.y as f64 - (1.0 - f64::from(current)) * bar_h as f64;
     let in_bar = current > 0.0
-        && pointer.x >= content.loc.x as f64
-        && pointer.x < (content.loc.x + content.size.w) as f64
+        && x_inside
         && pointer.y >= bar_top
         && pointer.y < bar_top + bar_h as f64;
     if in_strip || in_bar {
         match &mut client.fs_bar {
-            Some(fs) => fs.hide_at = None,
+            Some(fs) => {
+                fs.hide_at = None;
+            }
             None => {
                 client.fs_bar = Some(crate::view::FullscreenBar {
-                    reveal_start: now,
+                    reveal_start: now + DWELL,
                     hide_at: None,
                 });
             }
         }
-    } else if let Some(fs) = &mut client.fs_bar
+    } else if current >= 1.0
+        && let Some(fs) = &mut client.fs_bar
         && fs.hide_at.is_none()
-        && current >= 1.0
     {
-        fs.hide_at = Some(now + Duration::from_millis(1350));
+        fs.hide_at = Some(now + HIDE_DELAY);
+    }
+    // Leaving the edge/bar before the reveal completed cancels it instead
+    // of continuing to slide over the application's own menu bar.
+    let revealing = client
+        .fs_bar
+        .as_ref()
+        .is_some_and(|fs| fs.hide_at.is_none() && current < 1.0);
+    if !in_strip && !in_bar && revealing {
+        client.fs_bar = None;
     }
     let progress = match &client.fs_bar {
         Some(fs) => progress_of(fs),
@@ -1975,18 +1995,52 @@ pub fn draw_windows(
         )>,
     }
     let mut data = Vec::new();
+    let mut or_data = Vec::new();
     for window in state.space.elements() {
         let Some(location) = state.space.element_location(window) else {
             continue;
         };
-        let Some(view) = state
+        let client = state
             .views
             .iter()
-            .find(|view| view.clients.iter().any(|client| &client.window == window))
-        else {
-            continue;
-        };
-        let Some(client) = view.clients.iter().find(|client| &client.window == window) else {
+            .flat_map(|view| view.clients.iter())
+            .find(|client| &client.window == window);
+        let Some(client) = client else {
+            // Unmanaged XWayland override-redirect windows (Wine menus,
+            // splash, tooltips) draw their content in space stack order with
+            // no compositor chrome. Skip them in the overlay-only pass so
+            // they are not drawn twice.
+            if DRAW_OVERLAY_ONLY.with(|c| c.get()) == Some(true) {
+                continue;
+            }
+            if !window
+                .x11_surface()
+                .is_some_and(|surface| surface.is_override_redirect())
+                || !window_has_buffer(window)
+            {
+                continue;
+            }
+            let bbox = window.bbox();
+            let content = Rectangle::new(location + bbox.loc, bbox.size);
+            let buffer_geo = phys_rect(content, scale).size;
+            or_data.push(Data {
+                window: window.clone(),
+                location,
+                radii: [0.0; 4],
+                content_alpha: 1.0,
+                popup_alpha: 1.0,
+                shadow: None,
+                gpu_shadow: None,
+                gpu_border: None,
+                outer_goal: content,
+                content,
+                visual: None,
+                buffer_geo,
+                natural_visual: true,
+                border: None,
+                maximize_anim: false,
+                titlebar: None,
+            });
             continue;
         };
         if state.genie.as_ref().is_some_and(|g| &g.window == window) {
@@ -2167,6 +2221,8 @@ pub fn draw_windows(
         });
     }
 
+    // Override-redirect X11 surfaces always sit above managed windows.
+    data.extend(or_data);
     let mut draws = Vec::with_capacity(data.len());
     for entry in data {
         let (elements, popup_elements) = safe_window_elements(
@@ -3104,18 +3160,61 @@ pub fn draw_windows_local_blur(
     }
 
     let mut entries = Vec::new();
+    let mut or_entries = Vec::new();
     for window in state.space.elements() {
         let Some(location) = state.space.element_location(window) else {
             continue;
         };
-        let Some(view) = state
+        let client = state
             .views
             .iter()
-            .find(|view| view.clients.iter().any(|client| &client.window == window))
-        else {
-            continue;
-        };
-        let Some(client) = view.clients.iter().find(|client| &client.window == window) else {
+            .flat_map(|view| view.clients.iter())
+            .find(|client| &client.window == window);
+        let Some(client) = client else {
+            // Unmanaged override-redirect X11 surfaces draw directly, with
+            // no chrome/frost, in space stack order.
+            if DRAW_OVERLAY_ONLY.with(|c| c.get()) == Some(true) {
+                continue;
+            }
+            if !window
+                .x11_surface()
+                .is_some_and(|surface| surface.is_override_redirect())
+                || !window_has_buffer(window)
+            {
+                continue;
+            }
+            let bbox = window.bbox();
+            let content = Rectangle::new(location + bbox.loc, bbox.size);
+            let content_phys = phys_rect(content, scale);
+            let (elements, popup_elements) = safe_window_elements(
+                renderer,
+                window,
+                location.to_physical_precise_round(scale),
+                scale,
+            );
+            or_entries.push(Entry {
+                elements,
+                shadow: None,
+                gpu_shadow: None,
+                gpu_border: None,
+                outer: content,
+                margins: (0, 0, 0, 0),
+                outer_phys: content_phys,
+                content_phys,
+                visual_phys: None,
+                natural_visual: true,
+                content_transform: None,
+                popup_elements,
+                titlebar: None,
+                border: None,
+                game: false,
+                content_radii: [0.0; 4],
+                outer_radii: [0.0; 4],
+                alpha: 1.0,
+                patch_alpha: 1.0,
+                id: 0,
+                opaque: true,
+            });
             continue;
         };
         if state.genie.as_ref().is_some_and(|g| &g.window == window) {
@@ -3442,6 +3541,8 @@ pub fn draw_windows_local_blur(
             opaque,
         });
     }
+    // Override-redirect X11 surfaces always sit above managed windows.
+    entries.extend(or_entries);
 
     let options = copland::vulkan::BlurOptions {
         passes: settings.effects.blur_passes,

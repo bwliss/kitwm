@@ -70,9 +70,13 @@ void main() {
     float glass_light = 0.0;
     if (pc.clip_enabled != 0.0 && pc.clip_matrix[1].w > 0.0) {
         mat3 input_to_geo = mat3(pc.clip_matrix[0].xyz, pc.clip_matrix[1].xyz, pc.clip_matrix[2].xyz);
-        vec2 coords = (input_to_geo * vec3(in_uv, 1.0)).xy;
+        vec2 coords = (input_to_geo * vec3(in_pos, 1.0)).xy;
         vec3 lens = clarion_glass_lens(coords, pc.clip_size, pc.clip_radius, pc.clip_matrix[1].w);
-        sample_uv = clamp(in_uv + clarion_glass_uv_offset(lens.xy, pc.clip_size, input_to_geo), vec2(0.0), vec2(1.0));
+        vec2 uv_span = pc.uv_bounds.zw - pc.uv_bounds.xy;
+        sample_uv = clamp(
+            in_uv + clarion_glass_uv_offset(lens.xy, pc.clip_size, input_to_geo) * uv_span,
+            vec2(0.0),
+            vec2(1.0));
         glass_light = clamp(lens.z * pc.clip_matrix[2].w, 0.0, 1.0);
     }
     vec4 tex_color = texture(tex_sampler, sample_uv);
@@ -93,7 +97,9 @@ void main() {
     }
     if (pc.clip_enabled != 0.0) {
         mat3 input_to_geo = mat3(pc.clip_matrix[0].xyz, pc.clip_matrix[1].xyz, pc.clip_matrix[2].xyz);
-        vec2 coords = (input_to_geo * vec3(in_uv, 1.0)).xy;
+        // Clip geometry is quad-local, not texture UV: source UV bounds can
+        // span less than 0..1 while a client surface is resizing.
+        vec2 coords = (input_to_geo * vec3(in_pos, 1.0)).xy;
         if (any(lessThan(coords, vec2(0.0))) || any(greaterThan(coords, vec2(1.0)))) {
             round_a = 0.0;
         } else {

@@ -2262,18 +2262,23 @@ impl Bar {
                 // from the tile background color sampled on the
                 // ring. (Exact-edge samples miss rounded tiles,
                 // whose corners and margins are transparent.)
+                // Classify from the full-resolution source icon, not the
+                // prefiltered slot image: downscaling to ~18px leaves ring
+                // edge texels semi-transparent (<200), which misclassified
+                // every rounded-tile app icon as symbolic and drew it as a
+                // solid accent fill.
                 let (bg_rgb, symbolic) = {
                     let px = |x: usize, y: usize| -> [f32; 4] {
-                        let i = (y * icon.w as usize + x) * 4;
+                        let i = (y * icon_arc.w as usize + x) * 4;
                         [
-                            icon.rgba[i] as f32,
-                            icon.rgba[i + 1] as f32,
-                            icon.rgba[i + 2] as f32,
-                            icon.rgba[i + 3] as f32,
+                            icon_arc.rgba[i] as f32,
+                            icon_arc.rgba[i + 1] as f32,
+                            icon_arc.rgba[i + 2] as f32,
+                            icon_arc.rgba[i + 3] as f32,
                         ]
                     };
-                    let iw = icon.w as usize;
-                    let ih = icon.h as usize;
+                    let iw = icon_arc.w as usize;
+                    let ih = icon_arc.h as usize;
                     let inset = (iw.min(ih) / 10).max(1);
                     let ring = [
                         px(inset, inset),

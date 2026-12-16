@@ -51,8 +51,26 @@ impl XwmHandler for Kitwm {
 
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, surface: X11Surface) {
         let location = surface.last_configure().loc;
-        self.space
-            .map_element(Window::new_x11_window(surface), location, true);
+        let x11_id = surface.window_id();
+        // Match the existing space element by X11 window id: each
+        // Window::new_x11_window call allocates a fresh Window identity.
+        let existing = self
+            .space
+            .elements()
+            .find(|w| w.x11_surface().is_some_and(|s| s.window_id() == x11_id))
+            .cloned();
+        let window = if let Some(window) = existing {
+            self.space.relocate_element(&window, location);
+            window
+        } else {
+            let window = Window::new_x11_window(surface);
+            self.space.map_element(window.clone(), location, false);
+            window
+        };
+        // Apply recorded X11 stacking constraints; the whole OR band is
+        // raised above managed clients in X11 order.
+        self.reorder_or_windows();
+        self.mark_dirty();
     }
 
     fn unmapped_window(&mut self, _xwm: XwmId, surface: X11Surface) {
@@ -64,7 +82,10 @@ impl XwmHandler for Kitwm {
         if let Some(window) = window {
             self.remove_window(&window);
         }
-        if !surface.is_override_redirect() {
+        if surface.is_override_redirect() {
+            self.x11_or_above.remove(&surface.window_id());
+            self.reorder_or_windows();
+        } else {
             let _ = surface.set_mapped(false);
         }
     }
@@ -75,6 +96,9 @@ impl XwmHandler for Kitwm {
             .elements()
             .find(|window| window.x11_surface() == Some(&surface))
             .cloned();
+        if window.is_some() || surface.is_override_redirect() {
+            self.x11_or_above.remove(&surface.window_id());
+        }
         if let Some(window) = window {
             self.remove_window(&window);
         }
@@ -107,17 +131,30 @@ impl XwmHandler for Kitwm {
         _xwm: XwmId,
         surface: X11Surface,
         geometry: Rectangle<i32, Logical>,
-        _above: Option<u32>,
+        above: Option<u32>,
     ) {
         if surface.is_override_redirect() {
+            // Record the X11 stacking hint even before MapNotify (Wine
+            // configures the splash/menu windows before mapping them).
+            self.x11_or_above.insert(surface.window_id(), above);
+            // ConfigureNotify fires before MapNotify for newly created
+            // override-redirect windows; only update an already-mapped
+            // element. Mapping on configure created duplicate elements and
+            // let unmapped helper windows accumulate in the space.
             let window = self
                 .space
                 .elements()
-                .find(|window| window.x11_surface() == Some(&surface))
+                .find(|window| {
+                    window
+                        .x11_surface()
+                        .is_some_and(|s| s.window_id() == surface.window_id())
+                })
                 .cloned();
             if let Some(window) = window {
-                self.space.map_element(window, geometry.loc, false);
+                self.space.relocate_element(&window, geometry.loc);
+                self.reorder_or_windows();
             }
+            self.mark_dirty();
         } else {
             let _ = surface.configure(Some(Rectangle::new(
                 surface.last_configure().loc,
@@ -247,6 +284,65 @@ impl XwmHandler for Kitwm {
 }
 
 impl Kitwm {
+    /// Rebuilds the override-redirect X11 window band above managed clients
+    /// in the order implied by recorded X11 `above_sibling` hints.
+    fn reorder_or_windows(&mut self) {
+        let mut ors: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| w.x11_surface().is_some_and(|s| s.is_override_redirect()))
+            .cloned()
+            .collect();
+        let id_of = |w: &Window| w.x11_surface().map(|s| s.window_id());
+        // Bounded relaxation of stacking constraints.
+        for _ in 0..(ors.len() * ors.len() + 1) {
+            let mut moved = false;
+            for i in 0..ors.len() {
+                let Some(id) = id_of(&ors[i]) else {
+                    continue;
+                };
+                let Some(above) = self.x11_or_above.get(&id).copied() else {
+                    continue;
+                };
+                match above {
+                    Some(above_id) => {
+                        let Some(j) = ors
+                            .iter()
+                            .position(|w| id_of(w) == Some(above_id))
+                        else {
+                            continue;
+                        };
+                        if i < j {
+                            let w = ors.remove(i);
+                            let nj = ors
+                                .iter()
+                                .position(|w| id_of(w) == Some(above_id))
+                                .unwrap_or(ors.len());
+                            ors.insert(nj + 1, w);
+                            moved = true;
+                            break;
+                        }
+                    }
+                    None if i > 0 => {
+                        let w = ors.remove(i);
+                        ors.insert(0, w);
+                        moved = true;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        // Raise the band above every managed element, preserving `ors`
+        // bottom-to-top order.
+        for window in ors {
+            self.space.raise_element(&window, false);
+        }
+    }
+
     /// Marks an X11 window fullscreen/maximized in Kit's tag model.
     fn set_x11_fullscreen(&mut self, surface: &X11Surface, fullscreen: bool) {
         let window = self

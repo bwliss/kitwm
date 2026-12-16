@@ -468,13 +468,24 @@ pub struct Kitwm {
     /// on screen indefinitely. Bounded — cleared on the next arrange
     /// whose sizes all match, and expires on its own regardless.
     pub geometry_settle_until: Option<std::time::Instant>,
-    /// Size kit last configured for a floating client that the client
-    /// has not committed yet (client id -> (size, deadline)). Client
-    /// commits acking an earlier configure (intermediate sizes) must
-    /// not overwrite kit's current size until the client geometry
-    /// catches up to it or the deadline passes.
+    /// Frame content size kit last configured for a floating client that the
+    /// client has not committed yet (client id -> (target size, deadline)).
+    /// The expected client geometry is `target + client.geometry_bias`. Client
+    /// commits acking an earlier configure (intermediate sizes) must not
+    /// overwrite kit's current size until the client geometry catches up to it
+    /// or the deadline passes.
     pub geometry_configure_guard:
         std::collections::HashMap<u64, (Size<i32, Logical>, std::time::Instant)>,
+    /// X11 override-redirect stacking constraints: window id -> sibling
+    /// directly below it in the X11 stack (None = bottom of the X11 stack).
+    /// Recorded from ConfigureNotify before/after MapNotify so the OR window
+    /// band can mirror X11 order above managed clients.
+    pub x11_or_above: std::collections::HashMap<u32, Option<u32>>,
+    /// Recently configured frame content sizes per floating client (client id
+    /// -> (size, sent at)). Recognizes delayed client commits acking superseded
+    /// drag/restore configures even after `geometry_configure_guard` expires.
+    pub geometry_configure_history:
+        std::collections::HashMap<u64, Vec<(Size<i32, Logical>, std::time::Instant)>>,
     /// Window currently under the pointer, for hover events.
     pub hovered_window: Option<Window>,
     /// Python-supplied runtime settings.
@@ -905,6 +916,8 @@ impl Kitwm {
             last_sizes_write: None,
             geometry_settle_until: None,
             geometry_configure_guard: std::collections::HashMap::new(),
+            geometry_configure_history: std::collections::HashMap::new(),
+            x11_or_above: std::collections::HashMap::new(),
             hovered_window: None,
             keymap: crate::bindings::Keymap::from_bindings(&settings.bindings),
             titlebar_style: settings.titlebar.clone(),
@@ -2778,6 +2791,26 @@ impl Kitwm {
                                     std::env::set_var("XAUTHORITY", auth);
                                 }
                             }
+                            // Merge ~/.Xresources right when the display is
+                            // up (mangowm ran this from startup.conf):
+                            // Wine/Xft apps (After Effects) read Xft DPI and
+                            // hinting from the X server resource database.
+                            // Done here too so nested/test instances with
+                            // autostart disabled still get the settings.
+                            if let Some(home) = std::env::var_os("HOME") {
+                                let xresources =
+                                    std::path::PathBuf::from(home).join(".Xresources");
+                                if xresources.is_file() {
+                                    let mut cmd = std::process::Command::new("sh");
+                                    cmd.arg("-c").arg(
+                                        "command -v xrdb >/dev/null 2>&1 && exec xrdb -merge \"$HOME/.Xresources\"",
+                                    );
+                                    Self::kit_spawn_env(&mut cmd, state.settings.titlebar.enabled);
+                                    if let Err(err) = cmd.spawn() {
+                                        tracing::warn!(?err, "xrdb merge failed to spawn");
+                                    }
+                                }
+                            }
                             tracing::info!(display = display_number, "XWayland ready");
                         }
                         Err(err) => tracing::error!(?err, "failed to start the X11 window manager"),
@@ -3610,6 +3643,7 @@ impl Kitwm {
             titlebar_visible,
             initial_placement: floating,
             last_float_adopt: None,
+            geometry_bias: Size::from((0, 0)),
             home: None,
             master_eligible: true,
             frame: None,
@@ -3726,7 +3760,8 @@ impl Kitwm {
         let Some((window, initial, client_id)) = target else {
             return;
         };
-        let mut size = window.geometry().size;
+        let reported = window.geometry().size;
+        let mut size = reported;
         if size.w <= 0 || size.h <= 0 {
             return;
         }
@@ -3751,7 +3786,11 @@ impl Kitwm {
             // size so the arrange below keeps it.
             if let Some(saved) = self.saved_size_for(&window) {
                 let clamped = clamp_window_size(&window, saved);
-                configure_window(&window, clamped, false);
+                let x11_loc = self.window_frame(&window).map_or_else(
+                    || self.space.element_location(&window).unwrap_or_default(),
+                    |frame| frame.content.loc,
+                );
+                configure_window(&window, clamped, false, x11_loc);
                 size = clamped;
                 for view in &mut self.views {
                     for client in &mut view.clients {
@@ -3812,18 +3851,67 @@ impl Kitwm {
         // surface/geometry (see `surface_changed` above); an
         // expired guard alone never adopts, or ack-only commits
         // resurrect intermediate sizes and the frame creeps.
-        if !self.edge_resize_active {
-            let clamped = clamp_window_size(&window, size);
-            let guard = self.geometry_configure_guard.get(&client_id).copied();
-            let guard_expired =
-                guard.is_some_and(|(_, deadline)| deadline <= std::time::Instant::now());
-            let guard_matched = guard.is_some_and(|(guard_size, _)| clamped == guard_size);
-            let guard_active = guard.is_some_and(|(guard_size, deadline)| {
-                deadline > std::time::Instant::now() && clamped != guard_size
+        //
+        // Clients like Chromium publish xdg geometry one logical pixel
+        // larger than the configured content size. Track that stable
+        // bias per client so configure acks match their guard, delayed
+        // commits after the guard expires are recognized as the current
+        // frame rather than a new size, and genuine client resizes map
+        // back to the frame's content size.
+        let mut bias = self
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| client.id == client_id)
+            .map_or(Size::from((0, 0)), |client| client.geometry_bias);
+        let current_frame = self
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| client.id == client_id)
+            .and_then(|client| {
+                client
+                    .float_size
+                    .filter(|size| size.w > 0 && size.h > 0)
+                    .or_else(|| {
+                        client
+                            .frame
+                            .as_ref()
+                            .map(|frame| frame.content.size)
+                            .filter(|size| size.w > 0 && size.h > 0)
+                    })
             });
-            if guard_expired || guard_matched {
-                self.geometry_configure_guard.remove(&client_id);
+        if !self.edge_resize_active {
+            let now = std::time::Instant::now();
+            let guard = self.geometry_configure_guard.get(&client_id).copied();
+            let mut guard_matched = false;
+            if let Some((guard_target, deadline)) = guard {
+                let expired = deadline <= now;
+                let expected = size_plus_bias(guard_target, bias);
+                if reported == expected {
+                    guard_matched = true;
+                } else if sizes_near(
+                    reported,
+                    expected,
+                    GEOMETRY_ROUNDING_TOLERANCE,
+                ) {
+                    let candidate = size_difference(reported, guard_target);
+                    if plausible_geometry_bias(candidate) {
+                        bias = candidate;
+                        guard_matched = true;
+                    }
+                }
+                if guard_matched || expired {
+                    self.geometry_configure_guard.remove(&client_id);
+                }
             }
+            let guard_active = self.geometry_configure_guard.contains_key(&client_id);
+            let recently_configured = self
+                .geometry_configure_history
+                .get(&client_id)
+                .is_some_and(|history| {
+                    reported_matches_configure_history(history, reported, bias, now)
+                });
             // Throttle size adoption to one per refresh: a client that
             // re-commits a different size in response to each configure
             // must not spin kit in a configure loop that starves input.
@@ -3837,31 +3925,84 @@ impl Kitwm {
                         .last_float_adopt
                         .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(8))
                 });
-            if surface_changed && !guard_active && adopt_due {
-                for view in &mut self.views {
-                    for client in &mut view.clients {
-                        if client.window == window
-                            && client.floating
-                            && !client.maximized
-                            && !client.fullscreen
-                        {
-                            client.float_size = Some(clamped);
-                            client.last_float_adopt = Some(std::time::Instant::now());
-                            if let Some(frame) = &mut client.frame {
-                                frame.content.size = clamped;
+            if !guard_active && !guard_matched {
+                let mut new_bias = bias;
+                let mut adopt_frame = None;
+                if let Some(current) = current_frame {
+                    let expected_current = size_plus_bias(current, bias);
+                    if sizes_near(
+                        reported,
+                        expected_current,
+                        GEOMETRY_ROUNDING_TOLERANCE,
+                    ) {
+                        // Ack of the current frame (or <=1px rounding
+                        // jitter): learn the bias, never resize.
+                        let candidate = size_difference(reported, current);
+                        if plausible_geometry_bias(candidate) {
+                            new_bias = candidate;
+                        }
+                    } else {
+                        let proposed = clamp_window_size(
+                            &window,
+                            size_without_bias(reported, bias),
+                        );
+                        if sizes_near(
+                            proposed,
+                            current,
+                            GEOMETRY_ROUNDING_TOLERANCE,
+                        ) {
+                            let candidate = size_difference(reported, current);
+                            if plausible_geometry_bias(candidate) {
+                                new_bias = candidate;
+                            }
+                        } else if surface_changed && adopt_due && !recently_configured {
+                            adopt_frame = Some(proposed);
+                        }
+                    }
+                } else if surface_changed && adopt_due && !recently_configured {
+                    adopt_frame = Some(clamp_window_size(
+                        &window,
+                        size_without_bias(reported, bias),
+                    ));
+                }
+                bias = new_bias;
+                if let Some(frame_size) = adopt_frame {
+                    let mut applied = false;
+                    for view in &mut self.views {
+                        for client in &mut view.clients {
+                            if client.window == window
+                                && client.floating
+                                && !client.maximized
+                                && !client.fullscreen
+                            {
+                                client.float_size = Some(frame_size);
+                                client.last_float_adopt = Some(now);
+                                if let Some(frame) = &mut client.frame {
+                                    frame.content.size = frame_size;
+                                }
+                                applied = true;
                             }
                         }
                     }
+                    if applied {
+                        // Re-arm so the client's next ack of an
+                        // intermediate size cannot bounce the frame.
+                        self.geometry_configure_guard.insert(
+                            client_id,
+                            (
+                                frame_size,
+                                now + std::time::Duration::from_secs(2),
+                            ),
+                        );
+                    }
                 }
-                // Re-arm so the client's next ack of an
-                // intermediate size cannot bounce the frame.
-                self.geometry_configure_guard.insert(
-                    client_id,
-                    (
-                        clamped,
-                        std::time::Instant::now() + std::time::Duration::from_secs(2),
-                    ),
-                );
+            }
+        }
+        for view in &mut self.views {
+            for client in &mut view.clients {
+                if client.id == client_id {
+                    client.geometry_bias = bias;
+                }
             }
         }
         self.remember_window_size(&window);
@@ -3997,6 +4138,7 @@ impl Kitwm {
                 if &client.window == window {
                     self.seen_window_geometry.remove(&client.id);
                     self.geometry_configure_guard.remove(&client.id);
+                    self.geometry_configure_history.remove(&client.id);
                     if let Some(handle) = client.foreign.take() {
                         handle.send_closed();
                     }
@@ -4463,7 +4605,8 @@ impl Kitwm {
                 self.space.relocate_element(&target.window, origin);
             }
             if let Some(size) = target.size {
-                configure_window(&target.window, size, target.fullscreen);
+                configure_window(&target.window, size, target.fullscreen, target.location);
+                self.record_configured_geometry(&target.window, size);
             }
         }
         // Keep presenting while any configured size is still uncommitted
@@ -4472,9 +4615,20 @@ impl Kitwm {
         // (wrong size) on screen past the new border. See
         // `geometry_settle_until`.
         let unsettled = wanted.iter().any(|target| {
-            target
-                .size
-                .is_some_and(|size| size != target.window.geometry().size)
+            let Some(size) = target.size else {
+                return false;
+            };
+            let bias = self
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter())
+                .find(|client| client.window == target.window)
+                .map_or(Size::from((0, 0)), |client| client.geometry_bias);
+            !sizes_near(
+                size_plus_bias(size, bias),
+                target.window.geometry().size,
+                GEOMETRY_ROUNDING_TOLERANCE,
+            )
         });
         if !unsettled {
             self.geometry_settle_until = None;
@@ -4689,11 +4843,13 @@ impl Kitwm {
         self.mark_dirty();
         content.size = clamp_window_size(window, content.size);
         let previous = self.window_frame(window).map(|frame| frame.content);
+        let mut geometry_bias = Size::from((0, 0));
         for view in &mut self.views {
             for client in &mut view.clients {
                 if &client.window != window {
                     continue;
                 }
+                geometry_bias = client.geometry_bias;
                 client.home = Some(content.loc);
                 if client.floating && !client.maximized && !client.fullscreen {
                     // `float_size` is what arrange restores floating
@@ -4732,11 +4888,15 @@ impl Kitwm {
         }
         self.space
             .relocate_element(window, content.loc - window_inset(window));
-        configure_window(window, content.size, false);
-        if content.size != window.geometry().size
-            && self
-                .geometry_settle_until
-                .is_none_or(|deadline| deadline <= std::time::Instant::now())
+        configure_window(window, content.size, false, content.loc);
+        self.record_configured_geometry(window, content.size);
+        if !sizes_near(
+            size_plus_bias(content.size, geometry_bias),
+            window.geometry().size,
+            GEOMETRY_ROUNDING_TOLERANCE,
+        ) && self
+            .geometry_settle_until
+            .is_none_or(|deadline| deadline <= std::time::Instant::now())
         {
             self.geometry_settle_until =
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
@@ -4749,6 +4909,50 @@ impl Kitwm {
                 self.emit_window_event("resize", window);
             }
         }
+    }
+
+    /// Remembers a frame content size recently configured for a floating
+    /// client so delayed commits acking superseded configures are not adopted
+    /// as client-initiated resizes.
+    fn record_configured_geometry(&mut self, window: &Window, size: Size<i32, Logical>) {
+        if size.w <= 0 || size.h <= 0 {
+            return;
+        }
+        let Some(client_id) = self
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| {
+                &client.window == window
+                    && client.floating
+                    && !client.maximized
+                    && !client.fullscreen
+                    && !client.minimized
+            })
+            .map(|client| client.id)
+        else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let history = self
+            .geometry_configure_history
+            .entry(client_id)
+            .or_default();
+        history.retain(|(_, at)| {
+            now.checked_duration_since(*at)
+                .unwrap_or_default()
+                <= GEOMETRY_CONFIGURE_HISTORY_TTL
+        });
+        if let Some(last) = history.last_mut() {
+            if last.0 == size {
+                last.1 = now;
+                return;
+            }
+        }
+        if history.len() >= GEOMETRY_CONFIGURE_HISTORY_MAX {
+            history.remove(0);
+        }
+        history.push((size, now));
     }
 
     /// Records an edge-drag's final configured size so lagging client
@@ -4796,7 +5000,12 @@ impl Kitwm {
             let Some((view, client)) = found else {
                 continue;
             };
-            if client.minimized || !client.floating || !client.visible(view.active_tags) {
+            if client.minimized
+                || !client.floating
+                || client.fullscreen
+                || client.fake_fullscreen
+                || !client.visible(view.active_tags)
+            {
                 continue;
             }
             let Some(frame) = client.frame.as_ref() else {
@@ -4854,7 +5063,11 @@ impl Kitwm {
             // Floating via drag/keybind: restore remembered size.
             if let Some(saved) = self.saved_size_for(window) {
                 let clamped = clamp_window_size(window, saved);
-                configure_window(window, clamped, false);
+                let x11_loc = self.window_frame(window).map_or_else(
+                    || self.space.element_location(window).unwrap_or_default(),
+                    |frame| frame.content.loc,
+                );
+                configure_window(window, clamped, false, x11_loc);
                 for view in &mut self.views {
                     for client in &mut view.clients {
                         if &client.window == window {
@@ -4903,6 +5116,18 @@ impl Kitwm {
         let Some(frame) = self.window_frame(window) else {
             return;
         };
+        // Capture the settled geometry bias before frame sizes diverge
+        // during the drag, so the release guard and delayed acks match.
+        let diff = size_difference(window.geometry().size, frame.content.size);
+        if plausible_geometry_bias(diff) {
+            for view in &mut self.views {
+                for client in &mut view.clients {
+                    if &client.window == window {
+                        client.geometry_bias = diff;
+                    }
+                }
+            }
+        }
         let pointer = self.seat.get_pointer().unwrap();
         self.edge_resize_active = true;
         let grab =
@@ -4952,6 +5177,12 @@ impl Kitwm {
                     }
                 }
             }
+        }
+        if window.x11_surface().is_some() {
+            let size = self
+                .window_frame(window)
+                .map_or_else(|| window.geometry().size, |frame| frame.content.size);
+            configure_window(window, size, false, content);
         }
         self.emit_window_event("move", window);
     }
@@ -5138,6 +5369,16 @@ impl Kitwm {
             .iter()
             .flat_map(|view| view.clients.iter().map(|client| client.window.clone()))
             .collect()
+    }
+
+    /// Whether a space element is a managed client (not an unmanaged
+    /// XWayland override-redirect popup/splash window).
+    #[must_use]
+    pub fn window_is_managed(&self, window: &Window) -> bool {
+        self.views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .any(|client| &client.window == window)
     }
 
     /// Focuses the remembered last-focused window of the active
@@ -7294,6 +7535,58 @@ struct Wanted {
     frame: crate::view::WindowFrame,
 }
 
+/// Largest per-axis xdg geometry-to-content offset learned for a client.
+/// Chromium consistently reports one logical pixel more in each axis.
+const GEOMETRY_BIAS_LIMIT: i32 = 1;
+/// How long superseded configure targets remain recognizable as stale acks.
+const GEOMETRY_CONFIGURE_HISTORY_TTL: std::time::Duration =
+    std::time::Duration::from_secs(10);
+/// Cap on remembered configure targets per client (covers long drags).
+const GEOMETRY_CONFIGURE_HISTORY_MAX: usize = 1024;
+/// Difference tolerated between a configured frame size and a committed
+/// client geometry before it is treated as a real client-initiated resize.
+const GEOMETRY_ROUNDING_TOLERANCE: i32 = 1;
+
+fn size_plus_bias(base: Size<i32, Logical>, bias: Size<i32, Logical>) -> Size<i32, Logical> {
+    Size::from((base.w + bias.w, base.h + bias.h))
+}
+
+fn size_without_bias(
+    reported: Size<i32, Logical>,
+    bias: Size<i32, Logical>,
+) -> Size<i32, Logical> {
+    Size::from((reported.w - bias.w, reported.h - bias.h))
+}
+
+fn size_difference(a: Size<i32, Logical>, b: Size<i32, Logical>) -> Size<i32, Logical> {
+    Size::from((a.w - b.w, a.h - b.h))
+}
+
+fn sizes_near(a: Size<i32, Logical>, b: Size<i32, Logical>, tolerance: i32) -> bool {
+    (a.w - b.w).abs() <= tolerance && (a.h - b.h).abs() <= tolerance
+}
+
+fn plausible_geometry_bias(bias: Size<i32, Logical>) -> bool {
+    bias.w.abs() <= GEOMETRY_BIAS_LIMIT && bias.h.abs() <= GEOMETRY_BIAS_LIMIT
+}
+
+fn reported_matches_configure_history(
+    history: &[(Size<i32, Logical>, std::time::Instant)],
+    reported: Size<i32, Logical>,
+    bias: Size<i32, Logical>,
+    now: std::time::Instant,
+) -> bool {
+    history.iter().any(|(size, at)| {
+        now.checked_duration_since(*at).unwrap_or_default()
+            <= GEOMETRY_CONFIGURE_HISTORY_TTL
+            && sizes_near(
+                reported,
+                size_plus_bias(*size, bias),
+                GEOMETRY_ROUNDING_TOLERANCE,
+            )
+    })
+}
+
 /// Offset from the surface origin to the visible window rectangle.
 ///
 /// GTK and other CSD clients keep transparent shadow margins inside their
@@ -7550,12 +7843,18 @@ pub fn clamp_window_size(window: &Window, size: Size<i32, Logical>) -> Size<i32,
     Size::from((width.max(1), height.max(1)))
 }
 
-pub(crate) fn configure_window(window: &Window, size: Size<i32, Logical>, fullscreen: bool) {
+pub(crate) fn configure_window(
+    window: &Window,
+    size: Size<i32, Logical>,
+    fullscreen: bool,
+    location: Point<i32, Logical>,
+) {
     if let Some(x11) = window.x11_surface() {
         let _ = x11.set_fullscreen(fullscreen);
-        let mut geometry = x11.last_configure();
-        geometry.size = size;
-        let _ = x11.configure(Some(geometry));
+        // X11 rootless coordinates must match the compositor's global
+        // position: Wine/GTK query the X11 root pointer position to place
+        // menus/dialogs, and XWayland adds the configured window origin.
+        let _ = x11.configure(Some(Rectangle::new(location, size)));
         return;
     }
     let Some(toplevel) = window.toplevel() else {
@@ -7760,16 +8059,10 @@ fn load_saved_sizes() -> std::collections::HashMap<(String, String), (i32, i32)>
 
 pub(crate) fn window_title(window: &Window) -> (String, String) {
     if let Some(x11) = window.x11_surface() {
-        let title = x11.title();
-        let class = x11.class();
-        return (
-            if title.is_empty() {
-                class.clone()
-            } else {
-                title
-            },
-            class,
-        );
+        // Keep the raw X11 title (empty when unset), matching Wayland
+        // toplevels: rules/events with `title == ""` must match unnamed
+        // windows such as AE's splash. Display sites fall back to app_id.
+        return (x11.title(), x11.class());
     }
     let Some(toplevel) = window.toplevel() else {
         return (String::new(), String::new());
@@ -9827,6 +10120,71 @@ mod anim_helper_tests {
         assert!((open_scale_at(0.85, 1.0) - 1.0).abs() < 1e-6);
         assert!(open_scale_at(0.85, 1.12) > 1.0);
         assert_eq!(open_scale_at(0.85, -10.0), 0.05);
+    }
+
+    #[test]
+    fn geometry_bias_maps_chromium_reported_size_to_frame_size() {
+        let frame = Size::from((500, 539));
+        let bias = Size::from((1, 1));
+        let reported = size_plus_bias(frame, bias);
+        assert_eq!((reported.w, reported.h), (501, 540));
+        assert_eq!(size_without_bias(reported, bias), frame);
+        assert!(sizes_near(reported, size_plus_bias(frame, bias), 1));
+        assert!(sizes_near(
+            Size::from((502, 541)),
+            size_plus_bias(frame, bias),
+            GEOMETRY_ROUNDING_TOLERANCE
+        ));
+        assert!(!sizes_near(
+            Size::from((503, 540)),
+            size_plus_bias(frame, bias),
+            GEOMETRY_ROUNDING_TOLERANCE
+        ));
+        assert!(plausible_geometry_bias(size_difference(reported, frame)));
+        assert!(plausible_geometry_bias(Size::from((0, 0))));
+        assert!(!plausible_geometry_bias(Size::from((2, 0))));
+    }
+
+    #[test]
+    fn configure_history_recognizes_stale_ack_after_guard_expiry() {
+        let now = std::time::Instant::now();
+        let frame = Size::from((500, 539));
+        let bias = Size::from((1, 1));
+        let history = vec![(frame, now)];
+        assert!(reported_matches_configure_history(
+            &history,
+            Size::from((501, 540)),
+            bias,
+            now + Duration::from_secs(3)
+        ));
+        assert!(reported_matches_configure_history(
+            &history,
+            Size::from((502, 541)),
+            bias,
+            now + Duration::from_secs(3)
+        ));
+        assert!(!reported_matches_configure_history(
+            &history,
+            Size::from((574, 540)),
+            bias,
+            now + Duration::from_secs(3)
+        ));
+        assert!(!reported_matches_configure_history(
+            &history,
+            Size::from((501, 540)),
+            bias,
+            now + Duration::from_secs(11)
+        ));
+    }
+
+    #[test]
+    fn geometry_bias_supports_per_axis_offsets() {
+        let frame = Size::from((700, 500));
+        let bias = Size::from((1, 0));
+        let reported = size_plus_bias(frame, bias);
+        assert_eq!((reported.w, reported.h), (701, 500));
+        assert_eq!(size_without_bias(reported, bias), frame);
+        assert!(plausible_geometry_bias(bias));
     }
 
     #[test]
