@@ -54,3 +54,6 @@ smithay = { git = "https://github.com/Smithay/smithay.git", rev = "54cf9c10fe214
     "wayland_frontend",
     "xwayland",
 ] }
+
+[patch.crates-io]
+wayland-backend = { path = "third_party/wayland-backend" }

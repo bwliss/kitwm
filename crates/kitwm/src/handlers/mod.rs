@@ -223,7 +223,9 @@ use smithay::wayland::{
     keyboard_shortcuts_inhibit::{
         KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
     },
-    security_context::SecurityContextHandler,
+    security_context::{
+        SecurityContext, SecurityContextHandler, SecurityContextListenerSource,
+    },
     selection::{
         ext_data_control::{
             DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
@@ -394,11 +396,22 @@ impl smithay::input::tablet::TabletSeatHandler for Kitwm {
 }
 
 impl SecurityContextHandler for Kitwm {
-    fn context_created(
-        &mut self,
-        _source: smithay::wayland::security_context::SecurityContextListenerSource,
-        _context: smithay::wayland::security_context::SecurityContext,
-    ) {
+    fn context_created(&mut self, source: SecurityContextListenerSource, _context: SecurityContext) {
+        let Some(handle) = self.loop_handle.clone() else {
+            tracing::warn!("security context listener created before event loop handle");
+            return;
+        };
+        if let Err(err) = handle.insert_source(source, |client_stream, _, data| {
+            tracing::info!("wayland client connected (security context)");
+            if let Err(err) = data.display_handle.insert_client(
+                client_stream,
+                std::sync::Arc::new(crate::state::ClientState::default()),
+            ) {
+                tracing::warn!(?err, "security context client insertion failed");
+            }
+        }) {
+            tracing::warn!(?err, "security context listener insertion failed");
+        }
     }
 }
 
