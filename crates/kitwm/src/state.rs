@@ -2599,6 +2599,18 @@ impl Kitwm {
             return;
         }
         self.space.map_output(&output, (0, 0));
+        if self.views.is_empty()
+            && let Some(geometry) = self.space.output_geometry(&output)
+        {
+            let center = Point::from((
+                f64::from(geometry.loc.x) + f64::from(geometry.size.w) / 2.0,
+                f64::from(geometry.loc.y) + f64::from(geometry.size.h) / 2.0,
+            ));
+            self.pointer_location = center;
+            if let Some(pointer) = self.seat.get_pointer() {
+                pointer.set_location(center);
+            }
+        }
         self.views.push(crate::view::View::new(output));
         self.apply_config();
     }
