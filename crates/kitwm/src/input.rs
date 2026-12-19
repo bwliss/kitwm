@@ -7,7 +7,10 @@ use smithay::{
     },
     input::{
         keyboard::{FilterResult, Keysym, KeysymHandle, keysyms as xkb},
-        pointer::{AxisFrame, ButtonEvent, GrabStartData, MotionEvent, RelativeMotionEvent},
+        pointer::{
+            AxisFrame, ButtonEvent, CursorImageStatus, GrabStartData, MotionEvent,
+            RelativeMotionEvent,
+        },
     },
     wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint},
     backend::session::Session as _,
@@ -334,8 +337,8 @@ impl Kitwm {
         }
     }
 
-    /// Starts the locked-pointer state for `surface`, hiding the compositor
-    /// cursor and initializing the virtual hover probe at the current pointer.
+    /// Starts the locked-pointer state for `surface` and initializes the
+    /// virtual hover probe at the current pointer.
     pub fn begin_pointer_lock(
         &mut self,
         surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
@@ -343,6 +346,7 @@ impl Kitwm {
         let newly_locked = !self.pointer_locked;
         if newly_locked {
             self.locked_pointer_probe = Some(self.pointer_location);
+            self.cursor_before_lock = Some(self.cursor_status.clone());
         }
         self.pointer_locked = true;
         self.locked_pointer_surface = Some(surface);
@@ -355,9 +359,26 @@ impl Kitwm {
     pub fn end_pointer_lock(&mut self) {
         let was_locked =
             self.pointer_locked || self.locked_pointer_surface.is_some() || self.locked_pointer_probe.is_some();
+        let surface = self.locked_pointer_surface.take();
         self.pointer_locked = false;
-        self.locked_pointer_surface = None;
         self.locked_pointer_probe = None;
+        // a client that hid its cursor for the lock often never re-publishes
+        // one at unlock, so restore the pre-lock image instead of staying hidden
+        if matches!(self.cursor_status, CursorImageStatus::Hidden)
+            && let Some(before) = self.cursor_before_lock.take()
+            && !matches!(before, CursorImageStatus::Hidden)
+        {
+            self.cursor_status = before.clone();
+            if let Some(locked) = surface
+                && let Some((cached, image)) = self.client_cursor.as_mut()
+                && *cached == locked
+                && matches!(image, CursorImageStatus::Hidden)
+            {
+                *image = before;
+            }
+        } else {
+            self.cursor_before_lock = None;
+        }
         if was_locked {
             self.mark_dirty();
         }

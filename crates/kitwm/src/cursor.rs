@@ -205,7 +205,9 @@ pub fn draw_cursor(
     scale: f64,
 ) -> anyhow::Result<()> {
     let location = state.pointer_location;
-    if state.pointer_locked || matches!(state.cursor_status, CursorImageStatus::Hidden) {
+    // a lock alone does not hide the cursor: clients that want it hidden
+    // while locked (games, warp-emulating captures) publish Hidden themselves
+    if matches!(state.cursor_status, CursorImageStatus::Hidden) {
         return Ok(());
     }
 

@@ -292,6 +292,9 @@ pub struct Kitwm {
     /// Virtual pointer position accumulated while locked, used for
     /// compositor-side chrome hover (fullscreen titlebar reveal).
     pub locked_pointer_probe: Option<Point<f64, Logical>>,
+    /// Cursor image saved at lock activation, restored on unlock when the
+    /// client hid the cursor only for the lock and never re-published one.
+    pub cursor_before_lock: Option<CursorImageStatus>,
     /// What the pointer should look like right now.
     pub cursor_status: CursorImageStatus,
     /// Built-in arrow texture, imported on first use.
@@ -927,6 +930,7 @@ impl Kitwm {
             pointer_locked: false,
             locked_pointer_surface: None,
             locked_pointer_probe: None,
+            cursor_before_lock: None,
             cursor_status: CursorImageStatus::default_named(),
             default_cursor: None,
             cursor_theme: None,
