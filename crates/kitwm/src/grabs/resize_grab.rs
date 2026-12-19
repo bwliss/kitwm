@@ -403,7 +403,7 @@ pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<(
     window.toplevel()?;
 
     let mut window_loc = space.element_location(&window)?;
-    let geometry = window.geometry();
+    let geometry = crate::state::toplevel_geometry(&window);
 
     let new_loc: Point<Option<i32>, Logical> = ResizeSurfaceState::with(surface, |state| {
         state

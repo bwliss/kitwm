@@ -468,14 +468,13 @@ pub struct Kitwm {
     /// Last per-band draw-order signature logged by the z-order hunt
     /// instrumentation (`KIT_ZDEBUG`), keyed by band name.
     pub zdebug_draw_sigs: std::collections::HashMap<String, String>,
-    /// Last (surface-tree bbox, window geometry) seen per client in
+    /// Last toplevel geometry seen per client in
     /// `update_floating_geometry`. The floating frame is only synced
-    /// from `window.geometry()` when one of them actually changed in
-    /// this commit; ack/damage-only commits carry the previous
-    /// geometry and would otherwise shrink the frame back under a
-    /// configure the client has not committed yet.
-    pub seen_window_geometry:
-        std::collections::HashMap<u64, (Rectangle<i32, Logical>, Rectangle<i32, Logical>)>,
+    /// from it when it actually changed in this commit; ack/damage-only
+    /// commits carry the previous geometry and would otherwise shrink
+    /// the frame back under a configure the client has not committed
+    /// yet. Subsurface-only commits must not count as a change.
+    pub seen_window_geometry: std::collections::HashMap<u64, Rectangle<i32, Logical>>,
     /// libseat session handle (DRM path only) for VT switching.
     pub drm_session: Option<smithay::backend::session::libseat::LibSeatSession>,
     /// Set by quit dispatchers; the manual DRM loop polls this after
@@ -1407,8 +1406,8 @@ impl Kitwm {
             "y": location.map(|point| point.y),
             "width": client.frame.as_ref().map(|frame| frame.content.size.w),
             "height": client.frame.as_ref().map(|frame| frame.content.size.h),
-            "window_width": window.geometry().size.w,
-            "window_height": window.geometry().size.h,
+            "window_width": toplevel_geometry(&window).size.w,
+            "window_height": toplevel_geometry(&window).size.h,
         }))
     }
 
@@ -2998,7 +2997,7 @@ impl Kitwm {
         let (x, y, width, height) = client.frame.as_ref().map_or_else(
             || {
                 let location = self.space.element_location(window).unwrap_or_default();
-                let size = window.geometry().size;
+                let size = toplevel_geometry(&window).size;
                 (location.x, location.y, size.w, size.h)
             },
             |frame| {
@@ -3924,7 +3923,7 @@ impl Kitwm {
         // Traditional floating placement: centre with a small cascade so new
         // windows do not stack invisibly on top of each other.
         let location: Point<i32, Logical> = if floating && !fullscreen {
-            let geometry = window.geometry().size;
+            let geometry = toplevel_geometry(&window).size;
             let output = self
                 .space
                 .outputs()
@@ -4011,7 +4010,7 @@ impl Kitwm {
         let Some((window, initial, client_id)) = target else {
             return;
         };
-        let reported = window.geometry().size;
+        let reported = toplevel_geometry(&window).size;
         let mut size = reported;
         if size.w <= 0 || size.h <= 0 {
             return;
@@ -4026,7 +4025,7 @@ impl Kitwm {
         // previous geometry; syncing from those would shrink the frame
         // back under a configure the client has not committed yet (and
         // the next arrange would re-configure the stale size).
-        let seen_now = (window.bbox(), window.geometry());
+        let seen_now = toplevel_geometry(&window);
         let surface_changed = self
             .seen_window_geometry
             .insert(client_id, seen_now)
@@ -4891,7 +4890,7 @@ impl Kitwm {
                                     .as_ref()
                                     .map(|frame| frame.content.size)
                                     .filter(|size| size.w > 0 && size.h > 0)
-                                    .unwrap_or_else(|| client.window.geometry().size)
+                                    .unwrap_or_else(|| toplevel_geometry(&client.window).size)
                             }),
                         );
                         let bar_height = if client.titlebar_visible && !client.game_mode_active() {
@@ -4980,7 +4979,7 @@ impl Kitwm {
                 .map_or(crate::view::GeometryBias::ZERO, |client| client.geometry_bias);
             !sizes_near(
                 size_plus_bias(size, bias),
-                target.window.geometry().size,
+                toplevel_geometry(&target.window).size,
                 GEOMETRY_ROUNDING_TOLERANCE,
             )
         });
@@ -5517,7 +5516,7 @@ impl Kitwm {
         };
         // Capture the settled geometry bias before frame sizes diverge
         // during the drag, so the release guard and delayed acks match.
-        let diff = size_difference(window.geometry().size, frame.content.size);
+        let diff = size_difference(toplevel_geometry(&window).size, frame.content.size);
         if plausible_geometry_bias(diff) {
             for view in &mut self.views {
                 for client in &mut view.clients {
@@ -5597,7 +5596,7 @@ impl Kitwm {
         if window.x11_surface().is_some() {
             let size = self
                 .window_frame(window)
-                .map_or_else(|| window.geometry().size, |frame| frame.content.size);
+                .map_or_else(|| toplevel_geometry(&window).size, |frame| frame.content.size);
             configure_window(window, size, false, content);
         }
         self.emit_window_event("move", window);
@@ -7430,9 +7429,9 @@ impl Kitwm {
                             .map(|client| {
                                 client
                                     .float_size
-                                    .unwrap_or_else(|| client.window.geometry().size)
+                                    .unwrap_or_else(|| toplevel_geometry(&client.window).size)
                             })
-                            .unwrap_or_else(|| window.geometry().size);
+                            .unwrap_or_else(|| toplevel_geometry(&window).size);
                         let home: Point<i32, Logical> = (
                             area.loc.x + (area.size.w - size.w) / 2,
                             area.loc.y + (area.size.h - size.h) / 2,
@@ -8137,7 +8136,7 @@ impl Kitwm {
                             .as_ref()
                             .map(|frame| frame.content.size)
                             .filter(|size| size.w > 0 && size.h > 0)
-                            .unwrap_or_else(|| client.window.geometry().size)
+                            .unwrap_or_else(|| toplevel_geometry(&client.window).size)
                     });
                     let next = crate::state::clamp_window_size(
                         &client.window,
@@ -8516,6 +8515,38 @@ pub fn maximize_progress(
     Some((e, maximize_rect_at(anim.old_content, anim.new_content, e)))
 }
 
+/// Frame-purpose window geometry: the toplevel surface's own rect,
+/// excluding subsurface extents. smithay's `geometry()` falls back to
+/// the surface-tree bbox when the client set no xdg geometry, so a
+/// moving subsurface (overlay input-capture surfaces) would otherwise
+/// resize the frame and squish the committed buffer into it.
+#[must_use]
+pub fn toplevel_geometry(window: &Window) -> Rectangle<i32, Logical> {
+    use smithay::wayland::seat::WaylandFocus as _;
+    let Some(surface) = window.wl_surface() else {
+        return window.geometry();
+    };
+    use smithay::wayland::shell::xdg::SurfaceCachedState;
+    let has_set_geometry = with_states(&surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry
+            .is_some()
+    });
+    if has_set_geometry {
+        return window.geometry();
+    }
+    let root_size = with_states(&surface, |states| {
+        states
+            .data_map
+            .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
+            .and_then(|data| data.lock().unwrap().surface_size())
+    });
+    root_size.map_or_else(|| window.geometry(), Rectangle::from_size)
+}
+
 #[must_use]
 pub fn window_inset(window: &Window) -> Point<i32, Logical> {
     // The visible area's position inside the buffer. The frame is
@@ -8524,7 +8555,7 @@ pub fn window_inset(window: &Window) -> Point<i32, Logical> {
     // the frame exactly; applying margins on top of this doubles
     // the offset (Electron reported geo +16+10 inside a padded
     // buffer, and content drew shifted by the same amount).
-    let inset = window.geometry().loc;
+    let inset = toplevel_geometry(window).loc;
     Point::from((inset.x.clamp(-256, 256), inset.y.clamp(-256, 256)))
 }
 
@@ -8559,7 +8590,7 @@ pub fn clamp_window_size(window: &Window, size: Size<i32, Logical>) -> Size<i32,
     // the client actually painted, and client-side size changes still flow
     // through because `window.geometry()` reflects the latest commit.
     if window_uses_buffer_content_size(window)
-        && let Some(committed) = buffer_sized_window_size(window.geometry().size)
+        && let Some(committed) = buffer_sized_window_size(toplevel_geometry(&window).size)
     {
         return committed;
     }
@@ -10116,7 +10147,7 @@ impl crate::handlers::hyprland::HyprlandHandler for Kitwm {
             .frame
             .as_ref()
             .map(|frame| frame.content.size)
-            .unwrap_or_else(|| entry.window.geometry().size);
+            .unwrap_or_else(|| toplevel_geometry(&entry.window).size);
         (
             Some(entry.window.clone()),
             Some(entry.id),

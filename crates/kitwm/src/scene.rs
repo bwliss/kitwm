@@ -349,7 +349,7 @@ pub(crate) fn window_has_buffer(window: &smithay::desktop::Window) -> bool {
 /// margin rect (whose corner arc sits in transparent margin space,
 /// leaving visible corners square).
 fn visible_margins(window: &smithay::desktop::Window, content: smithay::utils::Size<i32, smithay::utils::Logical>) -> (i32, i32, i32, i32) {
-    visible_margins_for(window.geometry(), content)
+    visible_margins_for(crate::state::toplevel_geometry(window), content)
 }
 
 fn visible_margins_for(
@@ -1815,7 +1815,8 @@ fn window_elements(
     // the newest stays on top, reversing each popup's surface tree.
     let mut popup_trees: Vec<Vec<_>> = PopupManager::popups_for_surface(&surface)
         .map(|(popup, popup_offset)| {
-            let offset = (window.geometry().loc + popup_offset - popup.geometry().loc)
+            let offset =
+                (crate::state::toplevel_geometry(&window).loc + popup_offset - popup.geometry().loc)
                 .to_physical_precise_round(scale);
             let mut elements = render_elements_from_surface_tree(
                 renderer,
@@ -2192,7 +2193,7 @@ pub fn draw_windows(
                 })
             });
         let buffer_geo = {
-            let g = window.geometry();
+            let g = crate::state::toplevel_geometry(&window);
             let a: Point<i32, Physical> = g.loc.to_physical_precise_round(scale);
             let b: Point<i32, Physical> = (g.loc + g.size).to_physical_precise_round(scale);
             Size::from(((b.x - a.x).max(1), (b.y - a.y).max(1)))
@@ -3566,7 +3567,7 @@ pub fn draw_windows_local_blur(
         let mut natural_visual = false;
         let mut plan_buffer_geo = content_phys.size;
         let content_transform = {
-            let g = window.geometry();
+            let g = crate::state::toplevel_geometry(&window);
             let a: Point<i32, Physical> = g.loc.to_physical_precise_round(scale);
             let b: Point<i32, Physical> = (g.loc + g.size).to_physical_precise_round(scale);
             let buffer_geo = Size::from(((b.x - a.x).max(1), (b.y - a.y).max(1)));

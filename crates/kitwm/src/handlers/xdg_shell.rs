@@ -141,7 +141,7 @@ impl XdgShellHandler for Kitwm {
             self.float_window(&window);
             self.focus_window(Some(window.clone()));
             let initial_window_location = self.space.element_location(&window).unwrap();
-            let initial_window_size = window.geometry().size;
+            let initial_window_size = crate::state::toplevel_geometry(&window).size;
 
             surface.with_pending_state(|state| {
                 state.states.set(xdg_toplevel::State::Resizing);
