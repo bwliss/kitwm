@@ -923,13 +923,24 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         }
     }
     tracing::info!(added, "libinput path devices ready");
+    // Clone shares the context (libinput_ref): the smithay backend only
+    // exposes &context, but suspend/resume need &mut to close/reopen the
+    // libseat device fds across VT switches and system suspend.
+    let mut libinput_handle = libinput_context.clone();
     let libinput_backend = smithay::backend::libinput::LibinputInputBackend::new(libinput_context);
+    let input_active = session_active.clone();
     event_loop
         .handle()
-        .insert_source(libinput_backend, |event, _, state| {
-            tracing::debug!(?event, "libinput event");
-            state.process_input_event(event);
-        })
+        .insert_source(
+            libinput_backend,
+            move |event, _, state| {
+                if !input_active.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                tracing::debug!(?event, "libinput event");
+                state.process_input_event(event);
+            },
+        )
         .map_err(|err| anyhow::anyhow!("inserting the libinput event source: {err:?}"))?;
 
     card.set_crtc(
@@ -995,6 +1006,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     }
 
     let mut current = 0usize;
+    let mut session_was_active = session_active.load(std::sync::atomic::Ordering::SeqCst);
     // A page flip has been queued and its completion event not yet
     // consumed. Consumed lazily just before the next flip (below) so
     // the vblank wait overlaps this frame's render/readback instead
@@ -1025,9 +1037,33 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             tracing::info!("quit requested; exiting");
             break Ok(());
         }
-        if !session_active.load(std::sync::atomic::Ordering::SeqCst) {
-            // The VT is switched away. Keep dispatching session/IPC events but
-            // do not touch the card until logind hands it back.
+        let active_now = session_active.load(std::sync::atomic::Ordering::SeqCst);
+        if active_now != session_was_active {
+            session_was_active = active_now;
+            if active_now {
+                // logind reactivated the session: reopen the input
+                // devices (their libseat fds were closed at pause)
+                // before the next dispatch, and reapply accel config
+                // that libinput resets on resume.
+                if let Err(()) = libinput_handle.resume() {
+                    tracing::warn!("libinput resume failed after session activation");
+                } else {
+                    tracing::info!("libinput resumed after session activation");
+                }
+                applied_accel = None;
+            } else {
+                libinput_handle.suspend();
+                // Releases that happen while suspended never reach us;
+                // drop held-key state so it cannot stick across the pause.
+                state.keys_down.clear();
+                state.kb_modifiers = (false, false, false, false);
+                tracing::info!("libinput suspended on session pause");
+            }
+        }
+        if !active_now {
+            // The VT is switched away (or the machine is suspending).
+            // Keep dispatching session/IPC events but do not touch the
+            // card or input until logind hands them back.
             continue;
         }
         if needs_modeset.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -1035,15 +1071,20 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                 Some(gbm) => gbm.framebuffers[current],
                 None => framebuffers[current],
             };
-            card.set_crtc(
+            // A failed restore must not kill the session on VT return:
+            // log it and let the present path retry/skip frames.
+            match card.set_crtc(
                 crtc_handle,
                 Some(fb),
                 (0, 0),
                 &[connector_handle],
                 Some(mode),
-            )
-            .context("restoring the CRTC after session activation")?;
-            apply_hdr_metadata(&card, connector_handle, hdr_metadata);
+            ) {
+                Ok(()) => apply_hdr_metadata(&card, connector_handle, hdr_metadata),
+                Err(err) => {
+                    tracing::warn!(?err, "restoring the CRTC after session activation failed")
+                }
+            }
             // The modeset supersedes any flip queued before the VT
             // switch; its completion event may never arrive, so do
             // not wait for it before the next flip.
