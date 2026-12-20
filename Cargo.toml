@@ -7,8 +7,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
-authors = ["Kit contributors"]
-repository = "https://github.com/bwliss/kit"
+authors = ["buwryy <hello@buwryy.net>"]
+repository = "https://git.buwryy.net/bwliss/kitwm"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

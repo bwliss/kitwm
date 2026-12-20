@@ -1,20 +1,28 @@
 # Notices
 
-Kit is licensed under GPL-3.0-or-later. It contains code adapted from:
+Copyright (c) 2026 buwryy
+
+KitWM is licensed under GPL-3.0-or-later (see `LICENSE`). It contains
+code adapted from the following third-party projects, whose copyright
+and license notices are preserved here and, where applicable, in the
+vendored trees themselves. Those components remain under their original
+licenses; buwryy does not claim ownership of them.
 
 ## Smithay
 
-The initial compositor skeleton (`crates/kitwm/src/{main,state,input,winit}.rs`,
-`handlers/`, `grabs/`) is adapted from Smithay's `smallvil` example.
+The initial compositor skeleton (`crates/kitwm/src/main.rs`,
+`state.rs`, `input.rs`, `winit_gles.rs`, `handlers/`, `grabs/`) is
+adapted from Smithay's `smallvil` example.
 
 Copyright (c) Smithay contributors. Licensed under the MIT license.
 Source: https://github.com/Smithay/smithay
 
 ## niri
 
-The render-helper shaders in `crates/copland/src/shaders/` are adapted from
-niri. Future render elements and damage/effect infrastructure will also be
-adapted from niri.
+Render-helper shader code adapted from niri was moved to the sibling
+`libglint` repository (`src/shaders/` there, with attribution headers
+preserved in place). Any niri-derived render/effect code remaining in
+this repository likewise remains:
 
 Copyright (c) 2024-2026 Ivan Molodetskikh and niri contributors.
 Licensed under GPL-3.0-or-later.
@@ -30,21 +38,30 @@ Source: https://github.com/wlrfx/scenefx
 
 ## smithay-renderer-vulkan
 
-`third_party/smithay-renderer-vulkan` is a vendored copy of
-smithay-renderer-vulkan 0.1.2, adapted to the pinned Smithay revision.
+The vendored copy of smithay-renderer-vulkan 0.1.2 previously carried
+under `third_party/` now lives in the sibling `libglint` repository
+(`third_party/smithay-renderer-vulkan/` there, MIT OR Apache-2.0, with
+its own license files retained). It is no longer vendored in this
+repository.
 
 Copyright (c) 123llyrr, Clarion contributors, Smithay contributors.
 Licensed under MIT OR Apache-2.0.
 Source: https://github.com/123llyrr/smithay-renderer-vulkan
 
+## wayland-backend
+
+`third_party/wayland-backend/` is a vendored copy of wayland-backend.
+
+Copyright (c) 2015 Elinor Berger. Licensed under the MIT license; see
+`third_party/wayland-backend/LICENSE.txt`.
+
 ## mango
 
-Configuration syntax, IPC commands and window-management semantics are ported
-from the mango compositor and the `mangofx-hyprlandish-fork`.
+Configuration syntax, IPC commands and window-management semantics are
+ported from the mango compositor and the `mangofx-hyprlandish-fork`.
 
 Copyright (c) mango contributors. Licensed under GPL-3.0.
 Source: https://github.com/mangowm/mango
-
 
 ## Fonts
 
