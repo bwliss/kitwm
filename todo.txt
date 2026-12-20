@@ -1,0 +1,300 @@
+# Kit / kitwm — open issues (updated 2026-12-16, later round)
+
+KEEP THIS FILE UNCOMMITTED AND UNPUSHED.
+
+State:
+- HEAD: 880ec6d (pushed to origin/master)
+- Installed live: 5ba2a39; new release built at target/release/kitwm
+  (sha256 ebe7d62a...) with Windscribe fix (880ec6d) not installed yet
+- Working tree clean except untracked todo.txt
+
+## Chromium blur/shift fix (committed 5ba2a39)
+- Root cause: settled Chromium buffer geometry is content+1 logical px
+  per axis (xdg geometry bias). At rest scene.rs built a content transform
+  resampling 1547x700 -> 1546x699 (subtle AA blur). During any edge-resize
+  of another window the global state.edge_resize_active skipped transform
+  for ALL windows, drawing Chromium 1:1 (clearer) but top-left anchored
+  versus resampled (fractional 0.5-1px shift).
+- Fix:
+  - buffer_matches_target(buffer, target, scale) accepts equality or a
+    small oversize within ceil(scale) physical px (one logical px bias);
+    biased settled buffers draw 1:1 natural top-left cropped, never
+    resampled. Larger lag still stretches to cover the window.
+  - plan_window_frame uses the same tolerance for mode/transform; natural
+    visual checks use it too.
+  - per-window ClientEntry.resize_active set on compositor EdgeResizeGrab
+    and CSD xdg_toplevel.resize grabs, cleared on unset; scene content
+    transform branches consult only the owning window, not global
+    edge_resize_active. Grab flags set after pointer.set_grab so replacing
+    a grab cannot clear the new flag.
+  - visible_margins_for extracted/tested: geometry > content clamps all
+    margins to zero (no clip shift).
+- Tests: cargo test --workspace passes (264 kitwm tests, 8 new/updated
+  blur/bias/margin/plan tests). Nested Electron (Wayland) resize stable;
+  basic Electron reported geometry == frame so synthetic +1 bias covered
+  by unit tests with live 1546x699 / 1547x700 numbers.
+- Release built: target/release/kitwm sha256 9f40528b...
+- Not yet installed/live verified on DRM session; needs install + relogin.
+
+## Fixed this round (committed 4f5b058)
+- Ghost windows from killed processes:
+  - X11 handlers matched windows by X11Surface equality, but Smithay's
+    PartialEq requires both surfaces alive and handle_destroyed() runs
+    before destroyed_window -> match by window_id instead (unmap/destroy/
+    move/resize/fullscreen/OR)
+  - prune_dead_windows() backstop in DRM/winit loops drops dead managed
+    clients and dead unmapped OR elements; runs arrange/IPC/redraw
+  - remove_window only animates close when live frame exists (or already
+    closing); dead frame-less windows are detached immediately
+  - draw_closing expires ghosts even without frame/close_ms, finish_closing
+    cleans geometry maps/handles
+- OR X11 splash/menus workspace ownership:
+  - X11OrWorkspace recorded on map from focused/visible same-pid/class
+    managed client (fallback active tag/special)
+  - draw_windows + draw_windows_local_blur filter OR via or_window_visible
+  - input hit-testing (window_surface_under_pass) skips hidden OR
+  - cleanup on unmap/destroy/prune; reorder raised band
+- focus_on_activate disabled for *.exe:
+  - xdg_activation request_activation refuses *.exe target/token
+  - X11 active_window_request refuses *.exe, otherwise focuses only visible
+  - add_window: later *.exe windows stay on existing/managed or same-class
+    OR splash workspace; no focus steal unless first managed window/own app
+  - OR splash/main window workspace propagation for *.exe
+- Resize glitch/freeze hardening:
+  - GeometryBias signed struct replaces Size differences that panicked on
+    negative (size_difference was negative when reported < frame, e.g.
+    X11 GTK extents / edge resize start)
+  - X11 configure_window adds _GTK_FRAME_EXTENTS to configured outer
+    rectangle + offsets origin, so visible geometry matches Kit content;
+    no-op when last_configure already equals target; removes X11 shrink
+    loop / settle storm
+  - X11 configure_notify no longer echoes configure (feedback loop)
+  - geometry settle keepalive bounded: spent flag prevents infinite
+    re-arm/rendering when client geometry never matches; reset only on
+    new configure target
+  - client-driven float size adoption capped (2 in 10s) so clients
+    answering configures with changing sizes cannot creep/oscillate;
+    user resize resets streak
+  - CSD Wayland resize (ResizeSurfaceGrab): throttles configures, syncs
+    Kit floating frame/home/space + guard/history during drag, sets
+    edge_resize_active and cleans up on unset -> no configure ping-pong
+- Fullscreen:
+  - XdgShellHandler now implements fullscreen/unfullscreen/maximize/
+    unmaximize/minimize requests (F11 in Wayland apps works; configure
+    states sent)
+  - toggle_fullscreen uses set_window_fullscreen
+  - window draw split into Normal / Fullscreen / Overlay passes; order:
+    Background/Bottom, normal windows, Top layers, fullscreen+OR windows,
+    IM/genie/closing, Overlay layers, overlay-flagged windows
+  - input hit-test mirrors order (Overlay, upper OR/fullscreen, Top,
+    normal windows, titlebar, Bottom/Background)
+  - F11 -> togglefullscreen added to ~/.config/kit/config.py
+  - DRM immediate mode: PageFlipFlags::ASYNC for focused fullscreen
+    client outside overview/switcher/workspace transitions; falls back
+    to EVENT if unsupported/no completion event; wait_flip timeout 120ms
+    so workspace switch never stalls; KIT_NO_IMMEDIATE escape hatch
+- Clipboard image copy via Super+V:
+  - ~/.config/quickshell/Clip.qml records MIME per cliphist entry
+    (image/png etc) and wl-copy --type explicitly; text keeps old path
+  - same fix in nandoroid/services/LauncherSearch.qml
+  - verified nested: wl-paste --list-types image/png, 23193 bytes back
+- User config touched (not committed): ~/.config/quickshell/Clip.qml,
+  ~/.config/quickshell/nandoroid/services/LauncherSearch.qml,
+  ~/.config/kit/config.py (F11 bind)
+- Nested verified:
+  - X11 gtk4-demo resize no panic/shrink loop (frame=window=880x600 stable)
+  - Roseline --settings Wayland resize stable 656x621, kill removes client
+  - xdg fullscreen request app -> fullscreen 1400x900 then restores
+  - F11 injection toggles fullscreen; dispatch toggles back
+  - OR test window visible/hit on tag1, hidden/no hit on tag2
+  - kill X11/Wayland clients removes entries; cargo test workspace passes
+
+
+## Windscribe (Mutter-parity fixed-content window) - committed 880ec6d
+- Checked Mutter source (cloned to /tmp/opencode/mutter): meta-window-wayland.c
+  finish_move_resize uses client committed unconstrained geometry; window.c
+  meta_window_recalc_features sets has_resize_func=FALSE when min==max and
+  disables maximize/fullscreen; xdg_toplevel_resize returns early when
+  !has_resize_func. Mutter does not force SSD titlebars.
+- Windscribe is frameless Qt with fixed 350x240 painted UI + own top drag
+  (startSystemMove -> xdg_toplevel.move); live Kit showed Kit SSD bar double
+  titlebar, edge/resizewin/maximize could grow frame leaving transparent
+  space past 350x240 UI.
+- Fix:
+  - uses_buffer_content_size("Windscribe") + window_uses_buffer_content_size;
+    buffer_sized_window_size locks size to committed window.geometry().size
+    (>=8px, capped 16384); clamp_window_size returns it so arrange, resizewin,
+    float/tile/max paths can never exceed buffer content; client commits still
+    flow through dynamic geometry.
+  - hide compositor titlebar for Windscribe in add_window, apply_settings,
+    set_compositor_titlebar, note_window_title (app_id arrives after add_window);
+    never forced by rule; Qt stays ServerSide so no extra CSD is added.
+  - skip resize_zone_at (blocks resize cursor/edge capture too), start_edge_resize,
+    sync_pointer_resize; ignore xdg resize_request; block set_window_maximized/
+    fullscreen + xdg maximize/fullscreen request (send configure).
+  - skip saved_size restore for Windscribe in update_floating_geometry.
+  - xdg move_request: safe toplevel lookup + use frame content loc as initial
+    origin (fixes CSD inset jump) -> top strip drag works.
+- Nested verification with mock Qt app named Windscribe (350x240, no max hints,
+  top 30px startSystemMove):
+  - no Kit titlebar (screenshot), resizewin/edge drag/maximize/fullscreen all
+    keep 350x240, x/y unchanged; top drag moved +80,+40 keeping 350x240.
+- cargo test --workspace passes (265 kitwm tests); release rebuilt sha256
+  ebe7d62a88fd146b2a0357739d46ece26d45601f66542f6b68e5192b73e0ce8e.
+- Not yet live verified on DRM; install + relogin/reboot needed.
+
+## Still open / verify live
+1. Build release, install /usr/local/bin/kitwm + talkit, relogin/reboot.
+   - verify Windscribe has no Kit titlebar, stays 350x240 (no edge resize,
+     no maximize/fullscreen, no resizewin growth), and drags by its top
+   - verify OpenChamber/Chromium text is crisp at rest and does not shift
+     or change clarity while resizing another window in front
+   - verify ghost AE/Roseline entries gone; kill test app leaves none
+   - verify AE splash stays on its workspace when switching
+   - verify Roseline resize/fullscreen no freeze; F11 fullscreen hides
+     Quickshell bar/dock and keeps Overlay OSD visible
+   - verify DRM async fullscreen toggles; if tearing artifacts or lag use
+     KIT_NO_IMMEDIATE=1 and inspect logs "async page flip"
+   - verify clipboard image copy via Super+V pastes as image
+2. Restore/check live clipboard after test (restored cliphist id 8254).
+3. OBS: restart xdg-desktop-portal-wlr + xdg-desktop-portal + OBS; verify
+   SHM default; if still black set KIT_CAPTURE_DUMP=/tmp/kit-dump.raw.
+4. gsr-ui resize freeze watch live.
+5. HDR panel test; DnD end-to-end.
+6. Rotate sudo password shared earlier in chat.
+
+## Do not commit/push this file or user config/prefix.
+
+## Unfullscreen titlebar + pointer stream + launch bounce + XKB (committed a21ee89, f53ce88)
+- kitwm state.rs: windows_move_start_frame restores target titlebar into
+  pre fullscreen frame at outer top and starts content below it; arrange's
+  WindowsMove action now keeps the full target frame. Unit test covers
+  unfullscreen start outer/bar/content + target offset; workspace tests pass.
+- kit-ipc server.rs: watch pointer uses 8 ms watch_client_interval (other
+  watches stay 500 ms); nonblocking watch streams detect closed clients and
+  stop; robust nonblocking write_all; socket test verifies fast updates.
+  Nested release verified initial + moved pointer stream end-to-end.
+- kitwm XKB: generic Input xkb_layout/xkb_variant/xkb_options defaults from
+  XKB_DEFAULT_* env, applied via XkbConfig at seat creation and live on
+  apply_config; switch_keyboard_layout cycles/sets via keyboard.with_xkb_state
+  set_layout; keyboard events track active layout and publish IPC; get
+  keyboardlayout reports configured names. Nested release verified layout
+  cycle via dispatch, alt+shift toggle and Super+Space bind with local config.
+  Local ~/.config/kit/config.py only: xkb layouts/options + SUPER+space bind
+  (not committed, no specific layout names in remote commits).
+- Quickshell Z-order: shell.qml bar dialogTopZ/raiseDialog; BarPill openZ +
+  raiseOpen on anyOpen/overlayOpen, dialogOpen includes anyOpen/popupOpen/
+  overlay/surfaceOpen; Workspaces openZ + raise on expanded; newest open
+  dialog above older overlapping ones.
+- Quickshell launch bounce (local config only): new LaunchBounce.qml singleton
+  (500 ms bounce / 5 s timeout / settle via new matching client or focused
+  match / 180 ms fade / Kit watch pointer socket only while active) and
+  LaunchBounceLayer.qml per-screen full-screen click-through WlrLayer.Overlay
+  PanelWindow using KDE 64px basis squash/stretch + offset/bounce math, edge
+  clamp, TonalIcon/IconImage/monogram, instant follow from cursor stream.
+  Triggered from DockItem.launch, launcher app/action results, dock context
+  newWindow/app actions, StackPopup open here, DesktopIcons app open.
+- Live temp IPC verified overlay visible; lag in live session is old running
+  kitwm (before watch pointer fast stream) - install new release + relogin.
+
+## Still open / verify live
+1. Atomic install release + relogin/reboot:
+   sudo install -Dm755 target/release/kitwm /usr/local/bin/kitwm.new && sudo mv -f /usr/local/bin/kitwm.new /usr/local/bin/kitwm
+   (release sha256 faa1dae9652fe2c1987486e7cd05459ad473ca1caf7d6ee23b1a1773090a882b)
+   - verify launch bounce follows pointer smoothly from Dock/desktop/launcher
+   - verify newest bar dialog covers older overlap in both popup/in-place modes
+   - verify unfullscreen animation shows titlebar immediately at start
+   - verify XKB switching (Alt+Shift and Super+Space) and bar indicator
+2. Previous live items still pending (Windscribe, Chromium crispness etc).
+
+## Icon supersample + cursor redraw + layer glass realtime + dialog glass (working)
+- titlebar.rs: app icon rendered 4x supersampled per destination pixel
+  (premultiplied Lanczos3 prefilter in appicon::downscale_for_slot, nonlinear
+  monochrome mask evaluated per subpixel then box-averaged; rounded clip stays
+  analytic pixel-centre AA). Fixes jagged white fringes on detailed glyphs;
+  existing mono icon tests pass.
+- handlers/mod.rs: SeatHandler::cursor_image now marks dirty when shape/image
+  changes (async XWayland/wp_cursor_shape updates after motion frame no longer
+  leave stale arrow over text fields; AE pointer issue).
+- state.rs + scene.rs + handlers/compositor.rs: removed global layer backdrop
+  bump; note_backdrop_commit invalidates only glass layer caches whose frosted
+  bbox intersects commit damage (layers and windows, same-band above only).
+  Stale cache entries marked stale (version u64::MAX) instead of dropped;
+  draw_layers miss path reuses sharp capture texture, drops stale blur before
+  NativeBlur render, clears MASK_TEXTURES holds so textures recycle. Dock blur
+  now recaptures on bottom-layer visualizer commits at 60fps; top bar/unrelated
+  glass stays cached.
+- Local Quickshell only: Roseline runner env SDL_VIDEODRIVER=wayland in
+  ~/.config/roseline/settings.toml (verified game window Wayland, no X11).
+- Local Quickshell only: dialog_mask.frag + dialog_glass.frag (+ qsb) in
+  ~/.config/quickshell/lucidbar; BarPill overlapHoles masks older panel under
+  newer dialogs; underDialogs captures/blurs lower dialog shell(s) with
+  ShaderEffectSource (clipped 1x1 host) and glass shader, tint over blurred old
+  panel reproduces stacked glass; shell.qml dialogHoles/dialogUnder.
+- Release rebuilt sha256 d8fdc67ab08d0066d31c6d99ffeaac84518f35b4c0ed122dc2f78885cd8286e7;
+  cargo test --workspace passed; installed to /usr/local/bin/kitwm; relogin/reboot
+  needed for live session.
+- Nested release test: Bottom layer animation invalidates Top glass cache
+  (version constant, Top misses=1), other bands misses=0, no slow capture.
+
+## GTA IV / Wine XWayland fullscreen + pointer lock (working)
+- Diagnosis: live GTA IV is XWayland fullscreen (steam_proton, no opaque
+  region); old kitwm frost-captured the full 1080p backdrop behind it every
+  frame and composited every hidden layer/window, using ~70-83% GPU while the
+  game ran at 15-19 FPS. kitwm advertised pointer-constraints/relative-pointer
+  but had empty PointerConstraintsHandler and never sent relative motion, so
+  X11 mouse capture got absolute warps -> extreme camera spins.
+- Fix:
+  - scene.rs: fullscreen windows are opaque (unless forced frost config) even
+    without _NET_WM_OPAQUE_REGION so local blur skips backdrop capture.
+  - state.rs: fullscreen_opaque_cover(output) detects an opaque fullscreen
+    client covering the output with no opening/fade/transition/closing.
+    window_visible_under_fullscreen_cover keeps only fullscreen/overlay
+    clients and visible OR menus getting callbacks.
+  - drm.rs: when covered, skip Background/Bottom/Top layer draws, xray refresh,
+    normal windows and their blur; skip blur paths for fullscreen/overlay
+    windows; still draw fullscreen pass, Overlay layers/windows, chrome, cursor.
+    Hidden layers/windows get no frame callbacks while covered (paced send
+    filters to Overlay band), so shell animations stop competing for CPU/GPU.
+  - handlers/mod.rs: PointerConstraintsHandler activates locked/confined
+    constraints on creation when surface has pointer focus or its window is
+    focused; cursor_position_hint stored for active constraints and restored
+    on removal.
+  - input.rs: dispatch relative_motion (accelerated + unaccelerated raw deltas)
+    on normal and absolute motion; active locked constraint keeps pointer
+    location fixed and sends only relative motion; activate constraints when
+    pointer enters their region.
+- cargo test --workspace passes (kitwm 266 tests; all workspace suites ok).
+- release rebuilt sha256 2a925f7e2a0abc60435fe7cafcfea1a1b2b51b36df1e43f6959f5fe005d0dc85;
+  installed to /usr/local/bin/kitwm. **Relogin/reboot needed before live
+  verification** (old kitwm PID 1190360 still runs previous binary d8fdc67).
+- Live verify after relogin: GTA IV FPS (MangoHud), mouse camera rotation,
+  kitwm/quickshell CPU/GPU while game visible, GTA exit returns desktop +
+  bar/dock animations resume, windowed Wine apps still blur correctly.
+
+## Bottles Wayland + Wine Wayland GTA (working, 8f7ca8b)
+- GTA at 16-20fps was CPU/GPU contention from kitwm, fixed by fullscreen opaque skip
+  (2582ed6) but remaining lag resolved by launching the game on Wine's native
+  Wayland driver instead of XWayland. Nested test of Wine Wayland GTA ran smooth
+  (user confirmed); DXVK reported 60+ fps capability and mouse works.
+- Bottles Flatpak GUI failed to open after user disabled X11 socket because Kit's
+  SecurityContextHandler::context_created dropped the listener source; clients
+  got ECONNREFUSED. handlers/mod.rs now inserts SecurityContextListenerSource
+  into loop_handle and inserts accepted streams as clients.
+- Wine Wayland client teardown crashed kitwm in wayland-backend post_error
+  (client_id_from_ptr None) when Smithay's xdg_toplevel_icon buffer destruction
+  hook posted NoBuffer during wl_client_destroy. Vendored wayland-backend 0.3.17
+  in third_party/wayland-backend via workspace [patch.crates-io], post_error now
+  returns if client data is gone; nested Wine notepad kill no longer panics.
+- Bottles Flatpak Steam runtime (pressure-vessel) lacked Flatpak runtime libxml2/
+  libicu needed by GE-Proton11-12 winewayland.so (driver load failed -> nodrv and
+  DXVK createInstance failed). Games bottle local config now has
+  wayland: true and use_steam_runtime: false, so Bottles launches Wine directly
+  in its Flatpak sandbox where wayland libs resolve; nested Flatpak GTA launched
+  via Bottles CLI opened a Wayland toplevel and ran. User bottle.yml change not
+  committed (mode 600).
+- cargo test --workspace passes (266 kitwm tests). release sha256
+  374f6b3bcfbf60c3ccdfe995d52e04538f6b8ccc1a58de2413921e5f3bb6564e installed
+  to /usr/local/bin/kitwm. Commit 8f7ca8b pushed to origin/master.
+- **Relogin/reboot needed** for live kitwm to pick up security-context fix so
+  Bottles GUI opens on Wayland; current live pid 1673976 still old binary.

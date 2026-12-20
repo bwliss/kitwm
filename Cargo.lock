@@ -280,6 +280,7 @@ dependencies = [
 name = "copland"
 version = "0.1.0"
 dependencies = [
+ "libloading",
  "serde",
  "smithay",
  "smithay-renderer-vulkan",

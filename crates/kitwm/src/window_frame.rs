@@ -313,6 +313,45 @@ pub(crate) fn buffer_matches_target(
         && buffer.h - target.h <= tolerance
 }
 
+/// Maps an output-logical pointer position into the committed surface's
+/// coordinate space when a smaller, origin-anchored buffer is stretched
+/// onto the frame content rect. Mirrors `scene.rs`'s
+/// `lagging_content_transform`; `None` means the renderer draws 1:1
+/// (matched/oversized settled buffer, legacy offset geometry, or an
+/// interactive resize crop), so the existing mapping stays.
+#[must_use]
+pub fn stretched_pointer_position(
+    content: LogicalRect,
+    geometry: LogicalRect,
+    resizing: bool,
+    scale: f64,
+    pointer: Point<f64, Logical>,
+) -> Option<Point<f64, Logical>> {
+    if resizing
+        || content.size.w <= 0
+        || content.size.h <= 0
+        || geometry.size.w <= 0
+        || geometry.size.h <= 0
+        || geometry.loc.x != 0
+        || geometry.loc.y != 0
+    {
+        return None;
+    }
+    let content_phys = phys_rect(content, scale);
+    let a: Point<i32, Physical> = geometry.loc.to_physical_precise_round(scale);
+    let b: Point<i32, Physical> = (geometry.loc + geometry.size).to_physical_precise_round(scale);
+    let buffer_geo = Size::from(((b.x - a.x).max(1), (b.y - a.y).max(1)));
+    if buffer_matches_target(buffer_geo, content_phys.size, scale) {
+        return None;
+    }
+    let rx = f64::from(geometry.size.w) / f64::from(content.size.w);
+    let ry = f64::from(geometry.size.h) / f64::from(content.size.h);
+    Some(Point::from((
+        (pointer.x - f64::from(content.loc.x)) * rx,
+        (pointer.y - f64::from(content.loc.y)) * ry,
+    )))
+}
+
 /// Clamps an eased alpha into `0..=1`. NaN becomes 0; infinities clamp
 /// to the nearer bound. Overshooting curves (progress 1.12) therefore
 /// never produce alpha above 1 at draw time.
@@ -891,6 +930,46 @@ mod tests {
         assert!(buffer_matches_target(Size::from((1546, 699)), target, 0.0));
         assert!(buffer_matches_target(Size::from((152, 151)), Size::from((150, 150)), 1.5));
         assert!(!buffer_matches_target(Size::from((153, 150)), Size::from((150, 150)), 1.5));
+    }
+
+    #[test]
+    fn stretched_pointer_maps_frame_content_to_buffer_space() {
+        let content = rect(480, 116, 320, 568);
+        let geometry = rect(0, 0, 265, 471);
+        let topleft = stretched_pointer_position(
+            content,
+            geometry,
+            false,
+            1.0,
+            Point::from((480.0, 116.0)),
+        );
+        assert_eq!(topleft, Some(Point::from((0.0, 0.0))));
+        let center = stretched_pointer_position(
+            content,
+            geometry,
+            false,
+            1.0,
+            Point::from((640.0, 400.0)),
+        );
+        let center = center.unwrap();
+        assert!((center.x - 132.5).abs() < 1e-6);
+        assert!((center.y - 235.5).abs() < 1e-6);
+        // Settled 1px Chromium bias keeps the natural 1:1 mapping.
+        let biased = rect(0, 0, 321, 569);
+        assert_eq!(
+            stretched_pointer_position(content, biased, false, 1.0, Point::from((640.0, 400.0))),
+            None
+        );
+        // Interactive resize crop and legacy offset geometry are unchanged.
+        assert_eq!(
+            stretched_pointer_position(content, geometry, true, 1.0, Point::from((640.0, 400.0))),
+            None
+        );
+        let offset = rect(16, 10, 100, 80);
+        assert_eq!(
+            stretched_pointer_position(content, offset, false, 1.0, Point::from((640.0, 400.0))),
+            None
+        );
     }
 
     #[test]

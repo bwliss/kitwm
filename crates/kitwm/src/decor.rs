@@ -687,6 +687,11 @@ fn visible_margins(
     if content.w == g.size.w && content.h == g.size.h {
         return (0, 0, 0, 0);
     }
+    // An origin-anchored geometry is the visible rect; a larger frame is a
+    // stretched lagging buffer (e.g. client-side scale mismatch), not margin.
+    if g.loc.x == 0 && g.loc.y == 0 {
+        return (0, 0, 0, 0);
+    }
     // Legacy buffer-coordinate frame: derive the margins.
     let ml = (-g.loc.x).clamp(0, 256);
     let mt = (-g.loc.y).clamp(0, 256);

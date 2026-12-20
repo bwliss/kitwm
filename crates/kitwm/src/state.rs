@@ -1724,11 +1724,15 @@ impl Kitwm {
             let is_or = window
                 .x11_surface()
                 .is_some_and(|surface| surface.is_override_redirect());
-            let managed = self
-                .views
-                .iter()
-                .flat_map(|view| view.clients.iter())
-                .find(|client| &client.window == window);
+            let mut managed = None;
+            let mut output_scale = 1.0;
+            for view in &self.views {
+                if let Some(client) = view.clients.iter().find(|client| &client.window == window) {
+                    managed = Some(client);
+                    output_scale = view.output.current_scale().fractional_scale();
+                    break;
+                }
+            }
             if upper {
                 if is_or {
                     if !self.or_window_visible(window) {
@@ -1761,10 +1765,39 @@ impl Kitwm {
             let Some(location) = self.space.element_location(window) else {
                 continue;
             };
-            if let Some((s, p)) =
-                window.surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
-            {
+            let element_point = pos - location.to_f64();
+            // A smaller origin-anchored buffer is drawn stretched onto
+            // the frame content rect; hit-test and report pointer
+            // coordinates in that same inverse-scaled surface space.
+            let stretched = managed
+                .and_then(|client| client.frame.as_ref().map(|frame| (client, frame)))
+                .and_then(|(client, frame)| {
+                    crate::window_frame::stretched_pointer_position(
+                        frame.content,
+                        window.geometry(),
+                        client.resize_active,
+                        output_scale,
+                        pos,
+                    )
+                });
+            // Popups are drawn at the unscaled surface offset from the
+            // window element, so keep the existing popup mapping.
+            if let Some((s, p)) = window.surface_under(
+                element_point,
+                WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE,
+            ) {
                 return Some((s, (p + location).to_f64()));
+            }
+            let toplevel_point = stretched.unwrap_or(element_point);
+            if let Some((s, p)) = window.surface_under(
+                toplevel_point,
+                WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
+            ) {
+                let origin = match stretched {
+                    Some(q) => pos - q + p.to_f64(),
+                    None => (p + location).to_f64(),
+                };
+                return Some((s, origin));
             }
         }
         None

@@ -364,6 +364,11 @@ fn visible_margins_for(
     if content.w == g.size.w && content.h == g.size.h {
         return (0, 0, 0, 0);
     }
+    // An origin-anchored geometry is the visible rect; a larger frame is a
+    // stretched lagging buffer (e.g. client-side scale mismatch), not margin.
+    if g.loc.x == 0 && g.loc.y == 0 {
+        return (0, 0, 0, 0);
+    }
     // Legacy buffer-coordinate frame: derive the margins.
     let ml = (-g.loc.x).clamp(0, 256);
     let mt = (-g.loc.y).clamp(0, 256);
@@ -6547,5 +6552,16 @@ mod tests {
         let padded = Rectangle::<i32, Logical>::new((16, 10).into(), (100, 80).into());
         let padded_content = LSize::<i32, Logical>::from((132, 100));
         assert_eq!(visible_margins_for(padded, padded_content), (0, 0, 32, 20));
+    }
+
+    #[test]
+    fn visible_margins_origin_smaller_geometry_stay_zero() {
+        use smithay::utils::{Logical, Size as LSize};
+        let geometry = Rectangle::<i32, Logical>::new((0, 0).into(), (265, 471).into());
+        let content = LSize::<i32, Logical>::from((320, 568));
+        assert_eq!(visible_margins_for(geometry, content), (0, 0, 0, 0));
+        // A one-axis oversize bias must not reintroduce a margin on the other.
+        let biased = Rectangle::<i32, Logical>::new((0, 0).into(), (321, 471).into());
+        assert_eq!(visible_margins_for(biased, content), (0, 0, 0, 0));
     }
 }

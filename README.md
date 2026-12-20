@@ -30,6 +30,16 @@ fallback until parity is proven. Nothing here installs over `/usr/local/bin/mang
 cargo build --workspace
 ```
 
+### Copland features
+
+`copland`'s default `compositor` feature pulls in Smithay and the vendored
+Vulkan renderer for KitWM. Native clients such as Bwliss that only need the
+C ABI loader must disable defaults and enable only `client`:
+
+```toml
+copland = { path = "../kit/crates/copland", default-features = false, features = ["client"] }
+```
+
 ## Run nested
 
 ```sh
