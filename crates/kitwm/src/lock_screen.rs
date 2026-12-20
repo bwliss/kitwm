@@ -9,7 +9,7 @@
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use copland::vulkan::{NativeRenderer, VulkanTexture};
+use glint::vulkan::{NativeRenderer, VulkanTexture};
 use fontdue::Font;
 use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;

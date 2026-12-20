@@ -7,7 +7,7 @@
 //! use later.
 
 use anyhow::{Context as _, anyhow, bail};
-use copland::vulkan::{
+use glint::vulkan::{
     BlurOptions, ColorDescription, NativeBlur, NativeRenderer, PresentResult, VulkanContext,
     VulkanRenderer, VulkanSurfaceHandle, VulkanWsi,
 };
@@ -36,7 +36,7 @@ pub struct VulkanNested {
     renderer: NativeRenderer,
     wsi: VulkanWsi,
     _context: std::sync::Arc<VulkanContext>,
-    target: Option<copland::vulkan::VulkanTexture>,
+    target: Option<glint::vulkan::VulkanTexture>,
     blur: NativeBlur,
     // a fully drawn frame in `target` whose present has not succeeded yet
     // (Pending/Recreate); frame callbacks must wait for the real present
@@ -47,7 +47,7 @@ pub struct VulkanNested {
     // matches, only the cursor can have moved: copy the clean scene
     // back, redraw the cursor, present — instead of a full-scene
     // render (layers, windows, blur captures) per pointer motion.
-    clean_target: Option<copland::vulkan::VulkanTexture>,
+    clean_target: Option<glint::vulkan::VulkanTexture>,
     scene_revision: Option<SceneRevision>,
     // The queued `target` frame is a cursor-only frame whose
     // present is pending; presenting it via the awaiting retry
@@ -303,11 +303,11 @@ impl VulkanNested {
             .prepare_output_format(smithay::backend::allocator::Fourcc::Argb8888)
             .map_err(|err| anyhow!("Vulkan output format preparation failed: {err}"))?;
         let _ = renderer.animation_program(
-            copland::vulkan::ProgramType::Open,
+            glint::vulkan::ProgramType::Open,
             crate::scene::LAYER_MASK_FRAGMENT,
         );
         let _ = renderer.animation_program(
-            copland::vulkan::ProgramType::Resize,
+            glint::vulkan::ProgramType::Resize,
             crate::genie::SHADOW_BLUR_FRAGMENT,
         );
         let wsi = VulkanWsi::new(
@@ -654,8 +654,8 @@ impl VulkanNested {
                 &mut self.blur,
             )?;
             let mut xray_wall: Option<(
-                copland::vulkan::VulkanTexture,
-                copland::vulkan::VulkanTexture,
+                glint::vulkan::VulkanTexture,
+                glint::vulkan::VulkanTexture,
             )> = None;
             if xray || (layer_blur && layer_xray) {
                 xray_wall = crate::scene::refresh_xray_blur(

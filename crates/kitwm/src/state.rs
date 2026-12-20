@@ -1,6 +1,6 @@
 use std::{ffi::OsString, sync::Arc};
 
-use copland::vulkan::VulkanTexture;
+use glint::vulkan::VulkanTexture;
 use smithay::{
     desktop::{PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output},
     input::pointer::CursorImageStatus,
@@ -66,7 +66,7 @@ use smithay::wayland::{
 /// An SHM capture batch whose GPU readback was submitted on an
 /// earlier present and has not landed yet.
 pub struct PendingShmReadback {
-    pub readback: copland::vulkan::PendingNativeReadback,
+    pub readback: glint::vulkan::PendingNativeReadback,
     pub ext: Vec<crate::handlers::screencopy::PendingCapture>,
     pub wlr: Vec<crate::handlers::screencopy::PendingWlrCapture>,
     pub attempts: u8,
@@ -350,16 +350,16 @@ pub struct Kitwm {
         (
             u64,
             (u8, f64, bool, u32, bool),
-            copland::vulkan::VulkanTexture,
-            copland::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
         ),
     >,
     pub xray_blur_full: Option<
         (
             u64,
             (u8, f64, bool, u32, bool),
-            copland::vulkan::VulkanTexture,
-            copland::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
         ),
     >,
     /// Last time the shared xray wallpaper blur was rebuilt. Xray is a
@@ -377,7 +377,7 @@ pub struct Kitwm {
             u64,
             Rectangle<i32, smithay::utils::Physical>,
             (u8, f64, bool, u32, bool),
-            copland::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
             std::time::Instant,
         ),
     >,
@@ -417,8 +417,8 @@ pub struct Kitwm {
             u64,
             Rectangle<i32, smithay::utils::Physical>,
             (u8, f64, bool, u32, bool),
-            copland::vulkan::VulkanTexture,
-            copland::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
             Layer,
         ),
     >,
@@ -432,8 +432,8 @@ pub struct Kitwm {
             u64,
             Rectangle<i32, smithay::utils::Physical>,
             (u8, f64, bool, u32, bool),
-            copland::vulkan::VulkanTexture,
-            copland::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
         ),
     >,
     /// Per-surface alpha-mask textures for layer Glass: wl_surface
@@ -447,7 +447,7 @@ pub struct Kitwm {
             Rectangle<i32, smithay::utils::Physical>,
             u64,
             Layer,
-            copland::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
             // Alpha-content bbox in surface-local physical coords
             // (from a quarter-res mask render); None = whole surface.
             Option<Rectangle<i32, smithay::utils::Physical>>,
@@ -580,7 +580,7 @@ pub struct Kitwm {
     /// Snapshots of minimized windows, for unfolding.
     pub genie_minimized: Vec<MinimizedGenie>,
     /// Whole-frame close snapshots (windowsOut texture), captured once.
-    pub closing_snapshots: Vec<(Window, copland::vulkan::VulkanTexture)>,
+    pub closing_snapshots: Vec<(Window, glint::vulkan::VulkanTexture)>,
     /// Compiled keyboard bindings.
     pub keymap: crate::bindings::Keymap,
     /// Running IPC server.
@@ -702,7 +702,7 @@ pub struct OverviewState {
     pub started: std::time::Instant,
     pub cell_rects: Vec<Rectangle<i32, Physical>>,
     pub windows: Vec<Window>,
-    pub snapshots: Vec<copland::vulkan::VulkanTexture>,
+    pub snapshots: Vec<glint::vulkan::VulkanTexture>,
     /// Which thumbnails have been captured. One is filled per present
     /// so opening the grid never blocks on rendering every window.
     pub captured: Vec<bool>,
@@ -2016,7 +2016,7 @@ impl Kitwm {
     /// Uses the default-feedback global (protocol v6) when a render node
     /// is present: the plain global advertises v3, which Qt (>= 4 needed)
     /// rejects, breaking Qt clients (e.g. Lucid shell) completely.
-    pub fn ensure_dmabuf_global(&mut self, renderer: &mut copland::vulkan::NativeRenderer) {
+    pub fn ensure_dmabuf_global(&mut self, renderer: &mut glint::vulkan::NativeRenderer) {
         use smithay::backend::renderer::ImportDma as _;
         if self.dmabuf_global_created {
             return;
@@ -2138,7 +2138,7 @@ impl Kitwm {
     }
 
     /// Imports dmabuf buffers deferred by the protocol handler.
-    pub fn poll_dmabuf_imports(&mut self, renderer: &mut copland::vulkan::NativeRenderer) {
+    pub fn poll_dmabuf_imports(&mut self, renderer: &mut glint::vulkan::NativeRenderer) {
         use smithay::backend::renderer::ImportDma as _;
         if self.pending_dmabuf_imports.is_empty() {
             return;
@@ -2722,8 +2722,8 @@ impl Kitwm {
     /// Returns false when none pending.
     pub fn consume_pending_maximize(
         &mut self,
-        _renderer: &mut copland::vulkan::NativeRenderer,
-        _target: &copland::vulkan::VulkanTexture,
+        _renderer: &mut glint::vulkan::NativeRenderer,
+        _target: &glint::vulkan::VulkanTexture,
         _scale: f64,
     ) -> bool {
         // Clone, do not take: the pending must stay installed through
@@ -9014,8 +9014,8 @@ impl Kitwm {
 
     pub fn service_shm_captures(
         &mut self,
-        renderer: &mut copland::vulkan::NativeRenderer,
-        target: &mut copland::vulkan::VulkanTexture,
+        renderer: &mut glint::vulkan::NativeRenderer,
+        target: &mut glint::vulkan::VulkanTexture,
     ) {
         use smithay::backend::renderer::{BufferType, buffer_type};
         self.poll_pending_shm();
@@ -9228,8 +9228,8 @@ impl Kitwm {
 
     pub fn fulfill_captures(
         &mut self,
-        renderer: &mut copland::vulkan::NativeRenderer,
-        target: &mut copland::vulkan::VulkanTexture,
+        renderer: &mut glint::vulkan::NativeRenderer,
+        target: &mut glint::vulkan::VulkanTexture,
     ) {
         use smithay::backend::renderer::{
             Bind as _, BufferType, ExportMem as _, Frame as _, ImportAll as _, Renderer as _,
@@ -9301,11 +9301,11 @@ impl Kitwm {
         const MAX_CAPTURE_ATTEMPTS: u8 = 120;
         let mut ext_dma: Vec<(
             crate::handlers::screencopy::PendingCapture,
-            copland::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
         )> = Vec::new();
         let mut wlr_dma: Vec<(
             crate::handlers::screencopy::PendingWlrCapture,
-            copland::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
         )> = Vec::new();
 
         for pending_capture in pending {
@@ -9930,8 +9930,8 @@ impl Kitwm {
     /// Fulfills queued toplevel-export copies from the just-rendered scene.
     pub fn fulfill_exports(
         &mut self,
-        renderer: &mut copland::vulkan::NativeRenderer,
-        target: &mut copland::vulkan::VulkanTexture,
+        renderer: &mut glint::vulkan::NativeRenderer,
+        target: &mut glint::vulkan::VulkanTexture,
     ) {
         use smithay::backend::renderer::element::AsRenderElements as _;
         use smithay::backend::renderer::{
@@ -9977,7 +9977,7 @@ impl Kitwm {
                             renderer.create_buffer(capture_format, capture_size).ok()?;
                         let elements: Vec<
                             smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-                                copland::vulkan::NativeRenderer,
+                                glint::vulkan::NativeRenderer,
                             >,
                         > = window.render_elements(
                             renderer,

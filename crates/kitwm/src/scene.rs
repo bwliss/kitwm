@@ -462,7 +462,7 @@ fn scaled_center(rect: Rectangle<i32, Physical>, factor: f64) -> Rectangle<i32, 
 /// Decodes the largest protocol-supplied icon buffer via the
 /// renderer (import + GPU readback), downscaled to <=256px.
 fn decode_protocol_icon(
-    renderer: &mut copland::vulkan::NativeRenderer,
+    renderer: &mut glint::vulkan::NativeRenderer,
     buffers: &[(smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer, i32)],
 ) -> Option<std::sync::Arc<crate::appicon::DecodedIcon>> {
     use smithay::backend::renderer::Texture as _;
@@ -509,7 +509,7 @@ fn decode_protocol_icon(
 
 fn refresh_window_chrome(
     state: &mut Kitwm,
-    mut renderer: Option<&mut copland::vulkan::NativeRenderer>,
+    mut renderer: Option<&mut glint::vulkan::NativeRenderer>,
 ) {
     // Recompute traffic-light hover from the live pointer position and
     // current geometry, not only on pointer motion: a layout change
@@ -1400,10 +1400,10 @@ where
 struct WindowDraw {
     elements: Vec<
         <smithay::desktop::Window as smithay::backend::renderer::element::AsRenderElements<
-            copland::vulkan::NativeRenderer,
+            glint::vulkan::NativeRenderer,
         >>::RenderElement,
     >,
-    shadow: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
+    shadow: Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>>,
     gpu_shadow: Option<(crate::decor::GpuShadowSpec, Rectangle<i32, Physical>)>,
     gpu_border: Option<(crate::decor::GpuBorderSpec, Rectangle<i32, Physical>)>,
     radii: [f32; 4],
@@ -1415,11 +1415,11 @@ struct WindowDraw {
     transform: Option<(Rectangle<i32, Physical>, Rectangle<i32, Physical>)>,
     popup_elements: Vec<
         smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-            copland::vulkan::NativeRenderer,
+            glint::vulkan::NativeRenderer,
         >,
     >,
-    titlebar: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
-    border: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
+    titlebar: Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>>,
+    border: Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>>,
 }
 
 fn draw_element<R>(
@@ -1601,14 +1601,14 @@ fn lagging_content_transform(
 
 #[allow(clippy::too_many_arguments)]
 fn draw_content_element(
-    frame: &mut copland::vulkan::NativeFrame<'_>,
-    element: &impl RenderElement<copland::vulkan::NativeRenderer>,
+    frame: &mut glint::vulkan::NativeFrame<'_>,
+    element: &impl RenderElement<glint::vulkan::NativeRenderer>,
     scale: f64,
     clip: Rectangle<i32, Physical>,
     radii: [f32; 4],
     transform: Option<(Rectangle<i32, Physical>, Rectangle<i32, Physical>)>,
     natural: bool,
-) -> Result<(), copland::vulkan::NativeError> {
+) -> Result<(), glint::vulkan::NativeError> {
     use smithay::backend::renderer::element::Element as _;
     let mut dst = element.geometry(Scale::from(scale));
     if let Some((content, visual)) = transform {
@@ -1624,7 +1624,7 @@ fn draw_content_element(
     let off_y = (clip.loc.y - dst.loc.y) as f32;
     let clip_w = clip.size.w as f32;
     let clip_h = clip.size.h as f32;
-    frame.set_texture_clip(Some(copland::vulkan::TextureClip {
+    frame.set_texture_clip(Some(glint::vulkan::TextureClip {
         matrix: [
             [dst.size.w as f32 / clip_w, 0.0, 0.0, 2.0],
             [0.0, dst.size.h as f32 / clip_h, 0.0, 0.0],
@@ -1654,13 +1654,13 @@ fn draw_content_element(
 /// the old `src = None` defaulted the source rect to the destination
 /// size, so any raster wider than the bar lost its right end.
 fn titlebar_element(
-    renderer: &mut copland::vulkan::NativeRenderer,
+    renderer: &mut glint::vulkan::NativeRenderer,
     buffer: &smithay::backend::renderer::element::memory::MemoryRenderBuffer,
     location: Point<i32, smithay::utils::Logical>,
     size: Size<i32, Buffer>,
     src_size: Size<i32, Buffer>,
     scale: f64,
-) -> Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>> {
+) -> Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>> {
     let phys_loc: Point<i32, Physical> = location.to_physical_precise_round(scale);
     MemoryRenderBufferRenderElement::from_buffer(
         renderer,
@@ -1681,11 +1681,11 @@ fn titlebar_element(
 
 /// Builds a border element stretched to the current content size.
 pub(crate) fn border_element(
-    renderer: &mut copland::vulkan::NativeRenderer,
+    renderer: &mut glint::vulkan::NativeRenderer,
     content: Rectangle<i32, smithay::utils::Logical>,
     border: &crate::decor::Decoration,
     scale: f64,
-) -> Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>> {
+) -> Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>> {
     let location = content.loc + border.offset;
     let phys_loc: Point<i32, Physical> = location.to_physical_precise_round(scale);
     MemoryRenderBufferRenderElement::from_buffer(
@@ -1705,10 +1705,10 @@ pub(crate) fn border_element(
 
 /// Builds the configuration-error card element, if shown.
 fn error_card_element(
-    renderer: &mut copland::vulkan::NativeRenderer,
+    renderer: &mut glint::vulkan::NativeRenderer,
     state: &Kitwm,
     scale: f64,
-) -> Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>> {
+) -> Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>> {
     let error = state.config_error.as_ref()?;
     let rect = error.rect();
     let p: Point<i32, Physical> = rect.loc.to_physical_precise_round(scale);
@@ -1758,19 +1758,19 @@ fn begin_draw_pass(state: &Kitwm, now: std::time::Instant) -> GuestSkipGuard {
 /// take the compositor down; on failure the window draws chrome only
 /// this frame. Also honours the post-stall guest-content skip.
 fn safe_window_elements(
-    renderer: &mut copland::vulkan::NativeRenderer,
+    renderer: &mut glint::vulkan::NativeRenderer,
     window: &smithay::desktop::Window,
     location: Point<i32, Physical>,
     scale: f64,
 ) -> (
     Vec<
         smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-            copland::vulkan::NativeRenderer,
+            glint::vulkan::NativeRenderer,
         >,
     >,
     Vec<
         smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-            copland::vulkan::NativeRenderer,
+            glint::vulkan::NativeRenderer,
         >,
     >,
 ) {
@@ -1789,19 +1789,19 @@ fn safe_window_elements(
 }
 
 fn window_elements(
-    renderer: &mut copland::vulkan::NativeRenderer,
+    renderer: &mut glint::vulkan::NativeRenderer,
     window: &smithay::desktop::Window,
     location: Point<i32, Physical>,
     scale: f64,
 ) -> (
     Vec<
         smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-            copland::vulkan::NativeRenderer,
+            glint::vulkan::NativeRenderer,
         >,
     >,
     Vec<
         smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-            copland::vulkan::NativeRenderer,
+            glint::vulkan::NativeRenderer,
         >,
     >,
 ) {
@@ -2024,8 +2024,8 @@ pub fn set_window_draw_filter(pass: WindowDrawPass) {
 }
 
 pub fn draw_windows(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
     scale: f64,
     now: std::time::Instant,
@@ -2593,8 +2593,8 @@ pub fn draw_windows(
 /// titlebars/borders are drawn interleaved in stack order by
 /// draw_windows/draw_windows_local_blur.
 pub fn draw_chrome(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
     scale: f64,
 ) -> anyhow::Result<()> {
@@ -2622,9 +2622,9 @@ pub fn draw_chrome(
 
 /// Draws a full-output backdrop texture without clearing.
 pub fn draw_backdrop(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
-    texture: &copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
+    texture: &glint::vulkan::VulkanTexture,
 ) -> anyhow::Result<()> {
     let size: smithay::utils::Size<i32, Physical> =
         (target.width as i32, target.height as i32).into();
@@ -2658,9 +2658,9 @@ pub fn draw_backdrop(
 
 /// Captures the current target into a texture of the same size.
 pub fn capture_target(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
-    destination: &copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
+    destination: &glint::vulkan::VulkanTexture,
 ) -> anyhow::Result<()> {
     let size: smithay::utils::Size<i32, Physical> =
         (target.width as i32, target.height as i32).into();
@@ -2688,17 +2688,17 @@ pub fn capture_target(
 /// redrawn with its configured opacity. Borders and titlebars are redrawn by
 /// the caller afterwards so the blur never covers chrome.
 pub fn draw_blurred_windows(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
-    blurred: &copland::vulkan::VulkanTexture,
+    blurred: &glint::vulkan::VulkanTexture,
 ) -> anyhow::Result<()> {
     use smithay::backend::renderer::element::AsRenderElements as _;
 
     struct Entry {
         elements: Vec<
             <smithay::desktop::Window as smithay::backend::renderer::element::AsRenderElements<
-                copland::vulkan::NativeRenderer,
+                glint::vulkan::NativeRenderer,
             >>::RenderElement,
         >,
         content: Rectangle<i32, smithay::utils::Logical>,
@@ -2822,9 +2822,9 @@ pub fn draw_blurred_windows(
 
 /// Captures a region of the current target into a same-sized texture.
 pub fn capture_target_region(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
-    destination: &copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
+    destination: &glint::vulkan::VulkanTexture,
     origin: smithay::utils::Point<i32, smithay::utils::Buffer>,
 ) -> anyhow::Result<()> {
     // Short busy deadline: sleeping here for seconds blocks input
@@ -2846,9 +2846,9 @@ pub fn capture_target_region(
 /// processing in 1ms sleep polls — with several entries per present
 /// the 50ms budget multiplied into the dominant resize-frame cost.
 fn capture_target_region_deadline(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
-    destination: &copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
+    destination: &glint::vulkan::VulkanTexture,
     origin: smithay::utils::Point<i32, smithay::utils::Buffer>,
     busy_budget: std::time::Duration,
 ) -> anyhow::Result<()> {
@@ -2884,12 +2884,12 @@ fn capture_target_region_deadline(
 /// animating glass (closing ghosts, genie) so the backdrop under a moving
 /// or folding sheet tracks the real scene instead of a start-frame crop.
 pub(crate) fn live_blur_region(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     rect: Rectangle<i32, Physical>,
-    blur: &mut copland::vulkan::NativeBlur,
+    blur: &mut glint::vulkan::NativeBlur,
     settings: &crate::settings::Settings,
-) -> Option<copland::vulkan::VulkanTexture> {
+) -> Option<glint::vulkan::VulkanTexture> {
     if rect.size.w <= 0 || rect.size.h <= 0 {
         return None;
     }
@@ -2907,7 +2907,7 @@ pub(crate) fn live_blur_region(
     {
         return None;
     }
-    let options = copland::vulkan::BlurOptions {
+    let options = glint::vulkan::BlurOptions {
         passes: settings.effects.blur_passes,
         offset: settings.effects.blur_radius,
         downsample: settings.effects.blur_downsample,
@@ -2934,10 +2934,10 @@ pub(crate) fn live_blur_region(
 /// real content in the stack — is the blur source, never windows
 /// above it and never a compositor-side builtin wallpaper.
 pub fn snapshot_xray_source<'a>(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
-    slot: &'a mut Option<copland::vulkan::VulkanTexture>,
-) -> Option<&'a mut copland::vulkan::VulkanTexture> {
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
+    slot: &'a mut Option<glint::vulkan::VulkanTexture>,
+) -> Option<&'a mut glint::vulkan::VulkanTexture> {
     let size: smithay::utils::Size<i32, Buffer> =
         (target.width as i32, target.height as i32).into();
     let needs_new = slot
@@ -2965,12 +2965,12 @@ pub fn snapshot_xray_source<'a>(
 /// rect; GPU path is only taken when client margins are zero so
 /// the hole is exact) in dst-local physical pixels.
 pub(crate) fn draw_gpu_shadow(
-    frame: &mut copland::vulkan::NativeFrame<'_>,
+    frame: &mut glint::vulkan::NativeFrame<'_>,
     spec: &crate::decor::GpuShadowSpec,
     sil: Rectangle<i32, Physical>,
     scale: f64,
     alpha: f32,
-) -> Result<(), copland::vulkan::NativeError> {
+) -> Result<(), glint::vulkan::NativeError> {
     let s = scale as f32;
     let sigma = (spec.blur * s).max(0.0);
     let ox = spec.offset_x * s;
@@ -2988,7 +2988,7 @@ pub(crate) fn draw_gpu_shadow(
         )
             .into(),
     );
-    let mut pc = copland::vulkan::ShadowPushConstants {
+    let mut pc = glint::vulkan::ShadowPushConstants {
         matrix: [
             1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ],
@@ -3031,19 +3031,19 @@ pub(crate) fn draw_gpu_shadow(
 /// shader rotation by `angle` makes the sample's x-axis the CPU
 /// gradient direction, and offset/vector normalize it identically.
 fn draw_gpu_border(
-    frame: &mut copland::vulkan::NativeFrame<'_>,
+    frame: &mut glint::vulkan::NativeFrame<'_>,
     spec: &crate::decor::GpuBorderSpec,
     dst: Rectangle<i32, Physical>,
     scale: f64,
     alpha: f32,
-) -> Result<(), copland::vulkan::NativeError> {
+) -> Result<(), glint::vulkan::NativeError> {
     let s = scale as f32;
     let geo_w = dst.size.w as f32;
     let geo_h = dst.size.h as f32;
     let angle_rad = spec.angle.to_radians();
     let extent = (geo_w * 0.5 * angle_rad.cos().abs() + geo_h * 0.5 * angle_rad.sin().abs())
         .max(0.0001);
-    let mut pc = copland::vulkan::BorderPushConstants::default();
+    let mut pc = glint::vulkan::BorderPushConstants::default();
     pc.color_from = [spec.color_from[0], spec.color_from[1], spec.color_from[2], 1.0];
     pc.color_to = [spec.color_to[0], spec.color_to[1], spec.color_to[2], 1.0];
     pc.outer_radius = spec.radii.map(|r| r * s);
@@ -3082,12 +3082,12 @@ pub enum XrayCut {
 /// one per window per frame.
 #[allow(clippy::type_complexity)]
 pub fn refresh_xray_blur(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
-    blur: &mut copland::vulkan::NativeBlur,
+    blur: &mut glint::vulkan::NativeBlur,
     _cut: XrayCut,
-) -> Option<(copland::vulkan::VulkanTexture, copland::vulkan::VulkanTexture)> {
+) -> Option<(glint::vulkan::VulkanTexture, glint::vulkan::VulkanTexture)> {
     // Xray means "the wallpaper only": the snapshot is taken after the
     // Background band and nothing else, so desktop widgets (Bottom)
     // never leak into window or glass frost. The blur is static —
@@ -3120,7 +3120,7 @@ pub fn refresh_xray_blur(
         .map(|(_, _, _, sharp)| sharp.clone());
     let sharp = snapshot_xray_source(renderer, target, &mut sharp_holder)?.clone();
     let fx = &state.settings.effects;
-    let options = copland::vulkan::BlurOptions {
+    let options = glint::vulkan::BlurOptions {
         passes: fx.blur_passes,
         offset: fx.blur_radius,
         downsample: fx.blur_downsample,
@@ -3149,11 +3149,11 @@ pub fn refresh_xray_blur(
 /// The blurred patch is clipped to the window outer rectangle, titlebar
 /// included, and drawn behind the client surface.
 pub fn draw_overlay_windows_blur(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
-    xray_pair: Option<&(copland::vulkan::VulkanTexture, copland::vulkan::VulkanTexture)>,
-    blur: &mut copland::vulkan::NativeBlur,
+    xray_pair: Option<&(glint::vulkan::VulkanTexture, glint::vulkan::VulkanTexture)>,
+    blur: &mut glint::vulkan::NativeBlur,
     scale: f64,
     now: std::time::Instant,
 ) -> anyhow::Result<()> {
@@ -3166,11 +3166,11 @@ pub fn draw_overlay_windows_blur(
 /// Fullscreen windows (and OR X11 menus) drawn between the Top and
 /// Overlay layer bands. Uses the same local-blur path as the main pass.
 pub fn draw_fullscreen_windows_blur(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
-    xray_pair: Option<&(copland::vulkan::VulkanTexture, copland::vulkan::VulkanTexture)>,
-    blur: &mut copland::vulkan::NativeBlur,
+    xray_pair: Option<&(glint::vulkan::VulkanTexture, glint::vulkan::VulkanTexture)>,
+    blur: &mut glint::vulkan::NativeBlur,
     scale: f64,
     now: std::time::Instant,
 ) -> anyhow::Result<()> {
@@ -3181,11 +3181,11 @@ pub fn draw_fullscreen_windows_blur(
 }
 
 pub fn draw_windows_local_blur(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
-    xray_pair: Option<&(copland::vulkan::VulkanTexture, copland::vulkan::VulkanTexture)>,
-    blur: &mut copland::vulkan::NativeBlur,
+    xray_pair: Option<&(glint::vulkan::VulkanTexture, glint::vulkan::VulkanTexture)>,
+    blur: &mut glint::vulkan::NativeBlur,
     scale: f64,
     now: std::time::Instant,
 ) -> anyhow::Result<()> {
@@ -3205,10 +3205,10 @@ pub fn draw_windows_local_blur(
     struct Entry {
         elements: Vec<
             <smithay::desktop::Window as smithay::backend::renderer::element::AsRenderElements<
-                copland::vulkan::NativeRenderer,
+                glint::vulkan::NativeRenderer,
             >>::RenderElement,
         >,
-        shadow: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
+        shadow: Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>>,
         gpu_shadow: Option<crate::decor::GpuShadowSpec>,
         gpu_border: Option<crate::decor::GpuBorderSpec>,
         outer: Rectangle<i32, smithay::utils::Logical>,
@@ -3224,11 +3224,11 @@ pub fn draw_windows_local_blur(
         content_transform: Option<(Rectangle<i32, Physical>, Rectangle<i32, Physical>)>,
         popup_elements: Vec<
             smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-                copland::vulkan::NativeRenderer,
+                glint::vulkan::NativeRenderer,
             >,
         >,
-        titlebar: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
-        border: Option<MemoryRenderBufferRenderElement<copland::vulkan::NativeRenderer>>,
+        titlebar: Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>>,
+        border: Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>>,
         game: bool,
         content_radii: [f32; 4],
         outer_radii: [f32; 4],
@@ -3688,7 +3688,7 @@ pub fn draw_windows_local_blur(
     // Override-redirect X11 surfaces always sit above managed windows.
     entries.extend(or_entries);
 
-    let options = copland::vulkan::BlurOptions {
+    let options = glint::vulkan::BlurOptions {
         passes: settings.effects.blur_passes,
         offset: settings.effects.blur_radius,
         downsample: settings.effects.blur_downsample,
@@ -3735,7 +3735,7 @@ pub fn draw_windows_local_blur(
         /// Drawn without a frost patch (game mode, opaque, or a
         /// failed capture).
         Bare,
-        Ready(copland::vulkan::VulkanTexture, bool, Rectangle<i32, Physical>),
+        Ready(glint::vulkan::VulkanTexture, bool, Rectangle<i32, Physical>),
         Fresh {
             capture_rect: Rectangle<i32, Physical>,
             blur_key: (u8, f64, bool, u32, bool),
@@ -3818,11 +3818,11 @@ pub fn draw_windows_local_blur(
     }
 
     type PatchTuple = (
-        copland::vulkan::VulkanTexture,
+        glint::vulkan::VulkanTexture,
         bool,
         Rectangle<i32, Physical>,
     );
-    let draw_entry = |frame: &mut copland::vulkan::NativeFrame<'_>,
+    let draw_entry = |frame: &mut glint::vulkan::NativeFrame<'_>,
                       entry: &Entry,
                       patch: &Option<PatchTuple>,
                       draw_scale: f64,
@@ -4076,8 +4076,8 @@ pub fn draw_windows_local_blur(
     };
 
     type FreshJob = (
-        copland::vulkan::PreparedBlur,
-        copland::vulkan::VulkanTexture,
+        glint::vulkan::PreparedBlur,
+        glint::vulkan::VulkanTexture,
         Rectangle<i32, Physical>,
         u64,
         (u8, f64, bool, u32, bool),
@@ -4366,19 +4366,19 @@ void main() {
 /// canvases (widgets are small; the surface is not).
 #[allow(clippy::too_many_arguments)]
 fn layer_mask_texture(
-    renderer: &mut copland::vulkan::NativeRenderer,
+    renderer: &mut glint::vulkan::NativeRenderer,
     state: &mut Kitwm,
     surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     geo: Rectangle<i32, Physical>,
     scale: f64,
     elements: &[smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-        copland::vulkan::NativeRenderer,
+        glint::vulkan::NativeRenderer,
     >],
     format: Fourcc,
     band: smithay::wayland::shell::wlr_layer::Layer,
     huge: bool,
 ) -> Option<(
-    copland::vulkan::VulkanTexture,
+    glint::vulkan::VulkanTexture,
     Option<Rectangle<i32, Physical>>,
     f32,
 )> {
@@ -4462,9 +4462,9 @@ fn layer_mask_texture(
         .create_buffer(format, Size::<i32, Buffer>::from((size.w, size.h)))
         .ok()?;
     let origin_elements = smithay::backend::renderer::element::surface::render_elements_from_surface_tree::<
-        copland::vulkan::NativeRenderer,
+        glint::vulkan::NativeRenderer,
         smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-            copland::vulkan::NativeRenderer,
+            glint::vulkan::NativeRenderer,
         >,
     >(
         renderer,
@@ -4531,7 +4531,7 @@ fn layer_mask_texture(
 /// Measures mask alpha content (bbox in surface-local physical
 /// coords + max alpha) from a quarter-resolution offscreen render.
 fn mask_alpha_bbox(
-    renderer: &mut copland::vulkan::NativeRenderer,
+    renderer: &mut glint::vulkan::NativeRenderer,
     surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     geo: Rectangle<i32, Physical>,
     scale: f64,
@@ -4548,9 +4548,9 @@ fn mask_alpha_bbox(
         .create_buffer(format, Size::<i32, Buffer>::from((small_size.w, small_size.h)))
         .ok()?;
     let origin_elements = smithay::backend::renderer::element::surface::render_elements_from_surface_tree::<
-        copland::vulkan::NativeRenderer,
+        glint::vulkan::NativeRenderer,
         smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-            copland::vulkan::NativeRenderer,
+            glint::vulkan::NativeRenderer,
         >,
     >(
         renderer,
@@ -4679,13 +4679,13 @@ fn layer_rule_flags(
 /// the composed scene beneath the surface.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_layers(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
     output: &smithay::output::Output,
     band: smithay::wayland::shell::wlr_layer::Layer,
-    xray_pair: Option<&(copland::vulkan::VulkanTexture, copland::vulkan::VulkanTexture)>,
-    blur: &mut copland::vulkan::NativeBlur,
+    xray_pair: Option<&(glint::vulkan::VulkanTexture, glint::vulkan::VulkanTexture)>,
+    blur: &mut glint::vulkan::NativeBlur,
 ) -> anyhow::Result<()> {
     use smithay::backend::renderer::element::AsRenderElements as _;
     use smithay::backend::renderer::element::surface::{
@@ -4696,7 +4696,7 @@ pub fn draw_layers(
     use smithay::reexports::wayland_server::Resource as _;
 
     let scale = output.current_scale().fractional_scale();
-    let options = copland::vulkan::BlurOptions {
+    let options = glint::vulkan::BlurOptions {
         passes: state.settings.effects.blur_passes,
         offset: state.settings.effects.blur_radius,
         downsample: state.settings.effects.blur_downsample,
@@ -4714,7 +4714,7 @@ pub fn draw_layers(
     );
 
     struct Entry {
-        elements: Vec<WaylandSurfaceRenderElement<copland::vulkan::NativeRenderer>>,
+        elements: Vec<WaylandSurfaceRenderElement<glint::vulkan::NativeRenderer>>,
         rect: Rectangle<i32, Physical>,
         namespace: String,
         id: smithay::reexports::wayland_server::backend::ObjectId,
@@ -4734,7 +4734,7 @@ pub fn draw_layers(
                 continue;
             }
             let mut elements = layer
-                .render_elements::<WaylandSurfaceRenderElement<copland::vulkan::NativeRenderer>>(
+                .render_elements::<WaylandSurfaceRenderElement<glint::vulkan::NativeRenderer>>(
                     renderer,
                     geo.loc.to_physical_precise_round(scale),
                     Scale::from(scale),
@@ -4868,7 +4868,7 @@ pub fn draw_layers(
         (target.width as i32, target.height as i32).into();
     let full = [Rectangle::from_size(size)];
 
-    let draw_surface = |frame: &mut copland::vulkan::NativeFrame<'_>, entry: &Entry| {
+    let draw_surface = |frame: &mut glint::vulkan::NativeFrame<'_>, entry: &Entry| {
         for element in &entry.elements {
             draw_element(frame, element, &full, scale, None)?;
         }
@@ -4972,15 +4972,15 @@ pub fn draw_layers(
     // capture work; misses capture+blur once per backdrop version.
     let margin = layer_blur_margin(options.passes, options.offset, options.downsample);
     let program = if renderer.animation_program_ready(
-        copland::vulkan::ProgramType::Open,
+        glint::vulkan::ProgramType::Open,
         LAYER_MASK_FRAGMENT,
     ) {
         renderer
-            .animation_program(copland::vulkan::ProgramType::Open, LAYER_MASK_FRAGMENT)
+            .animation_program(glint::vulkan::ProgramType::Open, LAYER_MASK_FRAGMENT)
             .ok()
     } else {
         let _ = renderer.animation_program(
-            copland::vulkan::ProgramType::Open,
+            glint::vulkan::ProgramType::Open,
             LAYER_MASK_FRAGMENT,
         );
         None
@@ -4990,8 +4990,8 @@ pub fn draw_layers(
     enum Plan {
         Skip,
         Cached(
-            copland::vulkan::VulkanTexture,
-            copland::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
             Rectangle<i32, Physical>,
             Rectangle<i32, Physical>,
         ),
@@ -5009,7 +5009,7 @@ pub fn draw_layers(
     // single biggest layer-blur cost saver: shell canvases are
     // fullscreen but their content is not.
     struct MaskInfo {
-        texture: copland::vulkan::VulkanTexture,
+        texture: glint::vulkan::VulkanTexture,
         bbox: Option<Rectangle<i32, Physical>>,
         max_alpha: f32,
     }
@@ -5176,18 +5176,18 @@ pub fn draw_layers(
 
     #[allow(clippy::too_many_arguments)]
     fn draw_masked_patch(
-        frame: &mut copland::vulkan::NativeFrame<'_>,
+        frame: &mut glint::vulkan::NativeFrame<'_>,
         entry_rect: Rectangle<i32, Physical>,
         inner: Rectangle<i32, Physical>,
-        blur_tex: &copland::vulkan::VulkanTexture,
-        sharp_tex: &copland::vulkan::VulkanTexture,
+        blur_tex: &glint::vulkan::VulkanTexture,
+        sharp_tex: &glint::vulkan::VulkanTexture,
         capture: Rectangle<i32, Physical>,
-        mask: &copland::vulkan::VulkanTexture,
+        mask: &glint::vulkan::VulkanTexture,
         // Surface-local rect the mask texture covers (its alpha bbox,
         // padded; the full surface rect for fallback masks).
         mask_bbox: Rectangle<i32, Physical>,
         alpha: f32,
-        program: &std::sync::Arc<copland::vulkan::Program>,
+        program: &std::sync::Arc<glint::vulkan::Program>,
     ) {
         use smithay::backend::renderer::gles::{Uniform, UniformValue};
         if blur_tex.width as i32 != capture.size.w
@@ -5205,7 +5205,7 @@ pub fn draw_layers(
         let mh = mask.height as f32;
         thread_local! {
             static MASK_TEXTURES: std::cell::RefCell<
-                std::collections::HashMap<String, copland::vulkan::VulkanTexture>,
+                std::collections::HashMap<String, glint::vulkan::VulkanTexture>,
             > = std::cell::RefCell::new(std::collections::HashMap::new());
         }
         let uniforms = [
@@ -5321,10 +5321,10 @@ pub fn draw_layers(
 
     // Sequential path: capture each miss after earlier entries drew.
     for ((entry, plan), mask_info) in entries.iter().zip(plans.iter()).zip(masks.iter()) {
-        let mut prepared: Option<copland::vulkan::PreparedBlur> = None;
+        let mut prepared: Option<glint::vulkan::PreparedBlur> = None;
         let mut prepared_patch: Option<(
             Rectangle<i32, Physical>,
-            copland::vulkan::VulkanTexture,
+            glint::vulkan::VulkanTexture,
             Rectangle<i32, Physical>,
         )> = None;
         let mut patch_data = match plan {
@@ -5462,12 +5462,12 @@ pub fn draw_layers(
 }
 
 pub fn draw_closing(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
     scale: f64,
-    blur: &mut copland::vulkan::NativeBlur,
-    clean: Option<&copland::vulkan::VulkanTexture>,
+    blur: &mut glint::vulkan::NativeBlur,
+    clean: Option<&glint::vulkan::VulkanTexture>,
 ) -> anyhow::Result<()> {
     use smithay::backend::renderer::element::AsRenderElements as _;
     use smithay::backend::renderer::{Bind, Frame as _, Texture as _};
@@ -5564,7 +5564,7 @@ pub fn draw_closing(
                 });
             let mut elements: Vec<
                 smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-                    copland::vulkan::NativeRenderer,
+                    glint::vulkan::NativeRenderer,
                 >,
             > = ghost
                 .window
@@ -5938,8 +5938,8 @@ pub fn draw_closing(
 /// (gsr-ui-style fullscreen overlays). The normal window pass
 /// skips them via DRAW_OVERLAY_ONLY.
 pub fn draw_overlay_windows(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
     scale: f64,
     now: std::time::Instant,
@@ -5953,8 +5953,8 @@ pub fn draw_overlay_windows(
 /// Fullscreen windows (and OR X11 menus) drawn between the Top and
 /// Overlay layer bands.
 pub fn draw_fullscreen_windows(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
     scale: f64,
     now: std::time::Instant,
@@ -5968,8 +5968,8 @@ pub fn draw_fullscreen_windows(
 /// Clears finished maximize animations (live morph happens in the
 /// window draw paths through the visual rect).
 pub fn draw_maximize(
-    _renderer: &mut copland::vulkan::NativeRenderer,
-    _target: &mut copland::vulkan::VulkanTexture,
+    _renderer: &mut glint::vulkan::NativeRenderer,
+    _target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
     _scale: f64,
     now: std::time::Instant,
@@ -6004,20 +6004,20 @@ pub fn draw_maximize(
 /// Captures a window's surface tree into an offscreen texture (overview /
 /// switcher thumbnails). Returns None on failure.
 pub(crate) fn capture_window_texture(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &glint::vulkan::VulkanTexture,
     window: &smithay::desktop::Window,
     width: i32,
     height: i32,
     scale: f64,
-) -> Option<copland::vulkan::VulkanTexture> {
+) -> Option<glint::vulkan::VulkanTexture> {
     use smithay::backend::renderer::element::AsRenderElements as _;
     let format = target.format().unwrap_or(Fourcc::Abgr8888);
     let size: smithay::utils::Size<i32, Buffer> = (width, height).into();
     let mut texture = renderer.create_buffer(format, size).ok()?;
     let elements: Vec<
         smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-            copland::vulkan::NativeRenderer,
+            glint::vulkan::NativeRenderer,
         >,
     > = window.render_elements(renderer, (0, 0).into(), Scale::from(scale), 1.0);
     let render_size: smithay::utils::Size<i32, Physical> = (width, height).into();
@@ -6051,8 +6051,8 @@ pub(crate) fn capture_window_texture(
 /// Draws the overview grid: dimmed desktop with window thumbnails.
 /// Captures thumbnails lazily on first draw; click handling lives in input.
 pub fn draw_overview(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
     scale: f64,
 ) -> anyhow::Result<()> {
@@ -6136,7 +6136,7 @@ pub fn draw_overview(
         Rectangle<i32, Physical>,
         Vec<
             smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-                copland::vulkan::NativeRenderer,
+                glint::vulkan::NativeRenderer,
             >,
         >,
     )> = Vec::new();
@@ -6158,7 +6158,7 @@ pub fn draw_overview(
         let elements = window
             .render_elements::<
                 smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-                    copland::vulkan::NativeRenderer,
+                    glint::vulkan::NativeRenderer,
                 >,
             >(renderer, location, smithay::utils::Scale::from(scale), 1.0);
         live.push((i, content_phys, elements));
@@ -6220,8 +6220,8 @@ pub fn draw_overview(
 }
 
 fn texture_placeholder(
-    renderer: &mut copland::vulkan::NativeRenderer,
-) -> copland::vulkan::VulkanTexture {
+    renderer: &mut glint::vulkan::NativeRenderer,
+) -> glint::vulkan::VulkanTexture {
     renderer
         .create_buffer(Fourcc::Abgr8888, (1, 1).into())
         .expect("1x1 placeholder texture")
@@ -6229,8 +6229,8 @@ fn texture_placeholder(
 
 /// Draws the alt-tab style switcher panel while it is fresh (<1.5s).
 pub fn draw_switcher(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
     scale: f64,
 ) -> anyhow::Result<()> {
@@ -6358,8 +6358,8 @@ pub fn draw_switcher(
 
 /// Draws input-method popup surfaces above their parent windows.
 pub fn draw_im_popups(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
     scale: f64,
 ) -> anyhow::Result<()> {
@@ -6370,7 +6370,7 @@ pub fn draw_im_popups(
     let size: smithay::utils::Size<i32, Physical> =
         (target.width as i32, target.height as i32).into();
     let full = [Rectangle::from_size(size)];
-    let mut all_elements: Vec<WaylandSurfaceRenderElement<copland::vulkan::NativeRenderer>> =
+    let mut all_elements: Vec<WaylandSurfaceRenderElement<glint::vulkan::NativeRenderer>> =
         Vec::new();
     for popup in &state.im_popups {
         if !popup.alive() {
@@ -6419,8 +6419,8 @@ pub fn draw_im_popups(
 /// and layer planes (Hyprland draws the drag icon on top of everything
 /// except the cursor).
 pub fn draw_dnd_icon(
-    renderer: &mut copland::vulkan::NativeRenderer,
-    target: &mut copland::vulkan::VulkanTexture,
+    renderer: &mut glint::vulkan::NativeRenderer,
+    target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
     scale: f64,
 ) -> anyhow::Result<()> {
@@ -6439,8 +6439,8 @@ pub fn draw_dnd_icon(
     let full = [Rectangle::from_size(size)];
     let loc: Point<i32, Physical> = state.pointer_location.to_physical_precise_round(scale);
     let elements = render_elements_from_surface_tree::<
-        copland::vulkan::NativeRenderer,
-        WaylandSurfaceRenderElement<copland::vulkan::NativeRenderer>,
+        glint::vulkan::NativeRenderer,
+        WaylandSurfaceRenderElement<glint::vulkan::NativeRenderer>,
     >(
         renderer,
         &icon,

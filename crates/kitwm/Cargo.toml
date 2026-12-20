@@ -16,7 +16,7 @@ path = "src/bin/kit-picker.rs"
 anyhow.workspace = true
 bitflags.workspace = true
 calloop.workspace = true
-copland = { path = "../copland" }
+glint = { path = "../../../libglint", features = ["compositor"] }
 fontdb = "0.24"
 fontdue = "0.9"
 kit-ipc = { path = "../kit-ipc" }

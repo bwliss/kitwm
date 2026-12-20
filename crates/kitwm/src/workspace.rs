@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use copland::vulkan::{NativeRenderer, VulkanTexture};
+use glint::vulkan::{NativeRenderer, VulkanTexture};
 use smithay::backend::renderer::{Bind, Frame as _, Renderer as _};
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Size, Transform};
 

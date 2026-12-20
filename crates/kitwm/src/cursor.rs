@@ -7,7 +7,7 @@
 //! can be found at all.
 
 use anyhow::Context as _;
-use copland::vulkan::{NativeError, NativeRenderer, VulkanTexture};
+use glint::vulkan::{NativeError, NativeRenderer, VulkanTexture};
 use smithay::{
     backend::{
         allocator::Fourcc,

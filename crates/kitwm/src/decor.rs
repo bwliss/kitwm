@@ -6,8 +6,8 @@
 //! same signed-distance math as the GPU shaders and is used by tests and by the
 //! content clip.
 
-use copland::ShadowMask;
-use copland::style::{CornerRadius, ShadowStyle};
+use glint::ShadowMask;
+use glint::style::{CornerRadius, ShadowStyle};
 
 use crate::titlebar::{rounded_offset_row_span, span_pixel_window};
 use smithay::backend::allocator::Fourcc;
@@ -329,7 +329,7 @@ fn premultiplied(color: [f32; 3], alpha: f32) -> [u8; 4] {
     ]
 }
 
-/// Border soft-edge filter, identical to copland's `Mask::border`:
+/// Border soft-edge filter, identical to glint's `Mask::border`:
 /// smoothstep over a 1.5px ramp around the signed distance.
 #[inline(always)]
 fn border_soft(distance: f32) -> f32 {
@@ -369,7 +369,7 @@ fn border_sdf(x: f32, y: f32, width: f32, height: f32, radii: [f32; 4]) -> f32 {
 
 /// Rasterizes a border ring into a zero-filled RGBA buffer of
 /// `width × height` pixels. Coverage is centre-sampled
-/// `soft(outer) − soft(inner)` with copland's 1.5px smoothstep (the
+/// `soft(outer) − soft(inner)` with glint's 1.5px smoothstep (the
 /// previous path supersampled that same smoothstep 16× inside
 /// `Mask::border` over the whole surface, then converted every pixel).
 /// Only the ring band is evaluated: per row, the dilated outer span
@@ -665,7 +665,7 @@ fn shadow_hole_keep(u: f32, v: f32, holes: &[ShadowHole]) -> f32 {
     let coverage = holes
         .iter()
         .map(|h| {
-            copland::rounded_rect_coverage(u - h.x + 0.5, v - h.y + 0.5, h.w, h.h, h.radii, 1.0)
+            glint::rounded_rect_coverage(u - h.x + 0.5, v - h.y + 0.5, h.w, h.h, h.radii, 1.0)
         })
         .fold(0.0f32, f32::max);
     1.0 - coverage.clamp(0.0, 1.0)
@@ -1567,7 +1567,7 @@ mod tests {
     fn shadow_expansion_covers_blur_support_at_half_res() {
         // Artifact (6): the canvas expansion must reach at least
         // the blur kernel support or the shadow clips hard at the
-        // canvas edge. Copland sizes the padding from the box
+        // canvas edge. Glint sizes the padding from the box
         // support (`3 * box_radius(sigma) + 2`); verify at the
         // half-res scale decor actually builds, odd sizes included.
         for &(w, h, sigma, ox, oy) in &[

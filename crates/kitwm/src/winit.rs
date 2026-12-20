@@ -274,8 +274,8 @@ fn make_output(state: &mut Kitwm, mode: Mode, transform: Transform) -> Output {
 fn is_busy_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
-            .downcast_ref::<copland::vulkan::NativeError>()
-            .is_some_and(copland::vulkan::NativeError::is_busy)
+            .downcast_ref::<glint::vulkan::NativeError>()
+            .is_some_and(glint::vulkan::NativeError::is_busy)
     })
 }
 

@@ -18,7 +18,7 @@ use std::{
 };
 
 use anyhow::Context as _;
-use copland::vulkan::{BlurOptions, NativeBlur, NativeError, VulkanTexture, init_vulkan};
+use glint::vulkan::{BlurOptions, NativeBlur, NativeError, VulkanTexture, init_vulkan};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -420,7 +420,7 @@ struct GbmPresent {
 
 fn try_gbm_present(
     card: &Card,
-    renderer: &mut copland::vulkan::NativeRenderer,
+    renderer: &mut glint::vulkan::NativeRenderer,
     width: u32,
     height: u32,
     format: smithay::backend::allocator::Fourcc,
@@ -434,7 +434,7 @@ fn try_gbm_present(
     };
     use smithay::utils::Physical;
     use smithay::backend::renderer::{Bind as _, Frame as _, Renderer as _};
-    let probe = |renderer: &mut copland::vulkan::NativeRenderer| -> Option<GbmPresent> {
+    let probe = |renderer: &mut glint::vulkan::NativeRenderer| -> Option<GbmPresent> {
         let device = GbmDevice::new(card.0.try_clone().ok()?).ok()?;
         let flags = GbmBufferFlags::SCANOUT | GbmBufferFlags::RENDERING;
         let mut allocator = GbmAllocator::new(device, flags);
@@ -531,7 +531,7 @@ fn try_gbm_present(
 /// Waits for all queued work into `target` to finish (queue-ordered
 /// empty frame + fence wait) so the buffer is safe to scan out.
 fn copy_full_texture(
-    renderer: &mut copland::vulkan::NativeRenderer,
+    renderer: &mut glint::vulkan::NativeRenderer,
     dst: &mut VulkanTexture,
     src: &VulkanTexture,
 ) -> anyhow::Result<()> {
@@ -557,7 +557,7 @@ fn copy_full_texture(
 }
 
 fn wait_target_idle(
-    renderer: &mut copland::vulkan::NativeRenderer,
+    renderer: &mut glint::vulkan::NativeRenderer,
     target: &mut VulkanTexture,
 ) -> anyhow::Result<()> {
     use smithay::backend::renderer::{Bind as _, Frame as _, Renderer as _, sync::Fence as _};
@@ -754,11 +754,11 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     state.fade_capture_available = true;
     state.maximize_capture_available = true;
     let _ = renderer.animation_program(
-        copland::vulkan::ProgramType::Open,
+        glint::vulkan::ProgramType::Open,
         crate::scene::LAYER_MASK_FRAGMENT,
     );
     let _ = renderer.animation_program(
-        copland::vulkan::ProgramType::Resize,
+        glint::vulkan::ProgramType::Resize,
         crate::genie::SHADOW_BLUR_FRAGMENT,
     );
     let size: Size<i32, Buffer> = (width as i32, height as i32).into();
@@ -1102,9 +1102,9 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         // ordinary sRGB otherwise. The scope stays alive through the
         // draws and restores the previous state on drop.
         let output_color = if state.hdr_active && renderer.supports_color_management() {
-            Some(copland::vulkan::ColorDescription::bt2020_pq())
+            Some(glint::vulkan::ColorDescription::bt2020_pq())
         } else {
-            Some(copland::vulkan::ColorDescription::srgb())
+            Some(glint::vulkan::ColorDescription::srgb())
         };
         let _color_scope = renderer.output_color_scope(output_color);
         let frame_start = std::time::Instant::now();
@@ -1272,9 +1272,9 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             let mut elements: Vec<
                 crate::scene::KitRenderElements<
                     '_,
-                    copland::vulkan::NativeRenderer,
+                    glint::vulkan::NativeRenderer,
                     <Window as smithay::backend::renderer::element::AsRenderElements<
-                        copland::vulkan::NativeRenderer,
+                        glint::vulkan::NativeRenderer,
                     >>::RenderElement,
                 >,
             > = Vec::new();
@@ -1323,8 +1323,8 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                 let _ = result;
             }
             let mut xray_wall: Option<(
-                copland::vulkan::VulkanTexture,
-                copland::vulkan::VulkanTexture,
+                glint::vulkan::VulkanTexture,
+                glint::vulkan::VulkanTexture,
             )> = None;
             if !fullscreen_cover {
                 crate::scene::draw_layers(

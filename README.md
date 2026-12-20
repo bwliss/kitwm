@@ -5,9 +5,9 @@ targeting 1:1 behavioural parity with the C `mangofx-hyprlandish-fork` while
 replacing its wlroots/scenefx foundation.
 
 - `kitwm` — the compositor binary.
-- `copland` — the rendering and effects library, built as `libcopland.so`
-  (rounded corners, borders, shadows, blur, dim; CPU masks and GPU shaders;
-  Vulkan renderer adapter).
+- `glint` — the sibling `libglint` repository, built as `libglint.so`
+  (Material 3 Expressive UI renderer, shapes, typography, motion, layout,
+  input/accessibility and effect geometry; Vulkan renderer adapter).
 - `kit-config` — mango-compatible configuration parser.
 - `kit-layout` — pure layout geometry.
 - `kit-ipc` — mango-style Unix-socket IPC.
@@ -26,18 +26,21 @@ fallback until parity is proven. Nothing here installs over `/usr/local/bin/mang
 
 ## Build
 
+KitWM expects a sibling checkout of `https://git.buwryy.net/bwliss/libglint`
+at `../libglint`:
+
 ```sh
 cargo build --workspace
 ```
 
-### Copland features
+### Glint features
 
-`copland`'s default `compositor` feature pulls in Smithay and the vendored
-Vulkan renderer for KitWM. Native clients such as Bwliss that only need the
-C ABI loader must disable defaults and enable only `client`:
+`libglint`'s `compositor` feature pulls in Smithay and the vendored Vulkan
+renderer for KitWM. Native clients such as Bwliss that only need the UI
+renderer and C ABI loader use defaults (`client`) without `compositor`:
 
 ```toml
-copland = { path = "../kit/crates/copland", default-features = false, features = ["client"] }
+glint = { path = "../libglint", default-features = false, features = ["client"] }
 ```
 
 ## Run nested
@@ -79,7 +82,7 @@ A working nested vertical slice:
 - `kit-config` parses the live mango config tree (400 entries, 153 binds);
 - config-driven key bindings and a small dispatcher;
 - `kit-ipc` and `talkit` (`get version`, monitors, clients, tags, `dispatch`);
-- `copland` CPU masks and shader sources; the Vulkan renderer from
+- `glint` CPU masks and shader sources; the Vulkan renderer from
   `smithay-renderer-vulkan` is vendored, patched to the pinned Smithay, and its
   141 tests pass.
 

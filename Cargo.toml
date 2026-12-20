@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/kitwm", "crates/copland", "crates/kit-ipc", "crates/kit-layout", "crates/talkit", "third_party/smithay-renderer-vulkan"]
+members = ["crates/kitwm", "crates/kit-ipc", "crates/kit-layout", "crates/talkit"]
 
 [workspace.package]
 version = "0.1.0"
@@ -33,7 +33,6 @@ regex = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-smithay-renderer-vulkan = { path = "third_party/smithay-renderer-vulkan" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

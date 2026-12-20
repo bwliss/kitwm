@@ -21,7 +21,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use copland::vulkan::{NativeBlur, NativeRenderer, VulkanTexture};
+use glint::vulkan::{NativeBlur, NativeRenderer, VulkanTexture};
 use smithay::backend::{
     allocator::Fourcc,
     renderer::{
@@ -388,13 +388,13 @@ fn backdrop_pullback_vertices(
     bbox: Rectangle<i32, Logical>,
     destination: Rectangle<i32, Physical>,
     source_rect: Rectangle<i32, Physical>,
-) -> Vec<copland::vulkan::MeshGpuVertex> {
+) -> Vec<glint::vulkan::MeshGpuVertex> {
     let stride = segs + 1;
     let bw = f64::from(bbox.size.w.max(1));
     let bh = f64::from(bbox.size.h.max(1));
     let src_w = f64::from(source_rect.size.w.max(1));
     let src_h = f64::from(source_rect.size.h.max(1));
-    let vertex = |index: usize| -> copland::vulkan::MeshGpuVertex {
+    let vertex = |index: usize| -> glint::vulkan::MeshGpuVertex {
         let row = index / stride;
         let col = index % stride;
         let g = grid[index];
@@ -404,7 +404,7 @@ fn backdrop_pullback_vertices(
         let sy = f64::from(destination.loc.y) + ny * f64::from(destination.size.h);
         let u = ((sx - f64::from(source_rect.loc.x)) / src_w) as f32;
         let v = ((sy - f64::from(source_rect.loc.y)) / src_h) as f32;
-        copland::vulkan::MeshGpuVertex {
+        glint::vulkan::MeshGpuVertex {
             position: [col as f32 / segs as f32, row as f32 / segs as f32],
             uv: [u, v],
         }
@@ -433,7 +433,7 @@ fn capture_window(
     state: &Kitwm,
     animation: &Animation,
     scale: f64,
-    live_backdrop: Option<(&VulkanTexture, &[copland::vulkan::MeshGpuVertex])>,
+    live_backdrop: Option<(&VulkanTexture, &[glint::vulkan::MeshGpuVertex])>,
 ) -> anyhow::Result<VulkanTexture> {
     let frame_rect = animation.frame;
     let phys = |v: i32| (v as f64 * scale).round() as i32;
@@ -830,7 +830,7 @@ void main() {
 #[allow(clippy::too_many_arguments)]
 fn gaussian_shadow_pass(
     renderer: &mut NativeRenderer,
-    program: &std::sync::Arc<copland::vulkan::Program>,
+    program: &std::sync::Arc<glint::vulkan::Program>,
     source: &VulkanTexture,
     format: Fourcc,
     width: i32,
@@ -904,8 +904,8 @@ fn build_warped_shadow(
     format: Fourcc,
     snapshot: &VulkanTexture,
 ) -> Option<(
-    std::sync::Arc<copland::vulkan::Program>,
-    copland::vulkan::VulkanTexture,
+    std::sync::Arc<glint::vulkan::Program>,
+    glint::vulkan::VulkanTexture,
     Rectangle<i32, Physical>,
     f32,
     [f32; 3],
@@ -946,26 +946,26 @@ fn build_warped_shadow(
         Size::from(((end.x - loc.x).max(1), (end.y - loc.y).max(1))),
     );
     let program = if renderer.animation_program_ready(
-        copland::vulkan::ProgramType::Resize,
+        glint::vulkan::ProgramType::Resize,
         SHADOW_BLUR_FRAGMENT,
     ) {
         renderer
-            .animation_program(copland::vulkan::ProgramType::Resize, SHADOW_BLUR_FRAGMENT)
+            .animation_program(glint::vulkan::ProgramType::Resize, SHADOW_BLUR_FRAGMENT)
             .ok()?
     } else {
         let _ = renderer.animation_program(
-            copland::vulkan::ProgramType::Resize,
+            glint::vulkan::ProgramType::Resize,
             SHADOW_BLUR_FRAGMENT,
         );
         return None;
     };
     let w = f64::from(dest.size.w);
     let h = f64::from(dest.size.h);
-    let vertex = |index: usize| -> copland::vulkan::MeshGpuVertex {
+    let vertex = |index: usize| -> glint::vulkan::MeshGpuVertex {
         let row = index / (segs + 1);
         let col = index % (segs + 1);
         let g = grid[index];
-        copland::vulkan::MeshGpuVertex {
+        glint::vulkan::MeshGpuVertex {
             position: [
                 ((f64::from(g[0]) * scale + ox - f64::from(dest.loc.x)) / w) as f32,
                 ((f64::from(g[1]) * scale + oy - f64::from(dest.loc.y)) / h) as f32,
@@ -1115,11 +1115,11 @@ pub fn draw(
     );
     let bw = f64::from(bbox.size.w.max(1));
     let bh = f64::from(bbox.size.h.max(1));
-    let vertex = |index: usize| -> copland::vulkan::MeshGpuVertex {
+    let vertex = |index: usize| -> glint::vulkan::MeshGpuVertex {
         let row = index / (SEGS + 1);
         let col = index % (SEGS + 1);
         let g = grid[index];
-        copland::vulkan::MeshGpuVertex {
+        glint::vulkan::MeshGpuVertex {
             position: [
                 ((f64::from(g[0]) - f64::from(bbox.loc.x)) / bw) as f32,
                 ((f64::from(g[1]) - f64::from(bbox.loc.y)) / bh) as f32,
