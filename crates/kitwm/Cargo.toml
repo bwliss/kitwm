@@ -24,6 +24,8 @@ kit-layout = { path = "../kit-layout" }
 libc.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 regex.workspace = true
+raw-window-handle = "0.6.2"
+sdl3 = { version = "0.22.1", features = ["raw-window-handle"] }
 serde.workspace = true
 serde_json.workspace = true
 smithay.workspace = true
@@ -36,6 +38,12 @@ wayland-protocols-wlr = { version = "0.3.12", features = ["server"] }
 wayland-scanner = "0.31"
 wayland-server = "0.31"
 wayland-backend = "0.3"
+
+[features]
+default = []
+# Optional legacy GLES fallback on Smithay's winit backend for machines
+# without hardware Vulkan. The default nested backend uses SDL3 + Vulkan.
+winit-gles = ["smithay/backend_winit"]
 
 [lints]
 workspace = true

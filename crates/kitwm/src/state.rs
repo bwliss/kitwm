@@ -822,7 +822,7 @@ impl Kitwm {
         // A seat is a group of keyboards, pointer and touch devices.
         // A seat typically has a pointer and maintains a keyboard focus and a pointer focus.
         let mut seat_state = SeatState::new();
-        let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "winit");
+        let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "sdl3");
 
         // Notify clients that we have a keyboard, for the sake of the example we assume that keyboard is always present.
         // You may want to track keyboard hot-plug in real compositor.
@@ -4048,7 +4048,7 @@ impl Kitwm {
         if size.w <= 0 || size.h <= 0 {
             return;
         }
-        // SDL/winit Vulkan apps commit a 1x1 swapchain before the
+        // SDL3/winit Vulkan apps commit a 1x1 swapchain before the
         // first real configure; wait for a real size before placing.
         if initial && (size.w < 8 || size.h < 8) {
             return;

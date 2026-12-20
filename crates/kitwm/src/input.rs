@@ -19,7 +19,7 @@ use smithay::{
 
 use std::time::{Duration, Instant};
 
-use smithay::reexports::winit::event::MouseButton;
+use crate::native_window::NativeMouseButton as MouseButton;
 
 use crate::native_window::{
     ButtonEvent as InjectedButtonEvent, KeyEvent as InjectedKeyEvent,

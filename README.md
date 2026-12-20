@@ -49,8 +49,14 @@ glint = { path = "../libglint", default-features = false, features = ["client"] 
 ./target/debug/kitwm -c gtk3-demo
 ```
 
-This opens a winit window and starts a nested Wayland socket. The compositor
-never touches the live session.
+This opens an SDL3 window (Vulkan presentation on the SDL3 Wayland/X11
+surface) and starts a nested Wayland socket. The compositor never touches the
+live session.
+
+The primary nested path requires hardware Vulkan and SDL3 (`libSDL3`). On
+machines without hardware Vulkan, the legacy Smithay/winit GLES fallback is
+still available by building with `--features winit-gles` and setting
+`KIT_GLES=1`; it is opt-in so the default build does not link winit.
 
 ## Run on a DRM output
 
@@ -76,7 +82,7 @@ a compositor-drawn PAM password prompt instead of unlocking.
 
 A working nested vertical slice:
 
-- winit backend, xdg-shell, layer-shell, xdg-decoration;
+- SDL3 nested host window (+ opt-in legacy winit/GLES fallback), xdg-shell, layer-shell, xdg-decoration;
 - per-output tags and master-stack / vertical / dwindle / scroller /
   vertical-scroller / monocle layouts, with gaps from the config;
 - `kit-config` parses the live mango config tree (400 entries, 153 binds);

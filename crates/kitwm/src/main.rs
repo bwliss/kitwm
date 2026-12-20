@@ -20,6 +20,10 @@ mod input;
 mod input_ext;
 mod lock_screen;
 mod native_window;
+mod nested;
+mod nested_vk;
+#[cfg(feature = "winit-gles")]
+mod winit_gles;
 mod output_ext;
 mod rules;
 mod scene;
@@ -30,8 +34,6 @@ mod titlebar_frame;
 mod ui;
 mod view;
 mod window_frame;
-mod winit;
-mod winit_vk;
 mod workspace;
 mod workspaces;
 mod xcursor;
@@ -105,10 +107,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return crate::drm::run_drm(&mut event_loop, &mut state);
     }
 
-    // Open a Wayland/X11 window for the nested compositor. This must happen
-    // before WAYLAND_DISPLAY points at Kit's own socket, otherwise winit would
-    // try to connect the host window to the compositor that is creating it.
-    crate::winit::init_winit(&mut event_loop, &mut state, options.window_size)?;
+    // Open an SDL3 Wayland/X11 window for the nested compositor. This must happen
+    // before WAYLAND_DISPLAY points at Kit's own socket so SDL connects to the
+    // host compositor, not the compositor that is creating it.
+    crate::nested::init_nested(&mut event_loop, &mut state, options.window_size)?;
     unsafe {
         std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
     }

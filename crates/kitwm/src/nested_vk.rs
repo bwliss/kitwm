@@ -1,10 +1,8 @@
-//! Vulkan rendering for the nested winit backend.
+//! Vulkan rendering for the nested SDL3 host window.
 //!
-//! Smithay's winit backend always creates a GLES surface. This module keeps
-//! that backend for input, resize and window lifetime, then presents through a
-//! Vulkan swapchain on the same host window. The scene is rendered to an
-//! offscreen Vulkan texture first, which is also the path a DRM scanout will
-//! use later.
+//! The scene renders to an offscreen Vulkan texture, then presents through a
+//! Vulkan swapchain attached to the SDL3 host window's raw Wayland/X11 surface.
+//! The same offscreen path is used by the DRM backend.
 
 use anyhow::{Context as _, anyhow, bail};
 use glint::vulkan::{
@@ -17,21 +15,14 @@ use smithay::{
         renderer::{Bind, Frame, ImportMem, Offscreen as _, Renderer, Texture},
     },
     output::Output,
-    reexports::{
-        calloop::LoopHandle,
-        winit::{
-            raw_window_handle::{
-                HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
-            },
-            window::Window as WinitWindow,
-        },
-    },
+    reexports::calloop::LoopHandle,
     utils::{Buffer, Physical, Rectangle, Size, Transform},
 };
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
-use crate::Kitwm;
+use crate::{Kitwm, native_window::HostWindow};
 
-/// Vulkan state for a nested winit window.
+/// Vulkan state for a nested SDL3 host window.
 pub struct VulkanNested {
     renderer: NativeRenderer,
     wsi: VulkanWsi,
@@ -277,9 +268,9 @@ fn cursor_path_blocked(state: &Kitwm) -> bool {
 }
 
 impl VulkanNested {
-    /// Initializes Vulkan on the host window owned by Smithay's winit backend.
+    /// Initializes Vulkan on the SDL3 host window.
     pub fn new(
-        window: &dyn WinitWindow,
+        window: &HostWindow,
         size: Size<i32, Physical>,
         event_loop: &LoopHandle<'_, Kitwm>,
     ) -> anyhow::Result<Self> {
@@ -367,7 +358,7 @@ impl VulkanNested {
     /// unstall from the winit timer while they wait).
     fn present_cursor_only(
         &mut self,
-        window: &dyn WinitWindow,
+        window: &HostWindow,
         state: &mut Kitwm,
         output: &Output,
     ) -> anyhow::Result<bool> {
@@ -383,7 +374,7 @@ impl VulkanNested {
         crate::cursor::draw_cursor(&mut self.renderer, target, state, scale)?;
         let presented = self
             .wsi
-            .present_from(self.target.as_ref().unwrap(), window)
+            .present(self.target.as_ref().unwrap())
             .context("presenting the cursor-only frame")?;
         if Kitwm::zdebug() {
             tracing::debug!(?presented, "cursor-only present");
@@ -405,7 +396,7 @@ impl VulkanNested {
                 self.awaiting_present = true;
                 self.awaiting_cursor_only = true;
                 let size = window.surface_size();
-                match self.wsi.resize(size.width.max(1), size.height.max(1)) {
+                match self.wsi.resize(size.w.max(1) as u32, size.h.max(1) as u32) {
                     Ok(true) => tracing::debug!("recreated Vulkan swapchain after cursor present"),
                     Ok(false) => (),
                     Err(err) => tracing::warn!(?err, "Vulkan swapchain recreation failed"),
@@ -420,7 +411,7 @@ impl VulkanNested {
     /// or the idle path sent layer callbacks to unstall a client.
     pub fn render(
         &mut self,
-        window: &dyn WinitWindow,
+        window: &HostWindow,
         state: &mut Kitwm,
         _output: &Output,
         _damage_tracker: &mut smithay::backend::renderer::damage::OutputDamageTracker,
@@ -448,7 +439,7 @@ impl VulkanNested {
             )?;
             let presented = self
                 .wsi
-                .present_from(self.target.as_ref().unwrap(), window)
+                .present(self.target.as_ref().unwrap())
                 .context("presenting the lock screen")?;
             let callbacks_due = matches!(presented, PresentResult::Presented);
             match presented {
@@ -460,7 +451,7 @@ impl VulkanNested {
                     // request so the redraw chain stops re-presenting
                     // the static lock screen every redraw. Leaving it
                     // set made `frame_needed()` stay true while
-                    // locked, so winit re-requested redraws forever
+                    // locked, so the host re-requested redraws forever
                     // (full lock-screen redraw + present per cycle)
                     // until unlock. Pending/Recreate keep it set so
                     // the present retries.
@@ -475,7 +466,7 @@ impl VulkanNested {
                 }
                 PresentResult::Recreate => {
                     let size = window.surface_size();
-                    match self.wsi.resize(size.width.max(1), size.height.max(1)) {
+                    match self.wsi.resize(size.w.max(1) as u32, size.h.max(1) as u32) {
                         Ok(true) => {
                             tracing::debug!("recreated Vulkan swapchain after lock present")
                         }
@@ -507,7 +498,7 @@ impl VulkanNested {
             } else {
                 match self
                     .wsi
-                    .present_from(self.target.as_ref().unwrap(), window)
+                    .present(self.target.as_ref().unwrap())
                     .context("presenting the queued Vulkan frame")?
                 {
                     PresentResult::Presented => {
@@ -522,7 +513,7 @@ impl VulkanNested {
                     PresentResult::Pending => return Ok(false),
                     PresentResult::Recreate => {
                         let size = window.surface_size();
-                        match self.wsi.resize(size.width.max(1), size.height.max(1)) {
+                        match self.wsi.resize(size.w.max(1) as u32, size.h.max(1) as u32) {
                             Ok(true) => {
                                 tracing::debug!("recreated Vulkan swapchain after retry")
                             }
@@ -802,7 +793,7 @@ impl VulkanNested {
         let scene_elapsed = frame_start.elapsed();
         let presented = self
             .wsi
-            .present_from(self.target.as_ref().unwrap(), window)
+            .present(self.target.as_ref().unwrap())
             .context("presenting the Vulkan frame")?;
         tracing::debug!(?presented, "Vulkan present result");
         if frame_start.elapsed() > std::time::Duration::from_millis(50) {
@@ -829,7 +820,7 @@ impl VulkanNested {
                 self.pace_log(state);
                 state.present_feedback(_output);
                 // Layer frame callbacks belong to this present; send them
-                // here as well as in winit's finish_frame (smithay drains
+                // here as well as in the nested frame finish (smithay drains
                 // each callback once, so the second call is a no-op) so
                 // they can never be skipped when this present happens.
                 // Only on a real present: firing them for a Pending or
@@ -848,7 +839,7 @@ impl VulkanNested {
                 }
                 // Swapchain image or previous slot not ready: retry the
                 // present next redraw. needs_redraw stays set so the
-                // winit redraw chain keeps requesting redraws; the
+                // host redraw chain keeps requesting redraws; the
                 // already-drawn target is presented as-is.
                 self.awaiting_present = true;
             }
@@ -860,7 +851,7 @@ impl VulkanNested {
                 // retry presenting the drawn target like Pending.
                 self.awaiting_present = true;
                 let size = window.surface_size();
-                match self.wsi.resize(size.width.max(1), size.height.max(1)) {
+                match self.wsi.resize(size.w.max(1) as u32, size.h.max(1) as u32) {
                     Ok(true) => tracing::debug!("recreated Vulkan swapchain after present"),
                     Ok(false) => (),
                     Err(err) => tracing::warn!(?err, "Vulkan swapchain recreation failed"),
@@ -873,15 +864,8 @@ impl VulkanNested {
 
 /// Loads the wallpaper as a sampled texture, if one is available.
 
-fn surface_handle(window: &dyn WinitWindow) -> anyhow::Result<VulkanSurfaceHandle> {
-    let window_handle = window
-        .window_handle()
-        .context("winit window has no raw window handle")?
-        .as_raw();
-    let display_handle = window
-        .display_handle()
-        .context("winit window has no raw display handle")?
-        .as_raw();
+fn surface_handle(window: &HostWindow) -> anyhow::Result<VulkanSurfaceHandle> {
+    let (window_handle, display_handle) = window.raw_handles()?;
 
     match (window_handle, display_handle) {
         (RawWindowHandle::Wayland(window), RawDisplayHandle::Wayland(display)) => {
