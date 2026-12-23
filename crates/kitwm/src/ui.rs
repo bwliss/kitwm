@@ -7,7 +7,7 @@
 
 use fontdue::Font;
 
-use crate::titlebar::{blend, layout_text, pixel_index, premultiply};
+use crate::titlebar::{blend, pixel_index, premultiply};
 
 /// Material 3 dark surface roles used by the built-in cards.
 pub const SURFACE: [f32; 3] = [0.114, 0.106, 0.125];
@@ -156,18 +156,74 @@ fn distance_to_polygon(x: f32, y: f32, points: &[(f32, f32)]) -> f32 {
     best
 }
 
-/// Fills a Material 3 Expressive cookie centered in a square.
-pub fn fill_cookie(
+/// Password-bead shape kinds (polar/sampled M3 shapes for CPU paint).
+pub const SHAPE_COOKIE4: u8 = 0;
+pub const SHAPE_COOKIE9: u8 = 1;
+pub const SHAPE_COOKIE12: u8 = 2;
+pub const SHAPE_SUNNY: u8 = 3;
+pub const SHAPE_SOFT_BURST: u8 = 4;
+pub const SHAPE_PENTAGON: u8 = 5;
+pub const SHAPE_DIAMOND: u8 = 6;
+pub const SHAPE_OVAL: u8 = 7;
+/// The bead deck dealt to typed password characters.
+#[allow(dead_code)] // Preset order used by the optional bead-deck UI.
+pub const BEAD_DECK: [u8; 8] = [
+    SHAPE_COOKIE9,
+    SHAPE_SOFT_BURST,
+    SHAPE_PENTAGON,
+    SHAPE_SUNNY,
+    SHAPE_COOKIE4,
+    SHAPE_DIAMOND,
+    SHAPE_OVAL,
+    SHAPE_COOKIE12,
+];
+
+fn polygon_radius(relative: f32, sides: f32, theta: f32) -> f32 {
+    let seg = std::f32::consts::TAU / sides;
+    let local = theta.rem_euclid(seg) - seg * 0.5;
+    relative * (std::f32::consts::FRAC_PI_2 / sides).cos() / local.cos().max(0.2)
+}
+
+/// Polar contour for a bead shape kind, morphed toward a circle by
+/// `melt` (0 = dealt shape, 1 = circle). Points are size-relative.
+#[must_use]
+pub fn shape_points(kind: u8, size: f32, rotation: f32, melt: f32) -> Vec<(f32, f32)> {
+    let samples = 64;
+    let mut points = Vec::with_capacity(samples);
+    for index in 0..samples {
+        let theta = index as f32 / samples as f32 * std::f32::consts::TAU;
+        let rel = match kind {
+            SHAPE_COOKIE4 => 0.435 + 0.045 * (4.0 * theta).cos(),
+            SHAPE_COOKIE9 => 0.435 + 0.030 * (9.0 * theta).cos(),
+            SHAPE_COOKIE12 => 0.435 + COOKIE_AMPLITUDE * (COOKIE_LOBES * theta).cos(),
+            SHAPE_SUNNY => 0.43 + 0.070 * (8.0 * theta).cos(),
+            SHAPE_SOFT_BURST => 0.43 + 0.110 * (12.0 * theta).cos(),
+            SHAPE_PENTAGON => polygon_radius(0.44, 5.0, theta),
+            SHAPE_DIAMOND => polygon_radius(0.44, 4.0, theta),
+            SHAPE_OVAL => {
+                let (a, b) = (0.47f32, 0.33f32);
+                (a * b) / ((b * theta.cos()).powi(2) + (a * theta.sin()).powi(2)).sqrt()
+            }
+            _ => 0.44,
+        };
+        let radius = size * (rel + (0.44 - rel) * melt.clamp(0.0, 1.0));
+        let angle = theta - std::f32::consts::FRAC_PI_2 + rotation;
+        points.push((angle.cos() * radius, angle.sin() * radius));
+    }
+    points
+}
+
+/// Fills a polygon (centre-relative points) with distance-based
+/// anti-aliased coverage.
+pub fn fill_polygon(
     pixels: &mut [u8],
     stride: usize,
     center_x: f32,
     center_y: f32,
-    size: f32,
-    rotation: f32,
+    points: &[(f32, f32)],
+    half: f32,
     color: [f32; 4],
 ) {
-    let points = cookie_points(size, rotation);
-    let half = size * 0.48 + 2.0;
     let x0 = (center_x - half).floor() as i32;
     let y0 = (center_y - half).floor() as i32;
     let x1 = (center_x + half).ceil() as i32;
@@ -190,6 +246,40 @@ pub fn fill_cookie(
             }
         }
     }
+}
+
+/// Fills a Material 3 Expressive cookie centered in a square.
+pub fn fill_cookie(
+    pixels: &mut [u8],
+    stride: usize,
+    center_x: f32,
+    center_y: f32,
+    size: f32,
+    rotation: f32,
+    color: [f32; 4],
+) {
+    let points = cookie_points(size, rotation);
+    fill_polygon(
+        pixels, stride, center_x, center_y, &points, size * 0.48 + 2.0, color,
+    );
+}
+
+/// Fills one password-bead shape, morphed toward a circle by `melt`.
+pub fn fill_shape(
+    pixels: &mut [u8],
+    stride: usize,
+    center_x: f32,
+    center_y: f32,
+    size: f32,
+    rotation: f32,
+    kind: u8,
+    melt: f32,
+    color: [f32; 4],
+) {
+    let points = shape_points(kind, size, rotation, melt);
+    fill_polygon(
+        pixels, stride, center_x, center_y, &points, size * 0.55 + 2.0, color,
+    );
 }
 
 /// Draws a Material Symbols Rounded glyph centered in a square.
