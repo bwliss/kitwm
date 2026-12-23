@@ -648,6 +648,10 @@ pub struct Kitwm {
     pub export_manager_state: crate::handlers::hyprland::ExportManagerState,
     /// Queued toplevel-export copies.
     pub pending_exports: Vec<crate::handlers::hyprland::PendingExport>,
+    /// kit-window-export-v1 manager state.
+    pub window_export_manager_state: crate::handlers::window_export::WindowExportManagerState,
+    /// Queued framed window exports.
+    pub pending_window_exports: Vec<crate::handlers::window_export::PendingWindowExport>,
     /// Recent export captures: (client id, at, pixels, width, height).
     pub export_cache: Vec<(u64, std::time::Instant, Vec<u8>, i32, i32)>,
     /// wlr-foreign-toplevel-management state.
@@ -815,6 +819,8 @@ impl Kitwm {
         let screencopy_state = crate::handlers::screencopy::ScreencopyState::new::<Self>(&dh);
         let focus_grab_state = crate::handlers::hyprland::FocusGrabManagerState::new::<Self>(&dh);
         let export_manager_state = crate::handlers::hyprland::ExportManagerState::new::<Self>(&dh);
+        let window_export_manager_state =
+            crate::handlers::window_export::WindowExportManagerState::new::<Self>(&dh);
         let wlr_foreign_state = crate::handlers::hyprland::WlrForeignState::new::<Self>(&dh);
         let ext_workspace_state =
             crate::handlers::ext_workspace::ExtWorkspaceState::new::<Self>(&dh);
@@ -1034,6 +1040,8 @@ impl Kitwm {
             focus_grabs: Vec::new(),
             export_manager_state,
             pending_exports: Vec::new(),
+            window_export_manager_state,
+            pending_window_exports: Vec::new(),
             export_cache: Vec::new(),
             wlr_foreign_state,
             ext_workspace_state,
@@ -1182,6 +1190,8 @@ impl Kitwm {
                 "downsample": self.settings.effects.blur_downsample,
                 "layers": self.settings.effects.blur_layers,
                 "layer_xray": self.settings.effects.blur_layer_xray,
+                "noise": self.settings.effects.blur_noise,
+                "noise_mono": self.settings.effects.blur_noise_mono,
             }),
             "pointer" => json!({
                 "x": self.pointer_location.x,
@@ -1408,6 +1418,7 @@ impl Kitwm {
             "height": client.frame.as_ref().map(|frame| frame.content.size.h),
             "window_width": toplevel_geometry(&window).size.w,
             "window_height": toplevel_geometry(&window).size.h,
+            "z_order": self.space.elements().position(|w| w == window).map(|i| i as u32),
         }))
     }
 
@@ -3272,10 +3283,10 @@ impl Kitwm {
         let Some(fallback) = self.fallback_lock.as_mut() else {
             return;
         };
-        if fallback.input.is_empty() || fallback.checking {
+        if fallback.field.is_empty() || fallback.checking {
             return;
         }
-        let password = fallback.input.clone();
+        let password = fallback.field.text.clone();
         fallback.set_checking();
         let user = crate::auth::current_user();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -3320,11 +3331,24 @@ impl Kitwm {
                 }
             }
         }
+        // Fallback animation: repaint while time-based effects run and
+        // ride the error shake on the rect itself.
+        if let Some(fallback) = self.fallback_lock.as_mut() {
+            let now = std::time::Instant::now();
+            fallback.apply_shake(now);
+            if fallback.needs_repaint(now) {
+                fallback.rebuild();
+                self.mark_dirty();
+            }
+        }
         if !self.session_locked || self.fallback_lock.is_some() {
             return;
         }
         let alive = self.lock_surfaces.iter().any(|entry| entry.surface.alive());
-        if !alive && self.lock_started.elapsed() > std::time::Duration::from_secs(1) {
+        // Grace must exceed a slow shell's first-surface latency
+        // (debug builds compiling shaders can take seconds); a spurious
+        // fallback over a live lock client is worse than a delayed one.
+        if !alive && self.lock_started.elapsed() > std::time::Duration::from_secs(5) {
             tracing::warn!("the session lock client died; showing the emergency prompt");
             let output = self
                 .views
@@ -3624,6 +3648,18 @@ impl Kitwm {
                         tracing::warn!(?err, "failed to apply XKB input settings");
                     }
                 }
+            }
+        }
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.change_repeat_info(
+                self.settings.input.repeat_rate as i32,
+                self.settings.input.repeat_delay as i32,
+            );
+            let mut mods = keyboard.modifier_state();
+            if mods.num_lock != self.settings.input.numlock_by_default {
+                mods.num_lock = self.settings.input.numlock_by_default;
+                keyboard.set_modifier_state(mods);
+                keyboard.advertise_modifier_state(self);
             }
         }
         if self.titlebar_style != self.settings.titlebar {
@@ -4646,6 +4682,7 @@ impl Kitwm {
             || capture_due
             || self.backdrop_retry_at.is_some_and(|at| now >= at)
             || !self.pending_exports.is_empty()
+            || !self.pending_window_exports.is_empty()
             || self.overview.is_some()
             || self.switcher.is_some()
             || self.dnd_icon.is_some()
@@ -5214,8 +5251,28 @@ impl Kitwm {
             if !inside_outer {
                 continue;
             }
-            let Some(bar) = frame.bar else {
-                return None;
+            let bar = match frame.bar {
+                Some(bar) => bar,
+                // Fullscreen windows have no frame bar; the revealed
+                // titlebar is drawn from `fs_bar_slide` (see scene.rs),
+                // so hit-test against that sliding rect instead —
+                // otherwise hover and clicks on the traffic lights
+                // fall through to the client surface beneath.
+                None if client.fullscreen && client.titlebar_visible => {
+                    let bar_h = self.titlebar_style.height.max(1);
+                    if client.fs_bar_slide <= -bar_h {
+                        return None;
+                    }
+                    smithay::utils::Rectangle::new(
+                        (
+                            frame.content.loc.x,
+                            frame.content.loc.y + client.fs_bar_slide,
+                        )
+                            .into(),
+                        (frame.content.size.w.max(1), bar_h).into(),
+                    )
+                }
+                None => return None,
             };
             let inside_bar = f64::from(bar.loc.x) <= position.x
                 && position.x < f64::from(bar.loc.x + bar.size.w)
@@ -5441,20 +5498,6 @@ impl Kitwm {
                 continue;
             }
             let outer = frame.outer();
-            // The titlebar owns its rect: resize zones (and their
-            // cursors) must not fire inside the bar, or a press near
-            // the top edge starts an edge resize instead of a
-            // traffic-light click / titlebar drag. The margin strip
-            // outside the outer rect still resizes from above the bar.
-            if let Some(bar) = frame.bar {
-                let in_bar = f64::from(bar.loc.x) <= position.x
-                    && position.x < f64::from(bar.loc.x + bar.size.w)
-                    && f64::from(bar.loc.y) <= position.y
-                    && position.y < f64::from(bar.loc.y + bar.size.h);
-                if in_bar {
-                    return None;
-                }
-            }
             let expanded: smithay::utils::Rectangle<i32, Logical> = smithay::utils::Rectangle::new(
                 (outer.loc.x - margin, outer.loc.y - margin).into(),
                 (outer.size.w + margin * 2, outer.size.h + margin * 2).into(),
@@ -5466,8 +5509,31 @@ impl Kitwm {
             if !inside {
                 continue;
             }
-            return mask
-                .zone_at(outer, position, margin)
+            let zone = mask.zone_at(outer, position, margin);
+            // The titlebar owns its interior (traffic-light clicks and
+            // drags), but its outer edges are frame edges: a point in
+            // the bar within `margin` of the top/left/right outer edge
+            // resizes the whole frame, bar included, unless it sits on
+            // a traffic-light button.
+            if let Some(bar) = frame.bar {
+                let in_bar = f64::from(bar.loc.x) <= position.x
+                    && position.x < f64::from(bar.loc.x + bar.size.w)
+                    && f64::from(bar.loc.y) <= position.y
+                    && position.y < f64::from(bar.loc.y + bar.size.h);
+                if in_bar {
+                    let on_button = zone.is_some() && {
+                        let local = Point::<f64, Logical>::from((
+                            position.x - f64::from(bar.loc.x),
+                            position.y - f64::from(bar.loc.y),
+                        ));
+                        client.titlebar.button_at(local).is_some()
+                    };
+                    if zone.is_none() || on_button {
+                        return None;
+                    }
+                }
+            }
+            return zone
                 .map(|zone| (client.window.clone(), crate::grabs::ResizeSpec::from_zone(zone)));
         }
         None
@@ -5560,8 +5626,14 @@ impl Kitwm {
             }
         }
         let pointer = self.seat.get_pointer().unwrap();
-        let grab =
-            crate::grabs::EdgeResizeGrab::new(start_data, window.clone(), edges, frame.content);
+        let bar_height = frame.bar.map(|bar| bar.size.h).unwrap_or(0);
+        let grab = crate::grabs::EdgeResizeGrab::new(
+            start_data,
+            window.clone(),
+            edges,
+            frame.outer(),
+            bar_height,
+        );
         pointer.set_grab(
             self,
             grab,
@@ -9232,7 +9304,7 @@ impl Kitwm {
         target: &mut glint::vulkan::VulkanTexture,
     ) {
         use smithay::backend::renderer::{
-            Bind as _, BufferType, ExportMem as _, Frame as _, ImportAll as _, Renderer as _,
+            Bind as _, BufferType, Frame as _, ImportAll as _, Renderer as _,
             Texture as _, buffer_type,
         };
 
@@ -9928,6 +10000,260 @@ impl Kitwm {
     }
 
     /// Fulfills queued toplevel-export copies from the just-rendered scene.
+    pub fn fulfill_window_exports(
+        &mut self,
+        renderer: &mut glint::vulkan::NativeRenderer,
+        target: &mut glint::vulkan::VulkanTexture,
+    ) {
+        use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
+        use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+        use smithay::backend::renderer::element::{
+            AsRenderElements as _, Element as _, Kind, RenderElement as _,
+        };
+        use smithay::backend::renderer::{
+            Bind as _, BufferType, ExportMem as _, Frame as _, Offscreen as _, Renderer as _,
+            Texture as _, buffer_type,
+        };
+
+        if self.pending_window_exports.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_window_exports);
+        let scale = self
+            .views
+            .first()
+            .map_or(1.0, |output| output.output.current_scale().fractional_scale());
+        let phys = |v: i32| (f64::from(v) * scale).round() as i32;
+        let capture_format = target
+            .format()
+            .unwrap_or(smithay::backend::allocator::Fourcc::Abgr8888);
+
+        for capture in pending {
+            let crate::handlers::window_export::PendingWindowExport {
+                frame,
+                buffer,
+                meta,
+            } = capture;
+            let client_snap = self
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter())
+                .find(|client| client.id == meta.client_id)
+                .cloned();
+            let rendered = client_snap.and_then(|client| {
+                let is_focused = self.focused.as_ref() == Some(&client.window);
+                let (eff_radius, eff_opacity, _eff_game) =
+                    crate::decor::effective_light(&self.settings, &client);
+                let base_alpha = if is_focused {
+                    self.settings.appearance.active_opacity
+                } else {
+                    self.settings.appearance.inactive_opacity
+                };
+                let live_alpha = (base_alpha * eff_opacity).clamp(0.0, 1.0);
+                let outer = Rectangle::new(
+                    (meta.outer[0], meta.outer[1]).into(),
+                    (meta.outer[2], meta.outer[3]).into(),
+                );
+                let content = Rectangle::new(
+                    (meta.content[0], meta.content[1]).into(),
+                    (meta.content[2], meta.content[3]).into(),
+                );
+                let inset = window_inset(&client.window);
+                let off_x = content.loc.x - outer.loc.x - inset.x;
+                let off_y = content.loc.y - outer.loc.y - inset.y;
+                let content_offset =
+                    Point::<i32, smithay::utils::Physical>::from((phys(off_x), phys(off_y)));
+                let elements: Vec<WaylandSurfaceRenderElement<glint::vulkan::NativeRenderer>> =
+                    client.window.render_elements(
+                        renderer,
+                        content_offset,
+                        smithay::utils::Scale::from(scale),
+                        1.0,
+                    );
+                let bar_rect = client
+                    .frame
+                    .as_ref()
+                    .and_then(|f| f.bar)
+                    .or_else(|| {
+                        (meta.titlebar_height > 0).then(|| {
+                            Rectangle::new(
+                                (content.loc.x, outer.loc.y).into(),
+                                (content.size.w.max(1), meta.titlebar_height).into(),
+                            )
+                        })
+                    });
+                let bar_elem = bar_rect
+                    .filter(|_| client.titlebar_visible && client.titlebar.raster_width() > 0)
+                    .and_then(|bar| {
+                        let pad = client.titlebar.pad;
+                        let loc = Point::<f64, smithay::utils::Physical>::from((
+                            f64::from(phys(bar.loc.x - outer.loc.x - pad)),
+                            f64::from(phys(bar.loc.y - outer.loc.y - pad)),
+                        ));
+                        let tex_size = client.titlebar.texture_size();
+                        let size = Size::<i32, smithay::utils::Logical>::from((
+                            bar.size.w + pad * 2,
+                            bar.size.h + pad * 2,
+                        ));
+                        MemoryRenderBufferRenderElement::from_buffer(
+                            renderer,
+                            loc,
+                            &client.titlebar.buffer,
+                            None,
+                            Some(Rectangle::from_size(Size::from((
+                                f64::from(tex_size.w.max(1)),
+                                f64::from(tex_size.h.max(1)),
+                            )))),
+                            Some(size),
+                            Kind::Unspecified,
+                        )
+                        .ok()
+                    });
+                let gpu_border = crate::decor::gpu_border_spec_rect(
+                    &self.settings,
+                    &client,
+                    is_focused,
+                    bar_elem.is_some(),
+                );
+                let border_elem = if gpu_border.is_some() {
+                    None
+                } else {
+                    client.border.as_ref().and_then(|border| {
+                        let rel_content = Rectangle::new(
+                            (content.loc.x - outer.loc.x, content.loc.y - outer.loc.y).into(),
+                            content.size,
+                        );
+                        crate::scene::border_element(renderer, rel_content, border, scale)
+                    })
+                };
+                let margins = crate::scene::visible_margins(&client.window, content.size);
+                let plan = crate::window_frame::plan_window_frame(&crate::window_frame::FrameInput {
+                    goal_outer: outer,
+                    goal_content: content,
+                    current_outer: None,
+                    current_content: None,
+                    popin: None,
+                    buffer_size: Size::from((phys(content.size.w).max(1), phys(content.size.h).max(1))),
+                    content_insets: margins,
+                    outer_margins: (0, 0, 0, 0),
+                    scale,
+                    outer_radii: [eff_radius.max(0) as f32; 4],
+                    titlebar_radius: self.settings.titlebar.radius.max(0) as f32,
+                    titlebar_bottom_radius: self.settings.titlebar.bottom_radius.max(0) as f32,
+                    alpha: live_alpha,
+                    stretch_allowed: false,
+                    natural_visual: true,
+                    titlebar_present: bar_elem.is_some() && self.settings.titlebar.attached,
+                    titlebar_attached: self.settings.titlebar.attached,
+                    border_present: gpu_border.is_some() || client.border.is_some(),
+                    border_includes_titlebar: self.settings.appearance.border_include_titlebar,
+                    shadow_present: client.shadow.is_some(),
+                });
+                let capture_size: Size<i32, smithay::utils::Buffer> =
+                    (meta.width, meta.height).into();
+                let mut texture = renderer.create_buffer(capture_format, capture_size).ok()?;
+                let render_size: Size<i32, smithay::utils::Physical> =
+                    (meta.width, meta.height).into();
+                let mut framebuffer = renderer.bind(&mut texture).ok()?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let mut rframe = loop {
+                    match renderer.render(
+                        &mut framebuffer,
+                        render_size,
+                        smithay::utils::Transform::Normal,
+                    ) {
+                        Ok(frame) => break frame,
+                        Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(_) => return None,
+                    }
+                };
+                let full = [Rectangle::from_size(render_size)];
+                // Preserve pure transparent RGBA so Bwliss blurs live content through it.
+                rframe.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
+                rframe.set_content_alpha(live_alpha);
+                let content_clip = Rectangle::new(
+                    (
+                        phys(content.loc.x - outer.loc.x + margins.0),
+                        phys(content.loc.y - outer.loc.y + margins.1),
+                    )
+                        .into(),
+                    (
+                        phys((content.size.w - margins.0 - margins.2).max(1)),
+                        phys((content.size.h - margins.1 - margins.3).max(1)),
+                    )
+                        .into(),
+                );
+                for element in elements.iter().rev() {
+                    let _ = crate::scene::draw_content_element(
+                        &mut rframe,
+                        element,
+                        scale,
+                        content_clip,
+                        plan.content_radii,
+                        None,
+                        true,
+                    );
+                }
+                rframe.set_texture_clip(None);
+                rframe.set_corner_radii([0.0; 4]);
+                if let Some(titlebar) = &bar_elem {
+                    let geo = titlebar.geometry(smithay::utils::Scale::from(scale));
+                    let damage = [Rectangle::from_size(geo.size)];
+                    let _ = titlebar.draw(&mut rframe, titlebar.src(), geo, &damage, &[], None);
+                }
+                if let Some(spec) = &gpu_border {
+                    let dst = if spec.include_titlebar {
+                        Rectangle::from_size(render_size)
+                    } else {
+                        Rectangle::new(
+                            (
+                                phys(content.loc.x - outer.loc.x),
+                                phys(content.loc.y - outer.loc.y),
+                            )
+                                .into(),
+                            (phys(content.size.w).max(1), phys(content.size.h).max(1)).into(),
+                        )
+                    };
+                    let _ = crate::scene::draw_gpu_border(&mut rframe, spec, dst, scale, live_alpha);
+                } else if let Some(border) = &border_elem {
+                    let geo = border.geometry(smithay::utils::Scale::from(scale));
+                    let damage = [Rectangle::from_size(geo.size)];
+                    let _ = border.draw(&mut rframe, border.src(), geo, &damage, &[], None);
+                }
+                rframe.set_content_alpha(1.0);
+                let _sync = rframe.finish().ok()?;
+                // Argb8888 matches the wl_shm format advertised in the
+                // buffer event (memory B,G,R,A); Abgr8888 readback is
+                // R,G,B,A and wrote swapped channels into the buffer.
+                let mapping = renderer
+                    .copy_texture(
+                        &texture,
+                        Rectangle::<i32, smithay::utils::Buffer>::from_size(capture_size),
+                        smithay::backend::allocator::Fourcc::Argb8888,
+                    )
+                    .ok()?;
+                let data = renderer.map_texture(&mapping).ok()?;
+                Some(data.to_vec())
+            });
+            let ok = match (buffer_type(&buffer), rendered.as_ref()) {
+                (Some(BufferType::Shm), Some(pixels)) => write_shm_region(
+                    &buffer,
+                    pixels,
+                    meta.width,
+                    Rectangle::new((0, 0).into(), (meta.width, meta.height).into()),
+                ),
+                _ => false,
+            };
+            if ok {
+                frame.ready();
+            } else {
+                frame.failed();
+            }
+        }
+    }
+
     pub fn fulfill_exports(
         &mut self,
         renderer: &mut glint::vulkan::NativeRenderer,
@@ -9935,7 +10261,7 @@ impl Kitwm {
     ) {
         use smithay::backend::renderer::element::AsRenderElements as _;
         use smithay::backend::renderer::{
-            Bind as _, BufferType, ExportMem as _, Frame as _, ImportAll as _, Offscreen as _,
+            Bind as _, BufferType, ExportMem as _, Frame as _, Offscreen as _,
             Renderer as _, Texture as _, buffer_type,
         };
 
@@ -10013,14 +10339,16 @@ impl Kitwm {
                         for element in elements.iter().rev() {
                             dump_element(&mut frame, element, &full, scale);
                         }
-                        let sync = frame.finish().ok()?;
-                        let deadline =
+                        let _sync = frame.finish().ok()?;
+                        let _deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        // Argb8888: advertised wl_shm format (B,G,R,A
+                        // memory); Abgr8888 bytes swapped R/B on write.
                         let mapping = renderer
                             .copy_texture(
                                 &texture,
                                 Rectangle::<i32, smithay::utils::Buffer>::from_size(capture_size),
-                                smithay::backend::allocator::Fourcc::Abgr8888,
+                                smithay::backend::allocator::Fourcc::Argb8888,
                             )
                             .ok()?;
                         let data = renderer.map_texture(&mapping).ok()?;
@@ -10096,6 +10424,160 @@ fn dump_element<R>(
         &[],
         None,
     );
+}
+
+impl crate::handlers::window_export::WindowExportHandler for Kitwm {
+    fn window_export_resolve(
+        &self,
+        handle: &crate::handlers::window_export::ZwlrForeignToplevelHandleV1,
+    ) -> Option<crate::handlers::window_export::WindowExportMeta> {
+        let entry = self
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| client.wlr_handles.iter().any(|h| h == handle))?;
+        let scale = self
+            .views
+            .first()
+            .map(|view| view.output.current_scale().fractional_scale())
+            .unwrap_or(1.0);
+        let fallback_loc = self
+            .space
+            .element_location(&entry.window)
+            .or(entry.home)
+            .or_else(|| entry.restore.map(|r| r.loc))
+            .unwrap_or_default();
+        let fallback_content = Rectangle::new(fallback_loc, toplevel_geometry(&entry.window).size);
+        let frame = entry.frame.as_ref();
+        let content = frame.map_or(fallback_content, |f| f.content);
+        let needs_synth_bar = entry.titlebar_visible
+            && !entry.fullscreen
+            && !entry.fake_fullscreen
+            && !entry.game_mode_active()
+            && self.titlebar_style.enabled
+            && frame.and_then(|f| f.bar).is_none();
+        // Inactive workspaces clear `entry.frame`, so synthesize the bar rect
+        // from the same planner used by `arrange_views` to keep outer height,
+        // radii and shadow aligned with settled windows.
+        let synth_bar = needs_synth_bar.then(|| {
+            let bar_h = self.titlebar_style.reserved();
+            let bar_y = content.loc.y - bar_h;
+            Rectangle::new((content.loc.x, bar_y).into(), (content.size.w.max(1), bar_h).into())
+        }).filter(|b| b.size.h > 0);
+        let bar = frame.and_then(|f| f.bar).or(synth_bar);
+        let outer = if let Some(b) = bar {
+            let min_x = b.loc.x.min(content.loc.x);
+            let min_y = b.loc.y.min(content.loc.y);
+            let max_x = (b.loc.x + b.size.w).max(content.loc.x + content.size.w);
+            let max_y = (b.loc.y + b.size.h).max(content.loc.y + content.size.h);
+            Rectangle::new(
+                (min_x, min_y).into(),
+                ((max_x - min_x).max(1), (max_y - min_y).max(1)).into(),
+            )
+        } else {
+            content
+        };
+        let bar_h = bar.map_or(0, |b| b.size.h);
+        let is_focused = self.focused.as_ref() == Some(&entry.window);
+        let (eff_radius, eff_opacity, _eff_game) =
+            crate::decor::effective_light(&self.settings, entry);
+        let base_alpha = if is_focused {
+            self.settings.appearance.active_opacity
+        } else {
+            self.settings.appearance.inactive_opacity
+        };
+        let live_alpha = (base_alpha * eff_opacity).clamp(0.0, 1.0);
+        let margins = crate::scene::visible_margins(&entry.window, content.size);
+        let plan = crate::window_frame::plan_window_frame(&crate::window_frame::FrameInput {
+            goal_outer: outer,
+            goal_content: content,
+            current_outer: None,
+            current_content: None,
+            popin: None,
+            buffer_size: Size::from((
+                (f64::from(content.size.w) * scale).round().max(1.0) as i32,
+                (f64::from(content.size.h) * scale).round().max(1.0) as i32,
+            )),
+            content_insets: margins,
+            outer_margins: (0, 0, 0, 0),
+            scale,
+            outer_radii: [eff_radius.max(0) as f32; 4],
+            titlebar_radius: self.settings.titlebar.radius.max(0) as f32,
+            titlebar_bottom_radius: self.settings.titlebar.bottom_radius.max(0) as f32,
+            alpha: live_alpha,
+            stretch_allowed: false,
+            natural_visual: true,
+            titlebar_present: bar_h > 0 && entry.titlebar_visible && self.settings.titlebar.attached,
+            titlebar_attached: self.settings.titlebar.attached,
+            border_present: crate::decor::gpu_border_spec_rect(
+                &self.settings,
+                entry,
+                is_focused,
+                bar_h > 0 && entry.titlebar_visible,
+            )
+            .is_some()
+                || entry.border.is_some(),
+            border_includes_titlebar: self.settings.appearance.border_include_titlebar,
+            shadow_present: entry.shadow.is_some(),
+        });
+        let shadow = crate::decor::gpu_shadow_spec(&self.settings, entry, is_focused).or_else(|| {
+            crate::decor::gpu_shadow_spec_rect(&self.settings, entry, is_focused, outer)
+        });
+        let has_border = crate::decor::gpu_border_spec_rect(
+            &self.settings,
+            entry,
+            is_focused,
+            bar_h > 0 && entry.titlebar_visible,
+        )
+        .is_some()
+            || entry.border.is_some();
+        let (_, force_app_id) = window_title(&entry.window);
+        let force_frost = force_app_id.eq_ignore_ascii_case("com.mitchellh.ghostty")
+            || self
+                .settings
+                .appearance
+                .window_opacity
+                .get(&force_app_id)
+                .is_some_and(|v| *v < 0.999);
+        let opaque = entry.fullscreen && !force_frost && live_alpha > 0.999;
+        let width = (f64::from(outer.size.w) * scale).round().max(1.0) as i32;
+        let height = (f64::from(outer.size.h) * scale).round().max(1.0) as i32;
+        let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        Some(crate::handlers::window_export::WindowExportMeta {
+            client_id: entry.id,
+            outer: [outer.loc.x, outer.loc.y, outer.size.w, outer.size.h],
+            content: [content.loc.x, content.loc.y, content.size.w, content.size.h],
+            radii: plan.outer_radii,
+            shadow_enabled: shadow.is_some(),
+            shadow_blur: shadow.as_ref().map_or(0.0, |s| s.blur),
+            shadow_offset: shadow
+                .as_ref()
+                .map_or([0.0, 0.0], |s| [s.offset_x, s.offset_y]),
+            shadow_color: shadow
+                .as_ref()
+                .map_or([0, 0, 0], |s| [to_u8(s.color[0]), to_u8(s.color[1]), to_u8(s.color[2])]),
+            shadow_opacity: shadow.as_ref().map_or(0.0, |s| s.opacity * live_alpha),
+            opaque,
+            titlebar_height: if entry.titlebar_visible { bar_h } else { 0 },
+            has_border,
+            width,
+            height,
+        })
+    }
+
+    fn window_export_copy(
+        &mut self,
+        frame: crate::handlers::window_export::KitWindowExportFrameV1,
+        buffer: smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+        meta: crate::handlers::window_export::WindowExportMeta,
+    ) {
+        self.pending_window_exports
+            .push(crate::handlers::window_export::PendingWindowExport {
+                frame,
+                buffer,
+                meta,
+            });
+    }
 }
 
 impl crate::handlers::hyprland::HyprlandHandler for Kitwm {
@@ -10326,8 +10808,7 @@ impl Kitwm {
 
     /// Sends changed workspace states to every bound ext-workspace client.
     pub fn ext_workspace_refresh(&mut self) {
-        use crate::handlers::ext_workspace::{ClientWorkspaces, GroupRes, WorkspaceKey, WsRes};
-        use smithay::reexports::wayland_server::Resource as _;
+        use crate::handlers::ext_workspace::WorkspaceKey;
 
         // Snapshot desired bits per (output, key).
         let mut desired: Vec<(String, WorkspaceKey, u32)> = Vec::new();
@@ -10608,7 +11089,7 @@ impl Kitwm {
         let (ax, ay) = state.accum;
         let fingers = state.fingers;
 
-        let (dominant, dir, axis_horizontal, signed) = if ax.abs() >= ay.abs() {
+        let (dominant, dir, axis_horizontal, _signed) = if ax.abs() >= ay.abs() {
             (ax.abs(), if ax < 0.0 { "left" } else { "right" }, true, ax)
         } else {
             (ay.abs(), if ay < 0.0 { "up" } else { "down" }, false, ay)
