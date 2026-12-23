@@ -608,6 +608,7 @@ impl Kitwm {
     }
 
     /// Sets keyboard (and cursor) focus for the window under the pointer.
+    #[allow(dead_code)] // Retained convenience path for window-only pointer updates.
     fn update_pointer_focus(&mut self, pos: Point<f64, Logical>, serial: smithay::utils::Serial) {
         let hit = self.surface_under(pos);
         self.update_pointer_focus_with(pos, serial, hit.as_ref());
@@ -615,7 +616,7 @@ impl Kitwm {
 
     fn update_pointer_focus_with(
         &mut self,
-        pos: Point<f64, Logical>,
+        _pos: Point<f64, Logical>,
         serial: smithay::utils::Serial,
         hit: Option<&(smithay::reexports::wayland_server::protocol::wl_surface::WlSurface, Point<f64, Logical>)>,
     ) {
@@ -640,7 +641,6 @@ impl Kitwm {
                 .layer_keyboard_interactivity(&surface)
                 .is_some_and(|i| i != KeyboardInteractivity::None);
             if interactive {
-                use smithay::wayland::seat::WaylandFocus as _;
                 let exclusive_holds = self
                     .seat
                     .get_keyboard()
@@ -1309,6 +1309,7 @@ impl Kitwm {
                 crate::cursor::update_for_pointer_with(
                     self,
                     hit.as_ref().map(|(surface, _)| surface),
+                    on_layer,
                 );
 
                 let serial = SERIAL_COUNTER.next_serial();
@@ -1434,6 +1435,7 @@ impl Kitwm {
                 crate::cursor::update_for_pointer_with(
                     self,
                     hit.as_ref().map(|(surface, _)| surface),
+                    on_layer,
                 );
 
                 let serial = SERIAL_COUNTER.next_serial();
@@ -1504,9 +1506,9 @@ impl Kitwm {
                     return;
                 }
                 let pointer = self.seat.get_pointer().unwrap();
-                let keyboard = self.seat.get_keyboard().unwrap();
+                let _keyboard = self.seat.get_keyboard().unwrap();
 
-                let serial = SERIAL_COUNTER.next_serial();
+                let mut serial = SERIAL_COUNTER.next_serial();
 
                 let button = event.button_code();
 
@@ -1550,6 +1552,7 @@ impl Kitwm {
                         *other = true;
                     }
                 }
+                let mut press_hit = None;
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
                     let position = self.pointer_location;
                     if self.config_error.as_ref().is_some_and(|overlay| {
@@ -1567,6 +1570,7 @@ impl Kitwm {
                     // drags and edge resizes of the window beneath must
                     // not intercept clicks meant for the shell.
                     let hit = self.surface_under(position);
+                    press_hit = Some(hit.clone());
                     let on_layer = hit
                         .as_ref()
                         .is_some_and(|(surface, _)| self.is_layer_owned_surface(surface));
@@ -1669,6 +1673,18 @@ impl Kitwm {
                             self.titlebar_action(&window, button);
                             return;
                         }
+                        // A press on the revealed fullscreen bar away
+                        // from the buttons is consumed here: no drag
+                        // and no double-click maximize on a fullscreen
+                        // window (either would fight the reveal slide).
+                        let is_fullscreen = self
+                            .views
+                            .iter()
+                            .flat_map(|view| view.clients.iter())
+                            .any(|client| client.window == window && client.fullscreen);
+                        if is_fullscreen {
+                            return;
+                        }
                         let now = Instant::now();
                         let double = self.titlebar_style.double_click_maximize
                             && self
@@ -1736,6 +1752,33 @@ impl Kitwm {
                 if ButtonState::Released == button_state && self.titlebar_drag.is_some() {
                     self.titlebar_drag = None;
                     return;
+                }
+
+                // A layer can map, unmap, or change its input region under a
+                // stationary pointer (menus, notifications, bar/dock reveal).
+                // Press hit-testing already uses a fresh surface_under, but
+                // pointer.button targets the last focused surface; refresh
+                // pointer focus first so the press cannot leak through to the
+                // window and start a client-side edge resize.
+                if let Some(hit) = press_hit {
+                    let position = self.pointer_location;
+                    let target = hit.as_ref().map(|(surface, _)| surface.clone());
+                    if self.pointer_focus_surface.as_ref() != target.as_ref() {
+                        let motion_serial = SERIAL_COUNTER.next_serial();
+                        self.pointer_focus_surface = target;
+                        pointer.motion(
+                            self,
+                            hit,
+                            &MotionEvent {
+                                location: position,
+                                serial: motion_serial,
+                                time: event.time(),
+                            },
+                        );
+                        // Keep serials ordered on the wire: the fresh
+                        // focus/motion precedes this press.
+                        serial = SERIAL_COUNTER.next_serial();
+                    }
                 }
 
                 pointer.button(

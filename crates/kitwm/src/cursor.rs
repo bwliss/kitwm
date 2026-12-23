@@ -11,7 +11,6 @@ use glint::vulkan::{NativeError, NativeRenderer, VulkanTexture};
 use smithay::{
     backend::{
         allocator::Fourcc,
-        renderer::sync::SyncPoint,
         renderer::{
             Bind, Frame as _, ImportMem, Renderer as _,
             element::{Element, Kind, surface::WaylandSurfaceRenderElement},
@@ -108,65 +107,121 @@ fn resize_icon(edges: crate::grabs::ResizeSpec) -> CursorIcon {
     }
 }
 
+/// Compositor-owned chrome cursor selected before client cursor state.
+///
+/// Resize zones and kit-drawn titlebars belong to the window plane, never
+/// to a layer surface covering that window: when `on_layer` is true a
+/// shell surface over a window edge must keep the normal/client cursor
+/// instead of advertising an edge resize (Hyprland gates its border icon
+/// on `m_lastFocusOnLS` too).
+fn chrome_cursor_status(
+    on_layer: bool,
+    resize_edges: Option<crate::grabs::ResizeSpec>,
+    titlebar_button: Option<Option<usize>>,
+) -> Option<CursorImageStatus> {
+    if on_layer {
+        return None;
+    }
+    if let Some(edges) = resize_edges {
+        return Some(CursorImageStatus::Named(resize_icon(edges)));
+    }
+    titlebar_button.map(|button| {
+        CursorImageStatus::Named(if button.is_some() {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        })
+    })
+}
+
+fn is_resize_cursor_icon(icon: CursorIcon) -> bool {
+    matches!(
+        icon,
+        CursorIcon::EResize
+            | CursorIcon::NResize
+            | CursorIcon::NeResize
+            | CursorIcon::NwResize
+            | CursorIcon::SResize
+            | CursorIcon::SeResize
+            | CursorIcon::SwResize
+            | CursorIcon::WResize
+            | CursorIcon::EwResize
+            | CursorIcon::NsResize
+            | CursorIcon::NeswResize
+            | CursorIcon::NwseResize
+    )
+}
+
+fn resolve_cursor_status(
+    on_layer: bool,
+    resize_edges: Option<crate::grabs::ResizeSpec>,
+    titlebar_button: Option<Option<usize>>,
+    client_cursor: Option<&CursorImageStatus>,
+    current: &CursorImageStatus,
+) -> CursorImageStatus {
+    if let Some(status) = chrome_cursor_status(on_layer, resize_edges, titlebar_button) {
+        return status;
+    }
+    if let Some(image) = client_cursor
+        && !matches!(image, CursorImageStatus::Hidden)
+    {
+        return image.clone();
+    }
+    // Leaving a window edge must clear the resize cursor immediately.
+    if matches!(current, CursorImageStatus::Named(icon) if is_resize_cursor_icon(*icon)) {
+        return CursorImageStatus::default_named();
+    }
+    current.clone()
+}
+
 /// Updates the compositor cursor after a pointer move.
 ///
-/// Resize zones win over a client cursor while the pointer is on an edge. When
-/// the pointer is over a client, a cursor surface published by that client is
-/// kept; otherwise the configured theme cursor is used.
+/// Resize zones win over a client cursor while the pointer is on an edge,
+/// unless the topmost hit is a layer surface. When the pointer is over a
+/// client, a cursor surface published by that client is kept; otherwise the
+/// configured theme cursor is used.
+#[allow(dead_code)] // Kept as the non-event-specific cursor refresh entry point.
 pub fn update_for_pointer(state: &mut Kitwm) {
     let under = state.surface_under(state.pointer_location).map(|(surface, _)| surface);
-    update_for_pointer_with(state, under.as_ref());
+    let on_layer = under
+        .as_ref()
+        .is_some_and(|surface| state.is_layer_owned_surface(surface));
+    update_for_pointer_with(state, under.as_ref(), on_layer);
 }
 
 pub fn update_for_pointer_with(
     state: &mut Kitwm,
     under: Option<&smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>,
+    on_layer: bool,
 ) {
     let position = state.pointer_location;
-    if let Some((_, edges)) = state.resize_zone_at(position) {
-        state.cursor_status = CursorImageStatus::Named(resize_icon(edges));
-        return;
-    }
+    let resize_edges = if on_layer {
+        None
+    } else {
+        state.resize_zone_at(position).map(|(_, edges)| edges)
+    };
     // Titlebar is compositor territory: an arrow over the bar and a
-    // hand over the traffic buttons, never the app's cursor.
-    if let Some((_, _bar, button)) = state.titlebar_at(position) {
-        state.cursor_status = CursorImageStatus::Named(if button.is_some() {
-            CursorIcon::Pointer
-        } else {
-            CursorIcon::Default
-        });
-        return;
-    }
-    let under = under.cloned();
-    if let Some((surface, image)) = state.client_cursor.as_ref() {
-        if under.as_ref() == Some(surface) {
-            if !matches!(image, CursorImageStatus::Hidden) {
-                state.cursor_status = image.clone();
-                return;
-            }
-        }
-    }
-    if matches!(
-        state.cursor_status,
-        CursorImageStatus::Named(icon)
-            if matches!(
-                icon,
-                CursorIcon::EResize
-                    | CursorIcon::NResize
-                    | CursorIcon::NeResize
-                    | CursorIcon::NwResize
-                    | CursorIcon::SResize
-                    | CursorIcon::SeResize
-                    | CursorIcon::SwResize
-                    | CursorIcon::WResize
-                    | CursorIcon::EwResize
-                    | CursorIcon::NsResize
-                    | CursorIcon::NeswResize
-                    | CursorIcon::NwseResize
-            )
-    ) {
-        state.cursor_status = CursorImageStatus::default_named();
-    }
+    // hand over the traffic buttons, never the app's cursor. A layer
+    // surface over the bar suppresses both resize and titlebar chrome.
+    let titlebar_button = if on_layer || resize_edges.is_some() {
+        None
+    } else {
+        state.titlebar_at(position).map(|(_, _bar, button)| button)
+    };
+    let client_cursor = under.and_then(|surface| {
+        state
+            .client_cursor
+            .as_ref()
+            .filter(|(known, _)| known == surface)
+            .map(|(_, image)| image.clone())
+    });
+    state.cursor_status = resolve_cursor_status(
+        on_layer,
+        resize_edges,
+        titlebar_button,
+        client_cursor.as_ref(),
+        &state.cursor_status,
+    );
 }
 
 fn theme_image(
@@ -376,6 +431,64 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(resize_icon(top), CursorIcon::NResize);
+    }
+
+    #[test]
+    fn layer_hit_suppresses_window_resize_and_titlebar_cursors() {
+        use crate::grabs::ResizeSpec;
+        let right = ResizeSpec {
+            right: true,
+            ..Default::default()
+        };
+        // A shell surface over a window edge/buttons must not advertise a
+        // window resize or titlebar action cursor.
+        assert_eq!(
+            chrome_cursor_status(true, Some(right), Some(Some(crate::titlebar::CLOSE))),
+            None
+        );
+        // Pass-through holes (no layer hit) still expose window chrome.
+        assert_eq!(
+            chrome_cursor_status(false, Some(right), None),
+            Some(CursorImageStatus::Named(CursorIcon::EResize))
+        );
+        assert_eq!(
+            chrome_cursor_status(false, None, Some(Some(crate::titlebar::CLOSE))),
+            Some(CursorImageStatus::Named(CursorIcon::Pointer))
+        );
+        assert_eq!(
+            chrome_cursor_status(false, None, Some(None)),
+            Some(CursorImageStatus::Named(CursorIcon::Default))
+        );
+
+        // Hovering a layer surface over an edge clears a stale resize
+        // cursor instead of leaving it stuck on the shell.
+        let stale = CursorImageStatus::Named(CursorIcon::EResize);
+        let arrow = resolve_cursor_status(
+            true,
+            Some(right),
+            Some(Some(crate::titlebar::CLOSE)),
+            None,
+            &stale,
+        );
+        assert_eq!(arrow, CursorImageStatus::Named(CursorIcon::Default));
+        // A hidden client cursor over a layer is not overridden by window
+        // resize chrome and does not leave a stale resize icon behind.
+        assert_eq!(
+            resolve_cursor_status(
+                true,
+                Some(right),
+                None,
+                Some(&CursorImageStatus::Hidden),
+                &stale
+            ),
+            CursorImageStatus::Named(CursorIcon::Default)
+        );
+        // Passive current cursor is preserved when no chrome/client overrides.
+        let current = CursorImageStatus::Named(CursorIcon::Text);
+        assert_eq!(
+            resolve_cursor_status(false, None, None, None, &current),
+            current
+        );
     }
 
     #[test]

@@ -18,17 +18,12 @@ use std::{
 };
 
 use anyhow::Context as _;
-use glint::vulkan::{BlurOptions, NativeBlur, NativeError, VulkanTexture, init_vulkan};
+use glint::vulkan::{NativeBlur, NativeError, VulkanTexture, init_vulkan};
 use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
-            Bind, ExportMem, ImportMem, Offscreen, Renderer as _, Texture as _,
-            damage::OutputDamageTracker,
-            element::{
-                Kind,
-                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-            },
+            Bind, ExportMem, damage::OutputDamageTracker,
         },
     },
     desktop::Window,
@@ -114,6 +109,7 @@ fn blit(source: &[u8], destination: &mut [u8], pitch: usize, width: u32, height:
     }
 }
 
+#[allow(dead_code)] // Shared retry helper retained for other Vulkan operation paths.
 fn wait_busy<T>(
     what: &str,
     mut operation: impl FnMut() -> Result<T, NativeError>,
@@ -489,7 +485,6 @@ fn try_gbm_present(
                 .ok()?;
             frame.finish().ok()?
         };
-        use smithay::backend::renderer::sync::Fence as _;
         sync.wait().ok()?;
         let region = Rectangle::<i32, Buffer>::from_size(Size::<i32, Buffer>::from((1, 1)));
         let mapping = renderer.copy_texture(&textures[0], region, Fourcc::Argb8888).ok()?;
@@ -560,7 +555,7 @@ fn wait_target_idle(
     renderer: &mut glint::vulkan::NativeRenderer,
     target: &mut VulkanTexture,
 ) -> anyhow::Result<()> {
-    use smithay::backend::renderer::{Bind as _, Frame as _, Renderer as _, sync::Fence as _};
+    use smithay::backend::renderer::{Bind as _, Frame as _, Renderer as _};
     use smithay::utils::Physical;
     let size = Size::<i32, Physical>::from((target.width as i32, target.height as i32));
     let mut fb = renderer.bind(target).context("binding present target")?;
@@ -817,7 +812,6 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     }
 
     // Zero-copy GBM present (probed; falls back to readback above).
-    let mut readback_target = target.clone();
     // Cursor-only replay is opt-in (KIT_CURSOR_ONLY). Sampling the GBM
     // scanout target into a scratch texture fails (the imported scanout
     // image is not a valid sample source), so the copy only runs when
@@ -853,7 +847,6 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         target = renderer
             .create_exact_frame_target(Fourcc::Argb8888, size)
             .context("recreating the 8-bit frame target")?;
-        readback_target = target.clone();
         clean_scene = if cursor_only_enabled {
             renderer.create_exact_frame_target(Fourcc::Argb8888, size).ok()
         } else {
@@ -886,6 +879,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     // (device, is_touchpad)
     let mut libinput_devices: Vec<(smithay::reexports::input::Device, bool)> = Vec::new();
     let mut applied_accel: Option<(bool, f64, f64)> = None;
+    let mut applied_device: Option<(bool, bool, bool, bool)> = None;
     let mut added = 0usize;
     if let Ok(entries) = std::fs::read_dir("/dev/input") {
         let mut paths: Vec<_> = entries
@@ -1051,6 +1045,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                     tracing::info!("libinput resumed after session activation");
                 }
                 applied_accel = None;
+                applied_device = None;
             } else {
                 libinput_handle.suspend();
                 // Releases that happen while suspended never reach us;
@@ -1172,6 +1167,24 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                         });
                     }
                 }
+                let device_cfg = (
+                    state.settings.input.natural_scroll,
+                    state.settings.input.left_handed,
+                    state.settings.input.tap_to_click,
+                    state.settings.input.disable_while_typing,
+                );
+                if applied_device != Some(device_cfg) {
+                    applied_device = Some(device_cfg);
+                    for (device, is_touchpad) in &mut libinput_devices {
+                        let _ = device.config_scroll_set_natural_scroll_enabled(device_cfg.0);
+                        let _ = device.config_left_handed_set(device_cfg.1);
+                        if *is_touchpad {
+                            let _ = device.config_tap_set_enabled(device_cfg.2);
+                            let _ = device.config_tap_set_drag_enabled(device_cfg.2);
+                            let _ = device.config_dwt_set_enabled(device_cfg.3);
+                        }
+                    }
+                }
             }
             state.tick_move_animations();
             let _ = state.anim.tick_all(std::time::Instant::now());
@@ -1204,7 +1217,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
 
             // Cursor-only present: pure pointer motion replays the
             // cached cursor-free scene instead of a full render.
-            let (open_animating, animating) = {
+            let (_open_animating, animating) = {
                 let open_ms = state.settings.effects.open_ms;
                 let mut open_animating = false;
                 let mut any_animating = false;
@@ -1256,20 +1269,22 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                 && state.pending_workspace_switch.is_none()
                 && state.pending_captures.is_empty()
                 && state.pending_wlr_captures.is_empty()
-                && state.pending_exports.is_empty();
+                && state.pending_exports.is_empty()
+                && state.pending_window_exports.is_empty();
             if did_cursor_only {
                 let clean = clean_scene.as_ref().unwrap().clone();
                 copy_full_texture(&mut renderer, &mut target, &clean)?;
                 crate::cursor::draw_cursor(&mut renderer, &mut target, state, scale)?;
                 state.fulfill_captures(&mut renderer, &mut target);
                 state.fulfill_exports(&mut renderer, &mut target);
+                state.fulfill_window_exports(&mut renderer, &mut target);
             }
             let mut phase_tp = std::time::Instant::now();
             if !did_cursor_only {
             let blur_xray = state.settings.effects.blur_xray;
             let layer_blur = state.settings.effects.blur_layers;
             let layer_xray = state.settings.effects.blur_layer_xray;
-            let mut elements: Vec<
+            let elements: Vec<
                 crate::scene::KitRenderElements<
                     '_,
                     glint::vulkan::NativeRenderer,
@@ -1476,6 +1491,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             ph_captures = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
             state.fulfill_exports(&mut renderer, &mut target);
+            state.fulfill_window_exports(&mut renderer, &mut target);
             ph_exports = phase_tp.elapsed().as_millis();
             }
         }
@@ -1617,7 +1633,6 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         // only now, after this frame's render/readback/blit work has
         // overlapped it. Input dispatch resumes immediately after the
         // flip is queued instead of after the vblank it lands on.
-        let flip_wait_start = std::time::Instant::now();
         // A failed flip must never kill the session: log it, skip
         // this frame's present, and let the next frame retry.
         let flip_outcome = (|| -> anyhow::Result<()> {

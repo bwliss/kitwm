@@ -424,6 +424,22 @@ pub struct Input {
     pub xkb_variant: String,
     /// XKB RMLVO options (comma separated).
     pub xkb_options: String,
+    /// Keyboard repeat rate in keys per second (0 disables repeat).
+    pub repeat_rate: u32,
+    /// Keyboard repeat delay in milliseconds.
+    pub repeat_delay: u32,
+    /// Lock Num Lock when the keyboard is configured.
+    pub numlock_by_default: bool,
+    /// Natural scrolling for pointer and touchpad devices.
+    pub natural_scroll: bool,
+    /// Swap primary and secondary pointer buttons.
+    pub left_handed: bool,
+    /// Tap-to-click on touchpads.
+    pub tap_to_click: bool,
+    /// Ignore touchpad input while typing.
+    pub disable_while_typing: bool,
+    /// Allow applications to take focus through activation requests.
+    pub focus_on_activate: bool,
 }
 
 impl Default for Input {
@@ -453,6 +469,14 @@ impl Default for Input {
                 .unwrap_or_else(|_| "us".to_string()),
             xkb_variant: std::env::var("XKB_DEFAULT_VARIANT").unwrap_or_default(),
             xkb_options: std::env::var("XKB_DEFAULT_OPTIONS").unwrap_or_default(),
+            repeat_rate: 25,
+            repeat_delay: 600,
+            numlock_by_default: false,
+            natural_scroll: false,
+            left_handed: false,
+            tap_to_click: false,
+            disable_while_typing: false,
+            focus_on_activate: true,
         }
     }
 }
@@ -1140,6 +1164,8 @@ impl Settings {
         self.input.xkb_layout.truncate(256);
         self.input.xkb_variant.truncate(256);
         self.input.xkb_options.truncate(512);
+        self.input.repeat_rate = self.input.repeat_rate.min(100);
+        self.input.repeat_delay = self.input.repeat_delay.min(5000);
         if self.input.focus_mode != "hover" {
             self.input.focus_mode = "click".to_string();
         }
@@ -1325,6 +1351,38 @@ impl Settings {
 #[cfg(test)]
 mod safety_tests {
     use super::*;
+
+    #[test]
+    fn input_controls_parse_and_sanitize() {
+        let mut settings: Settings = serde_json::from_str(
+            r#"{
+                "input": {
+                    "repeat_rate": 999,
+                    "repeat_delay": 999999,
+                    "numlock_by_default": true,
+                    "natural_scroll": true,
+                    "left_handed": true,
+                    "tap_to_click": true,
+                    "disable_while_typing": true,
+                    "focus_on_activate": false
+                }
+            }"#,
+        )
+        .expect("input controls parse");
+        settings.sanitize();
+        assert_eq!(settings.input.repeat_rate, 100);
+        assert_eq!(settings.input.repeat_delay, 5000);
+        assert!(settings.input.numlock_by_default);
+        assert!(settings.input.natural_scroll);
+        assert!(settings.input.left_handed);
+        assert!(settings.input.tap_to_click);
+        assert!(settings.input.disable_while_typing);
+        assert!(!settings.input.focus_on_activate);
+        let defaults = Input::default();
+        assert_eq!(defaults.repeat_rate, 25);
+        assert_eq!(defaults.repeat_delay, 600);
+        assert!(defaults.focus_on_activate);
+    }
 
     #[test]
     fn extreme_values_are_sanitized() {
