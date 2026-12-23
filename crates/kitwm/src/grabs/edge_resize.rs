@@ -209,11 +209,18 @@ impl ZoneMask {
 }
 
 /// Pointer grab that resizes one floating window.
+///
+/// The drag is computed on the frame's outer rect (titlebar included)
+/// and converted back to a content rect per motion, so dragging the
+/// top edge moves the bar together with the content beneath it and
+/// the minimum size applies to the content, not the bar.
 pub struct EdgeResizeGrab {
     start_data: PointerGrabStartData<Kitwm>,
     window: Window,
     edges: ResizeSpec,
-    initial: Rectangle<i32, Logical>,
+    initial_outer: Rectangle<i32, Logical>,
+    /// Reserved titlebar height inside `initial_outer` (0 with no bar).
+    bar_height: i32,
     /// Last time a geometry was sent to the client. Configures are
     /// throttled to roughly frame rate: applying every raw pointer
     /// motion floods the client with configure/buffer swaps (hundreds
@@ -229,28 +236,43 @@ impl EdgeResizeGrab {
         start_data: PointerGrabStartData<Kitwm>,
         window: Window,
         edges: ResizeSpec,
-        initial: Rectangle<i32, Logical>,
+        initial_outer: Rectangle<i32, Logical>,
+        bar_height: i32,
     ) -> Self {
         let now = Instant::now();
         Self {
             start_data,
             window,
             edges,
-            initial,
+            initial_outer,
+            bar_height: bar_height.max(0),
             last_applied: now.checked_sub(Duration::from_millis(16)).unwrap_or(now),
             pending: None,
         }
     }
 }
 
+/// Content rect inside an outer (bar-inclusive) rect: the titlebar
+/// occupies the top `bar_height` rows, the client surface the rest.
+fn content_from_outer(outer: Rectangle<i32, Logical>, bar_height: i32) -> Rectangle<i32, Logical> {
+    let bar_height = bar_height.max(0).min(outer.size.h.saturating_sub(1).max(0));
+    Rectangle::new(
+        (outer.loc.x, outer.loc.y + bar_height).into(),
+        (outer.size.w, (outer.size.h - bar_height).max(1)).into(),
+    )
+}
+
+/// Resizes an outer rect by a pointer delta. Minimums apply to the
+/// content, so the outer minimum height grows by the bar height.
 fn resized(
     initial: Rectangle<i32, Logical>,
     edges: ResizeSpec,
     delta: Point<f64, Logical>,
+    bar_height: i32,
 ) -> Rectangle<i32, Logical> {
     let mut rect = initial;
     let min_width = 80;
-    let min_height = 60;
+    let min_height = 60 + bar_height.max(0);
     if edges.left {
         let x = initial.loc.x + delta.x.round() as i32;
         rect.loc.x = x.min(initial.loc.x + initial.size.w - min_width);
@@ -280,7 +302,8 @@ impl PointerGrab<Kitwm> for EdgeResizeGrab {
     ) {
         handle.motion(data, None, event);
         let delta = event.location - self.start_data.location;
-        let rect = resized(self.initial, self.edges, delta);
+        let outer = resized(self.initial_outer, self.edges, delta, self.bar_height);
+        let rect = content_from_outer(outer, self.bar_height);
         let now = Instant::now();
         if now.duration_since(self.last_applied) >= Duration::from_millis(16) {
             self.last_applied = now;
@@ -475,10 +498,42 @@ mod tests {
             top: true,
             ..ResizeSpec::default()
         };
-        let resized = resized(rect, edges, (1000.0, 1000.0).into());
+        let resized = resized(rect, edges, (1000.0, 1000.0).into(), 0);
         assert_eq!(resized.size.w, 80);
         assert_eq!(resized.size.h, 60);
         assert_eq!(resized.loc.x, 420);
         assert_eq!(resized.loc.y, 340);
+    }
+
+    #[test]
+    fn resize_geometry_accounts_for_titlebar() {
+        // Outer rect includes a 35px titlebar; the content minimums
+        // (80x60) still apply to the client surface below the bar.
+        let outer = Rectangle::new((100, 100).into(), (400, 300).into());
+        let edges = ResizeSpec {
+            left: true,
+            top: true,
+            ..ResizeSpec::default()
+        };
+        let shrunk = resized(outer, edges, (1000.0, 1000.0).into(), 35);
+        assert_eq!(shrunk.size, (80, 95).into());
+        assert_eq!(shrunk.loc, (420, 305).into());
+        let content = content_from_outer(shrunk, 35);
+        assert_eq!(content.size, (80, 60).into());
+        assert_eq!(content.loc, (420, 340).into());
+        // Dragging the top edge up 50 grows the bar+content frame by
+        // 50 with the bar height unchanged.
+        let grown = resized(
+            outer,
+            ResizeSpec {
+                top: true,
+                ..ResizeSpec::default()
+            },
+            (0.0, -50.0).into(),
+            35,
+        );
+        let content = content_from_outer(grown, 35);
+        assert_eq!(content.loc, (100, 85).into());
+        assert_eq!(content.size, (400, 315).into());
     }
 }

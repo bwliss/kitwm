@@ -12,7 +12,7 @@ use std::fmt;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::{
     Bind, ExportMem as _, Frame as _, ImportAll, ImportMem, Offscreen as _, Renderer, Texture as _,
-    element::{Element, Id, Kind, RenderElement, memory::MemoryRenderBufferRenderElement},
+    element::{AsRenderElements, Element, Id, Kind, RenderElement, memory::MemoryRenderBufferRenderElement},
     utils::{CommitCounter, DamageSet, OpaqueRegions},
 };
 use smithay::desktop::space::SpaceRenderElements;
@@ -294,6 +294,10 @@ fn hover_gate_key(state: &Kitwm) -> (u64, u64) {
     mix(&mut h, chrome_pointer.y.to_bits());
     for view in &state.views {
         mix(&mut h, u64::from(view.active_tags));
+        mix(&mut h, u64::from(view.active_special.is_some()));
+        if let Some(sp) = view.active_special.as_deref() {
+            mix(&mut h, sig_hash(sp));
+        }
         for client in &view.clients {
             mix(&mut h, client.id);
             mix(&mut h, u64::from(client.minimized));
@@ -348,7 +352,7 @@ pub(crate) fn window_has_buffer(window: &smithay::desktop::Window) -> bool {
 /// surface. Corner clips must apply to the VISIBLE rect, not the
 /// margin rect (whose corner arc sits in transparent margin space,
 /// leaving visible corners square).
-fn visible_margins(window: &smithay::desktop::Window, content: smithay::utils::Size<i32, smithay::utils::Logical>) -> (i32, i32, i32, i32) {
+pub(crate) fn visible_margins(window: &smithay::desktop::Window, content: smithay::utils::Size<i32, smithay::utils::Logical>) -> (i32, i32, i32, i32) {
     visible_margins_for(crate::state::toplevel_geometry(window), content)
 }
 
@@ -378,6 +382,7 @@ fn visible_margins_for(
 }
 
 /// Shrinks a logical rect toward its centre (open-zoom visual).
+#[allow(dead_code)] // Retained geometry helper for the open-animation path.
 fn scaled_center_logical(
     rect: Rectangle<i32, smithay::utils::Logical>,
     factor: f64,
@@ -418,6 +423,7 @@ fn transition_alpha(
 
 /// Scales content around the OUTER rect centre (Hyprland popin
 /// anchors on the full window box, decorations included).
+#[allow(dead_code)] // Retained geometry helper for the popin animation path.
 fn scaled_center_outer(
     content: Rectangle<i32, smithay::utils::Logical>,
     outer: Rectangle<i32, smithay::utils::Logical>,
@@ -443,6 +449,7 @@ fn scaled_center_outer(
 }
 
 /// Shrinks a physical rect toward its centre (open-zoom grow target).
+#[allow(dead_code)] // Retained geometry helper for the open-animation path.
 fn scaled_center(rect: Rectangle<i32, Physical>, factor: f64) -> Rectangle<i32, Physical> {
     if factor >= 0.999 || rect.size.w <= 0 || rect.size.h <= 0 {
         return rect;
@@ -465,7 +472,6 @@ fn decode_protocol_icon(
     renderer: &mut glint::vulkan::NativeRenderer,
     buffers: &[(smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer, i32)],
 ) -> Option<std::sync::Arc<crate::appicon::DecodedIcon>> {
-    use smithay::backend::renderer::Texture as _;
     let mut best: Option<(u32, u32, Vec<u8>)> = None;
     for (buffer, _) in buffers {
         let Some(Ok(texture)) = renderer.import_buffer(buffer, None, &[]) else {
@@ -483,11 +489,10 @@ fn decode_protocol_icon(
         let Ok(data) = renderer.map_texture(&mapping) else {
             continue;
         };
-        // Abgr8888 memory layout is B,G,R,A - convert to RGBA8.
-        let mut rgba = data.to_vec();
-        for chunk in rgba.chunks_exact_mut(4) {
-            chunk.swap(0, 2);
-        }
+        // Abgr8888 readback is already R,G,B,A in memory (the Vulkan
+        // renderer converts to the requested fourcc), so the bytes
+        // are RGBA8 as-is — swapping 0/2 here inverted R/B.
+        let rgba = data.to_vec();
         if best.as_ref().is_none_or(|(bw, bh, _)| w * h > *bw * *bh) {
             best = Some((w, h, rgba));
         }
@@ -712,7 +717,7 @@ fn refresh_window_chrome(
                     .clients
                     .entry(client.id)
                     .or_insert_with(ChromeGateClient::new);
-                let recently_changed = entry.note_sizes(bar.size.w, content_size, outer_size)
+                let _recently_changed = entry.note_sizes(bar.size.w, content_size, outer_size)
                     < std::time::Duration::from_millis(150);
                 let bar_fresh = entry
                     .bar_applied_at
@@ -933,6 +938,7 @@ where
     R::TextureId: Clone + Send + 'static,
 {
     /// Builds the titlebar element list for every visible client.
+    #[allow(dead_code)]
     pub fn build(renderer: &mut R, state: &mut Kitwm, scale: f64) -> Self {
         let now = std::time::Instant::now();
         refresh_window_chrome(state, None);
@@ -1099,6 +1105,7 @@ where
     ///
     /// Shadows are placed in their own scene band behind windows but in front
     /// of the wallpaper.
+    #[allow(dead_code)]
     pub fn build_shadows(renderer: &mut R, state: &mut Kitwm, scale: f64) -> Self {
         let now = std::time::Instant::now();
         let settings = state.settings.clone();
@@ -1179,6 +1186,7 @@ where
 
     /// True when there is nothing to draw.
     #[must_use]
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.bars.is_empty()
     }
@@ -1261,12 +1269,16 @@ where
     E: RenderElement<R>,
 {
     /// Static desktop wallpaper.
+    #[allow(dead_code)]
     Wallpaper(MemoryRenderBufferRenderElement<R>),
     /// Space elements (windows, layer surfaces).
+    #[allow(dead_code)]
     Space(SpaceRenderElements<R, E>),
     /// Composited titlebar group.
+    #[allow(dead_code)]
     Chrome(&'a Chrome<R>),
     /// Drop shadows, drawn behind windows but above the wallpaper.
+    #[allow(dead_code)]
     Shadows(&'a Chrome<R>),
 }
 
@@ -1600,7 +1612,7 @@ fn lagging_content_transform(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_content_element(
+pub(crate) fn draw_content_element(
     frame: &mut glint::vulkan::NativeFrame<'_>,
     element: &impl RenderElement<glint::vulkan::NativeRenderer>,
     scale: f64,
@@ -1609,7 +1621,6 @@ fn draw_content_element(
     transform: Option<(Rectangle<i32, Physical>, Rectangle<i32, Physical>)>,
     natural: bool,
 ) -> Result<(), glint::vulkan::NativeError> {
-    use smithay::backend::renderer::element::Element as _;
     let mut dst = element.geometry(Scale::from(scale));
     if let Some((content, visual)) = transform {
         dst = remap_content_dst(dst, content, visual, natural);
@@ -1726,9 +1737,9 @@ fn error_card_element(
     .ok()
 }
 
-/// Splits a window's render elements into content (toplevel tree) and
-/// popups, mirroring smithay's Wayland branch (popups first there).
-/// Popups must render opaque regardless of window opacity.
+// Splits a window's render elements into content (toplevel tree) and
+// popups, mirroring smithay's Wayland branch (popups first there).
+// Popups must render opaque regardless of window opacity.
 thread_local! {
     /// Set for the duration of a draw pass when guest client content
     /// is being skipped after a stalled frame (one misbehaving client
@@ -1805,7 +1816,6 @@ fn window_elements(
         >,
     >,
 ) {
-    use smithay::backend::renderer::element::AsRenderElements as _;
     use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
     use smithay::desktop::PopupManager;
     use smithay::wayland::seat::WaylandFocus as _;
@@ -1940,6 +1950,7 @@ pub(crate) fn transform_rect(
 /// single-surface clients this is exactly the window corner.
 
 /// Inflates a physical rect by `px` on every side (min size 1).
+#[allow(dead_code)] // Retained by the shared physical scene geometry helpers.
 fn inflate_phys(rect: Rectangle<i32, Physical>, px: i32) -> Rectangle<i32, Physical> {
     Rectangle::new(
         (rect.loc.x - px, rect.loc.y - px).into(),
@@ -1948,6 +1959,7 @@ fn inflate_phys(rect: Rectangle<i32, Physical>, px: i32) -> Rectangle<i32, Physi
 }
 
 /// Bounding union of two physical rects.
+#[allow(dead_code)] // Retained by the shared physical scene geometry helpers.
 fn rect_union_phys(
     a: Rectangle<i32, Physical>,
     b: Rectangle<i32, Physical>,
@@ -2038,7 +2050,6 @@ pub fn draw_windows(
     ) {
         return Ok(());
     }
-    use smithay::backend::renderer::element::AsRenderElements as _;
 
     let focused = state.focused.clone();
     // Refresh every cache first; this needs `&mut state.views`, so it cannot
@@ -2584,8 +2595,8 @@ pub fn draw_windows(
         }
         frame.set_content_alpha(1.0);
     }
-    let sync = frame.finish()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let _sync = frame.finish()?;
+    let _deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
     Ok(())
 }
 
@@ -2621,6 +2632,7 @@ pub fn draw_chrome(
 }
 
 /// Draws a full-output backdrop texture without clearing.
+#[allow(dead_code)] // Kept as a reusable backdrop pass.
 pub fn draw_backdrop(
     renderer: &mut glint::vulkan::NativeRenderer,
     target: &mut glint::vulkan::VulkanTexture,
@@ -2651,12 +2663,13 @@ pub fn draw_backdrop(
         smithay::utils::Transform::Normal,
         1.0,
     )?;
-    let sync = frame.finish()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let _sync = frame.finish()?;
+    let _deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
     Ok(())
 }
 
 /// Captures the current target into a texture of the same size.
+#[allow(dead_code)] // Kept as a reusable target capture helper.
 pub fn capture_target(
     renderer: &mut glint::vulkan::NativeRenderer,
     target: &mut glint::vulkan::VulkanTexture,
@@ -2676,8 +2689,8 @@ pub fn capture_target(
         }
     };
     frame.capture_into(destination, (0, 0).into())?;
-    let sync = frame.finish()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let _sync = frame.finish()?;
+    let _deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
     Ok(())
 }
 
@@ -2687,14 +2700,13 @@ pub fn capture_target(
 /// window gets the blurred scene clipped to its content rectangle and is then
 /// redrawn with its configured opacity. Borders and titlebars are redrawn by
 /// the caller afterwards so the blur never covers chrome.
+#[allow(dead_code)] // Kept as the non-local-blur scene pass.
 pub fn draw_blurred_windows(
     renderer: &mut glint::vulkan::NativeRenderer,
     target: &mut glint::vulkan::VulkanTexture,
     state: &mut Kitwm,
     blurred: &glint::vulkan::VulkanTexture,
 ) -> anyhow::Result<()> {
-    use smithay::backend::renderer::element::AsRenderElements as _;
-
     struct Entry {
         elements: Vec<
             <smithay::desktop::Window as smithay::backend::renderer::element::AsRenderElements<
@@ -2815,8 +2827,8 @@ pub fn draw_blurred_windows(
         frame.set_content_alpha(1.0);
         frame.set_corner_radii([0.0; 4]);
     }
-    let sync = frame.finish()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let _sync = frame.finish()?;
+    let _deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
     Ok(())
 }
 
@@ -2895,7 +2907,7 @@ pub(crate) fn live_blur_region(
     }
     let format = target.format().unwrap_or(Fourcc::Abgr8888);
     let capture_size: smithay::utils::Size<i32, Buffer> = (rect.size.w, rect.size.h).into();
-    let mut capture = renderer.create_buffer(format, capture_size).ok()?;
+    let capture = renderer.create_buffer(format, capture_size).ok()?;
     if capture_target_region_deadline(
         renderer,
         target,
@@ -3030,7 +3042,7 @@ pub(crate) fn draw_gpu_shadow(
 /// position is matched to the CPU raster (`decor::gradient_color`):
 /// shader rotation by `angle` makes the sample's x-axis the CPU
 /// gradient direction, and offset/vector normalize it identically.
-fn draw_gpu_border(
+pub(crate) fn draw_gpu_border(
     frame: &mut glint::vulkan::NativeFrame<'_>,
     spec: &crate::decor::GpuBorderSpec,
     dst: Rectangle<i32, Physical>,
@@ -3071,6 +3083,7 @@ pub enum XrayCut {
     BackgroundOnly,
     /// Background and Bottom have drawn (source for windows and
     /// Top/Overlay glass).
+    #[allow(dead_code)]
     BackgroundAndBottom,
 }
 
@@ -3200,8 +3213,6 @@ pub fn draw_windows_local_blur(
     ) {
         state.backdrop_retry_at = None;
     }
-    use smithay::backend::renderer::element::AsRenderElements as _;
-
     struct Entry {
         elements: Vec<
             <smithay::desktop::Window as smithay::backend::renderer::element::AsRenderElements<
@@ -3211,6 +3222,7 @@ pub fn draw_windows_local_blur(
         shadow: Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>>,
         gpu_shadow: Option<crate::decor::GpuShadowSpec>,
         gpu_border: Option<crate::decor::GpuBorderSpec>,
+        #[allow(dead_code)]
         outer: Rectangle<i32, smithay::utils::Logical>,
         margins: (i32, i32, i32, i32),
         outer_phys: Rectangle<i32, Physical>,
@@ -3447,10 +3459,10 @@ pub fn draw_windows_local_blur(
                         let pad = client.titlebar.pad;
                         let loc = (
                             (f64::from(visual.loc.x)
-                                + f64::from(bar.loc.x - frame.content.loc.x) * f)
+                                + (f64::from(bar.loc.x - frame.content.loc.x) - f64::from(pad)) * f)
                                 .round() as i32,
                             (f64::from(visual.loc.y)
-                                + f64::from(bar.loc.y - frame.content.loc.y) * f)
+                                + (f64::from(bar.loc.y - frame.content.loc.y) - f64::from(pad)) * f)
                                 .round() as i32,
                         );
                         let size: smithay::utils::Size<i32, smithay::utils::Logical> =
@@ -3569,14 +3581,11 @@ pub fn draw_windows_local_blur(
         let plan_margins = visible_margins(window, frame.content.size);
         let content_phys = phys_rect(frame.content, scale);
         let visual_phys = visual.map(|rect| phys_rect(rect, scale));
-        let mut natural_visual = false;
-        let mut plan_buffer_geo = content_phys.size;
-        let content_transform = {
+        let (content_transform, natural_visual, plan_buffer_geo) = {
             let g = crate::state::toplevel_geometry(&window);
             let a: Point<i32, Physical> = g.loc.to_physical_precise_round(scale);
             let b: Point<i32, Physical> = (g.loc + g.size).to_physical_precise_round(scale);
             let buffer_geo = Size::from(((b.x - a.x).max(1), (b.y - a.y).max(1)));
-            plan_buffer_geo = buffer_geo;
             let buffer_settled = crate::window_frame::buffer_matches_target(
                 buffer_geo,
                 content_phys.size,
@@ -3613,7 +3622,7 @@ pub fn draw_windows_local_blur(
                 )
                 .size
             };
-            natural_visual = (max_visual.is_some()
+            let natural_visual = (max_visual.is_some()
                 && crate::window_frame::buffer_matches_target(
                     buffer_geo,
                     visible_phys_size(frame.content),
@@ -3631,13 +3640,14 @@ pub fn draw_windows_local_blur(
             // the window that owns the grab.
             // Maximize morph: anchored to the visual rect (natural
             // after the goal buffer commits, stretched before it).
-            if client.resize_active && visual_phys.is_none() {
+            let content_transform = if client.resize_active && visual_phys.is_none() {
                 None
             } else if max_visual.is_some() {
                 Some((src_rect, visual_phys.unwrap_or(content_phys)))
             } else {
                 (src_rect != dst_rect).then_some((src_rect, dst_rect))
-            }
+            };
+            (content_transform, natural_visual, buffer_geo)
         };
                 let plan = crate::window_frame::plan_window_frame(&crate::window_frame::FrameInput {
             goal_outer: frame.outer(),
@@ -4382,7 +4392,7 @@ fn layer_mask_texture(
     Option<Rectangle<i32, Physical>>,
     f32,
 )> {
-    use smithay::backend::renderer::element::{Element as _, RenderElement as _};
+    use smithay::backend::renderer::element::Element as _;
     use smithay::backend::renderer::Frame as _;
     use smithay::reexports::wayland_server::Resource as _;
     let commit_key: u64 = elements.iter().fold(
@@ -4537,7 +4547,7 @@ fn mask_alpha_bbox(
     scale: f64,
     format: Fourcc,
 ) -> Option<(Option<Rectangle<i32, Physical>>, f32)> {
-    use smithay::backend::renderer::element::{Element as _, RenderElement as _};
+    use smithay::backend::renderer::element::Element as _;
     use smithay::backend::renderer::Frame as _;
     let small_scale = (scale * 0.25).max(0.01);
     let small_size = Size::<i32, Physical>::from((
@@ -4691,7 +4701,7 @@ pub fn draw_layers(
     use smithay::backend::renderer::element::surface::{
         WaylandSurfaceRenderElement, WaylandSurfaceTexture,
     };
-    use smithay::backend::renderer::element::{Element as _, RenderElement as _};
+    use smithay::backend::renderer::element::Element as _;
     use smithay::desktop::layer_map_for_output;
     use smithay::reexports::wayland_server::Resource as _;
 
@@ -4892,8 +4902,8 @@ pub fn draw_layers(
             draw_surface(&mut frame, entry)?;
             frame.set_content_alpha(1.0);
         }
-        let sync = frame.finish()?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+        let _sync = frame.finish()?;
+        let _deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
         return Ok(());
     }
 
@@ -5544,7 +5554,7 @@ pub fn draw_closing(
             .any(|(window, _)| window == &ghost.window)
         {
             let outer_phys = ghost.rect;
-            let target_rect = Rectangle::from_size(size);
+            let _target_rect = Rectangle::from_size(size);
             // Bake at the live mapped opacity, like the genie.
             let live_alpha = state
                 .views
@@ -5661,6 +5671,41 @@ pub fn draw_closing(
                 });
                 let render_size: smithay::utils::Size<i32, Physical> =
                     (outer_phys.size.w, outer_phys.size.h).into();
+                // GPU-path windows have no CPU border texture (see the
+                // genie bake in genie.rs): draw the spec border into the
+                // ghost snapshot at the live path's rect or the ghost
+                // loses its border too.
+                let gpu_border = client_ref.and_then(|client| {
+                    let focused = state.focused.as_ref() == Some(&ghost.window);
+                    // Rect variant: a closing client's frame may already
+                    // be cleared by the time the ghost bake runs.
+                    let bar_present = client
+                        .frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.bar.is_some());
+                    let spec = crate::decor::gpu_border_spec_rect(
+                        &state.settings,
+                        client,
+                        focused,
+                        bar_present,
+                    )?;
+                    let dst = if spec.include_titlebar {
+                        Rectangle::from_size(render_size)
+                    } else {
+                        phys_rect(
+                            Rectangle::new(
+                                (
+                                    content_logical.loc.x - frame_outer.loc.x,
+                                    content_logical.loc.y - frame_outer.loc.y,
+                                )
+                                    .into(),
+                                content_logical.size,
+                            ),
+                            scale,
+                        )
+                    };
+                    Some((spec, dst))
+                });
                 let result = (|| -> anyhow::Result<()> {
                     let mut framebuffer = renderer.bind(&mut texture)?;
                     let deadline =
@@ -5687,7 +5732,12 @@ pub fn draw_closing(
                     if let Some(element) = &bar_element {
                         draw_element(&mut frame, element, &capture_full, scale, None)?;
                     }
-                    if let Some(element) = &border_elem {
+                    if let Some((spec, dst)) = &gpu_border {
+                        if let Err(err) = draw_gpu_border(&mut frame, spec, *dst, scale, live_alpha)
+                        {
+                            tracing::warn!(?err, "closing ghost gpu border draw failed; skipping border");
+                        }
+                    } else if let Some(element) = &border_elem {
                         draw_element(&mut frame, element, &capture_full, scale, None)?;
                     }
                     frame.set_content_alpha(1.0);
@@ -6003,6 +6053,7 @@ pub fn draw_maximize(
 
 /// Captures a window's surface tree into an offscreen texture (overview /
 /// switcher thumbnails). Returns None on failure.
+#[allow(dead_code)] // Kept for overview and switcher thumbnail capture.
 pub(crate) fn capture_window_texture(
     renderer: &mut glint::vulkan::NativeRenderer,
     target: &glint::vulkan::VulkanTexture,
@@ -6043,8 +6094,8 @@ pub(crate) fn capture_window_texture(
     for element in elements.iter().rev() {
         draw_element(&mut frame, element, &full, scale, None).ok()?;
     }
-    let sync = frame.finish().ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let _sync = frame.finish().ok()?;
+    let _deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
     Some(texture)
 }
 
@@ -6056,7 +6107,6 @@ pub fn draw_overview(
     state: &mut Kitwm,
     scale: f64,
 ) -> anyhow::Result<()> {
-    use smithay::backend::renderer::Texture as _;
     use smithay::backend::renderer::element::AsRenderElements as _;
     if state.overview.is_none() {
         return Ok(());
@@ -6214,8 +6264,8 @@ pub fn draw_overview(
             }
         }
     }
-    let sync = frame.finish()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let _sync = frame.finish()?;
+    let _deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
     Ok(())
 }
 
@@ -6234,7 +6284,6 @@ pub fn draw_switcher(
     state: &mut Kitwm,
     scale: f64,
 ) -> anyhow::Result<()> {
-    use smithay::backend::renderer::Texture as _;
     let Some(switcher) = state.switcher.as_ref() else {
         return Ok(());
     };
@@ -6350,8 +6399,8 @@ pub fn draw_switcher(
         &full,
         smithay::backend::renderer::Color32F::new(0.4, 0.7, 1.0, 0.35),
     )?;
-    let sync = frame.finish()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let _sync = frame.finish()?;
+    let _deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
     let _ = texture_placeholder;
     Ok(())
 }
@@ -6410,8 +6459,8 @@ pub fn draw_im_popups(
     for element in &all_elements {
         draw_element(&mut frame, element, &full, scale, None)?;
     }
-    let sync = frame.finish()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let _sync = frame.finish()?;
+    let _deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
     Ok(())
 }
 

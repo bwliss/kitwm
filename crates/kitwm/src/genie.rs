@@ -625,6 +625,43 @@ fn capture_window(
             scale.x,
         )
     });
+    // GPU-path windows have no CPU border texture (border_for clears it
+    // whenever gpu_border_spec applies), so the CPU element above is
+    // None exactly for the windows that draw their border from the
+    // spec live — the flight snapshot would lose the border unless it
+    // is drawn here, the same reason draw() rebuilds the shadow from
+    // gpu_shadow_spec_rect. Destination mirrors the live path: the
+    // outer rect when the border wraps the titlebar, else the content
+    // rect, both relative to the snapshot's outer origin.
+    let gpu_border = state
+        .views
+        .iter()
+        .flat_map(|view| view.clients.iter())
+        .find(|client| client.window == animation.window)
+        .and_then(|client| {
+            let focused = state.focused.as_ref() == Some(&animation.window);
+            // Rect variant: restore flights have no live frame to read.
+            let spec = crate::decor::gpu_border_spec_rect(
+                &state.settings,
+                client,
+                focused,
+                bar_data.is_some(),
+            )?;
+            let (outer, content) = client_facts.as_ref().and_then(|(_, frame, _, _)| *frame)?;
+            let dst_logical = if spec.include_titlebar {
+                Rectangle::new((0, 0).into(), outer.size)
+            } else {
+                Rectangle::new(
+                    (content.loc.x - outer.loc.x, content.loc.y - outer.loc.y).into(),
+                    content.size,
+                )
+            };
+            let dst = Rectangle::<i32, Physical>::new(
+                (phys(dst_logical.loc.x), phys(dst_logical.loc.y)).into(),
+                (phys(dst_logical.size.w), phys(dst_logical.size.h)).into(),
+            );
+            Some((spec, dst))
+        });
 
     let mut framebuffer = renderer
         .bind(&mut texture)
@@ -698,7 +735,12 @@ fn capture_window(
             )
             .context("drawing the titlebar into the genie snapshot")?;
     }
-    if let Some(element) = &border_elem {
+    if let Some((spec, dst)) = &gpu_border {
+        if let Err(err) = crate::scene::draw_gpu_border(&mut frame, spec, *dst, scale.x, live_alpha)
+        {
+            tracing::warn!("genie bake gpu border draw failed; skipping border: {err:#}");
+        }
+    } else if let Some(element) = &border_elem {
         let geometry = element.geometry(scale);
         element
             .draw(
@@ -786,8 +828,10 @@ fn capture_window(
     Ok(masked)
 }
 
-fn wait_frame(renderer: &mut NativeRenderer, sync: &smithay::backend::renderer::sync::SyncPoint) {
-    let deadline = Instant::now() + Duration::from_millis(12);
+fn wait_frame(
+    _renderer: &mut NativeRenderer,
+    _sync: &smithay::backend::renderer::sync::SyncPoint,
+) {
 }
 
 /// Draws the active genie animation, if any.

@@ -9,7 +9,10 @@
 use glint::ShadowMask;
 use glint::style::{CornerRadius, ShadowStyle};
 
-use crate::titlebar::{rounded_offset_row_span, span_pixel_window};
+use glint::titlebar::{
+    border_ring_coverage, gradient_direction, gradient_sample, premultiply_rgb,
+    rounded_offset_row_span, span_pixel_window,
+};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::utils::{Buffer, Logical, Point, Rectangle, Size, Transform};
@@ -320,119 +323,7 @@ pub fn effective_light(settings: &Settings, client: &ClientEntry) -> (i32, f32, 
 }
 
 fn premultiplied(color: [f32; 3], alpha: f32) -> [u8; 4] {
-    let alpha = alpha.clamp(0.0, 1.0);
-    [
-        (color[0].clamp(0.0, 1.0) * alpha * 255.0).round() as u8,
-        (color[1].clamp(0.0, 1.0) * alpha * 255.0).round() as u8,
-        (color[2].clamp(0.0, 1.0) * alpha * 255.0).round() as u8,
-        (alpha * 255.0).round() as u8,
-    ]
-}
-
-/// Border soft-edge filter, identical to glint's `Mask::border`:
-/// smoothstep over a 1.5px ramp around the signed distance.
-#[inline(always)]
-fn border_soft(distance: f32) -> f32 {
-    let t = (0.5 - distance / 1.5).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// Rounded-rect SDF with per-corner radii `[tl, tr, br, bl]`, fitted by
-/// the caller. The sqrt is only needed in the corner squares; elsewhere
-/// the distance reduces to one axis (same value, no libm call).
-#[inline(always)]
-fn border_sdf(x: f32, y: f32, width: f32, height: f32, radii: [f32; 4]) -> f32 {
-    if width <= 0.0 || height <= 0.0 {
-        return f32::INFINITY;
-    }
-    let cx = width * 0.5;
-    let cy = height * 0.5;
-    let r = if x < cx {
-        if y < cy { radii[0] } else { radii[3] }
-    } else if y < cy {
-        radii[1]
-    } else {
-        radii[2]
-    };
-    let qx = (x - cx).abs() - (cx - r);
-    let qy = (y - cy).abs() - (cy - r);
-    if qx <= 0.0 && qy <= 0.0 {
-        qx.max(qy) - r
-    } else if qx <= 0.0 {
-        qy - r
-    } else if qy <= 0.0 {
-        qx - r
-    } else {
-        (qx * qx + qy * qy).sqrt() - r
-    }
-}
-
-/// Rasterizes a border ring into a zero-filled RGBA buffer of
-/// `width × height` pixels. Coverage is centre-sampled
-/// `soft(outer) − soft(inner)` with glint's 1.5px smoothstep (the
-/// previous path supersampled that same smoothstep 16× inside
-/// `Mask::border` over the whole surface, then converted every pixel).
-/// Only the ring band is evaluated: per row, the dilated outer span
-/// minus the eroded inner span, via the titlebar span helpers.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn border_coverage_at(
-    cx: f32,
-    cy: f32,
-    wf: f32,
-    hf: f32,
-    outer_r: [f32; 4],
-    has_inner: bool,
-    border_width: f32,
-    inner_w: f32,
-    inner_h: f32,
-    inner_r: [f32; 4],
-) -> f32 {
-    let outer = border_soft(border_sdf(cx, cy, wf, hf, outer_r));
-    if outer <= 0.0 {
-        return 0.0;
-    }
-    if has_inner {
-        let inner = border_soft(border_sdf(
-            cx - border_width,
-            cy - border_width,
-            inner_w,
-            inner_h,
-            inner_r,
-        ));
-        (outer - inner).clamp(0.0, 1.0)
-    } else {
-        outer
-    }
-}
-
-#[inline(always)]
-fn border_sample(
-    x: f32,
-    y: f32,
-    wf: f32,
-    hf: f32,
-    grad_dir: Option<(f32, f32, f32)>,
-    gradient: &[[f32; 3]],
-    color: [f32; 3],
-) -> [f32; 3] {
-    match grad_dir {
-        Some((dx, dy, extent)) => {
-            let t = (((x - wf * 0.5) * dx + (y - hf * 0.5) * dy) / (extent * 2.0) + 0.5)
-                .clamp(0.0, 1.0);
-            let position = t * (gradient.len() - 1) as f32;
-            let index = (position.floor() as usize).min(gradient.len() - 2);
-            let fraction = position - index as f32;
-            let from = gradient[index];
-            let to = gradient[index + 1];
-            [
-                from[0] + (to[0] - from[0]) * fraction,
-                from[1] + (to[1] - from[1]) * fraction,
-                from[2] + (to[2] - from[2]) * fraction,
-            ]
-        }
-        None => gradient.first().copied().unwrap_or(color),
-    }
+    premultiply_rgb(color, alpha)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -496,13 +387,7 @@ fn build_border_pixels(
     };
     // Gradient direction/extent hoisted out of the pixel loop (the old
     // conversion recomputed sin/cos per ink pixel via `gradient_color`).
-    let grad_dir = if gradient.len() >= 2 {
-        let (sin, cos) = angle.to_radians().sin_cos();
-        let extent = (wf * 0.5 * cos.abs() + hf * 0.5 * sin.abs()).max(0.0001);
-        Some((cos, -sin, extent))
-    } else {
-        None
-    };
+    let grad_dir = gradient_direction(wf, hf, angle, gradient.len());
     // (Sampling/coverage are `#[inline(always)]` fns below: closures
     // are not inlined in unoptimised builds.)
     let spans_ok = outer_r.iter().all(|v| v.is_finite())
@@ -514,7 +399,7 @@ fn build_border_pixels(
         // the inner hole (soft(inner) == 1 there ⇒ coverage 0). Hole
         // boundary pixels stay in the segments, so span rounding
         // errors degrade to exact per-pixel coverage, never holes.
-        let mut segments: [(i32, i32); 2];
+        let segments: [(i32, i32); 2];
         if spans_ok {
             match rounded_offset_row_span(cy, wf, hf, outer_r, 0.75) {
                 Some((olo, ohi)) if ohi >= olo => {
@@ -546,7 +431,7 @@ fn build_border_pixels(
             }
             for px in seg_lo..=seg_hi {
                 let cx = px as f32 + 0.5;
-                let coverage = border_coverage_at(
+                let coverage = border_ring_coverage(
                     cx,
                     cy,
                     wf,
@@ -561,7 +446,7 @@ fn build_border_pixels(
                 if coverage <= 0.0 {
                     continue;
                 }
-                let sampled = border_sample(cx, cy, wf, hf, grad_dir, gradient, color);
+                let sampled = gradient_sample(cx, cy, wf, hf, grad_dir, gradient, color);
                 let index = py as usize * stride + px as usize * 4;
                 pixels[index..index + 4]
                     .copy_from_slice(&premultiplied(sampled, coverage * opacity));
@@ -736,6 +621,7 @@ fn shadow_canvas_dims(w: i32, h: i32, scale: i32) -> (u32, u32) {
 /// path subtracts bar ∪ visible-content exactly).
 #[derive(Clone, Debug)]
 pub struct GpuShadowSpec {
+    #[allow(dead_code)]
     pub sil: Rectangle<i32, Logical>,
     pub attached: bool,
     pub radii: [f32; 4],
@@ -918,6 +804,21 @@ pub fn gpu_border_spec(
     focused: bool,
 ) -> Option<GpuBorderSpec> {
     let frame = client.frame.as_ref()?;
+    gpu_border_spec_rect(settings, client, focused, frame.bar.is_some())
+}
+
+/// GPU border spec for a frame-free bake (genie flights, closing
+/// ghosts), where the client's live frame may be absent (e.g.
+/// minimized clients have `frame == None`). `bar_present` replaces
+/// the live-frame bar check: pass whether the bake draws a titlebar.
+/// Everything else mirrors [`gpu_border_spec`].
+#[must_use]
+pub fn gpu_border_spec_rect(
+    settings: &Settings,
+    client: &ClientEntry,
+    focused: bool,
+    bar_present: bool,
+) -> Option<GpuBorderSpec> {
     if client.game_mode_active() || client.fullscreen || client.fake_fullscreen {
         return None;
     }
@@ -1009,7 +910,7 @@ pub fn gpu_border_spec(
         [only] => (*only, *only),
         [first, last, ..] => (*first, *last),
     };
-    let titlebar_visible = client.titlebar_visible && frame.bar.is_some();
+    let titlebar_visible = client.titlebar_visible && bar_present;
     let r = radius.max(0) as f32;
     // Border rect follows the silhouette it wraps: with an attached
     // bar its top corners are the bar's bottom (junction) radius,
@@ -1385,6 +1286,7 @@ pub fn border_for<'a>(
 /// The angle follows Hyprland's convention: 0 degrees runs left-to-right and
 /// 90 degrees runs bottom-to-top. Stops are evenly distributed.
 #[must_use]
+#[allow(dead_code)] // Kept for callers that need a single sampled gradient color.
 pub fn gradient_color(
     x: f32,
     y: f32,
@@ -1399,26 +1301,10 @@ pub fn gradient_color(
     if colors.len() == 1 || width <= 0.0 || height <= 0.0 {
         return colors[0];
     }
-    let angle = angle.to_radians();
-    let (sin, cos) = angle.sin_cos();
-    // Screen coordinates grow downwards, so a positive angle rotates
-    // counter-clockwise on screen.
-    let dx = cos;
-    let dy = -sin;
-    let centre_x = width * 0.5;
-    let centre_y = height * 0.5;
-    let extent = (width * 0.5 * dx.abs() + height * 0.5 * dy.abs()).max(0.0001);
-    let t = (((x - centre_x) * dx + (y - centre_y) * dy) / (extent * 2.0) + 0.5).clamp(0.0, 1.0);
-    let position = t * (colors.len() - 1) as f32;
-    let index = (position.floor() as usize).min(colors.len() - 2);
-    let fraction = position - index as f32;
-    let from = colors[index];
-    let to = colors[index + 1];
-    [
-        from[0] + (to[0] - from[0]) * fraction,
-        from[1] + (to[1] - from[1]) * fraction,
-        from[2] + (to[2] - from[2]) * fraction,
-    ]
+    // Shared sampler; the guards above preserve this function's
+    // empty/singleton contract on top of it.
+    let dir = gradient_direction(width, height, angle, colors.len());
+    gradient_sample(x, y, width, height, dir, colors, colors[0])
 }
 
 #[cfg(test)]
