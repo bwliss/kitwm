@@ -83,6 +83,7 @@ pub const FAST_DECEL: [f32; 4] = [0.05, 0.7, 0.1, 1.0];
 /// Hyprland's built-in `default` bezier.
 pub const CURVE_DEFAULT: [f32; 4] = [0.25, 0.1, 0.25, 1.0];
 /// Identity curve.
+#[allow(dead_code)] // Reserved for config curves exposed by the animation API.
 pub const CURVE_LINEAR: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 /// Springs follow the damped harmonic oscillator
@@ -336,6 +337,7 @@ impl CurveKind {
 /// Looks up a named curve from the user's config plus Hyprland's
 /// built-ins. Spring names may carry Hyprland's `spring:` prefix.
 #[must_use]
+#[allow(dead_code)] // Kept for named animation-curve configuration.
 pub fn named_curve(name: &str) -> Option<CurveKind> {
     let spring_name = name.strip_prefix("spring:").unwrap_or(name);
     match spring_name {
@@ -1084,6 +1086,7 @@ impl<T: AnimValue> AnimatedVar<T> {
     }
 
     /// Freezes the variable at its current value as the new goal.
+    #[allow(dead_code)]
     pub fn cancel(&mut self) {
         let current = self.current;
         self.warp(current);
@@ -1185,12 +1188,14 @@ impl<T: AnimValue> AnimatedVar<T> {
 
     /// Segment start value.
     #[must_use]
+    #[allow(dead_code)]
     pub fn from(&self) -> T {
         self.from
     }
 
     /// Velocity at the last tick (springs only).
     #[must_use]
+    #[allow(dead_code)]
     pub fn velocity(&self) -> T {
         self.velocity
     }

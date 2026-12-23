@@ -55,14 +55,12 @@ impl XwmHandler for Kitwm {
         // Match the existing space element by X11 window id: each
         // Window::new_x11_window call allocates a fresh Window identity.
         let existing = self.x11_window_for_id(x11_id);
-        let window = if let Some(window) = existing {
+        if let Some(window) = existing {
             self.space.relocate_element(&window, location);
-            window
         } else {
             let window = Window::new_x11_window(surface.clone());
             self.space.map_element(window.clone(), location, false);
-            window
-        };
+        }
         self.assign_or_workspace(&surface);
         // Apply recorded X11 stacking constraints; the whole OR band is
         // raised above managed clients in X11 order.

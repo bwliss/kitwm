@@ -54,6 +54,7 @@ fn search_theme_dir(theme_dir: &Path, name: &str) -> Option<PathBuf> {
     try_icon_file(theme_dir, name)
 }
 
+#[allow(dead_code)] // Retained for icon-theme lookup roots not used by the active resolver.
 fn search_icon_root(root: &Path, name: &str, preferred: &[String]) -> Option<PathBuf> {
     if let Some(hit) = try_icon_file(root, name) {
         return Some(hit);

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use smithay::{
     output::Output,
     reexports::wayland_server::{
-        Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+        Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New,
         backend::GlobalId,
         protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
     },
@@ -20,6 +20,7 @@ use smithay::{
     wayland::{Dispatch2, GlobalDispatch2},
 };
 
+#[allow(unused_imports)]
 pub mod focus_gen {
     use wayland_server;
     #[allow(
@@ -42,6 +43,7 @@ pub mod focus_gen {
     }
 }
 
+#[allow(unused_imports)]
 pub mod export_gen {
     pub use super::foreign_gen::server::zwlr_foreign_toplevel_handle_v1;
     use wayland_server;
@@ -67,6 +69,7 @@ pub mod export_gen {
     }
 }
 
+#[allow(unused_imports)]
 pub mod foreign_gen {
     use wayland_server;
     #[allow(
@@ -266,7 +269,6 @@ where
                 state.focus_grabs().push(inner);
             }
             focus_gen::server::hyprland_focus_grab_manager_v1::Request::Destroy => {}
-            _ => unreachable!(),
         }
     }
 }
@@ -299,7 +301,6 @@ where
                 let inner = self.inner.clone();
                 state.grab_destroyed(&inner);
             }
-            _ => unreachable!(),
         }
     }
 }
@@ -420,7 +421,6 @@ where
                 frame.failed();
             }
             export_gen::server::hyprland_toplevel_export_manager_v1::Request::Destroy => {}
-            _ => unreachable!(),
         }
     }
 }
@@ -457,7 +457,6 @@ where
                 _ => frame.failed(),
             },
             export_gen::server::hyprland_toplevel_export_frame_v1::Request::Destroy => {}
-            _ => unreachable!(),
         }
     }
 }
@@ -535,7 +534,6 @@ where
     ) {
         match request {
             foreign_gen::server::zwlr_foreign_toplevel_manager_v1::Request::Stop => {}
-            _ => unreachable!(),
         }
     }
 }
@@ -565,7 +563,6 @@ where
             Request::Close => Some(WlrHandleRequest::Close),
             Request::SetRectangle { .. } => None,
             Request::Destroy => None,
-            _ => unreachable!(),
         };
         if let Some(request) = mapped {
             state.wlr_handle_request(self.client_id, request);

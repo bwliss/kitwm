@@ -242,6 +242,7 @@ pub struct WindowFramePlan {
     pub border_rect: Option<PhysicalRect>,
 }
 
+#[allow(dead_code)] // Helpers are retained for the planned shared draw path.
 impl WindowFramePlan {
     /// Whether the content draws stretched (squished) onto the clip.
     #[must_use]
@@ -425,6 +426,7 @@ pub fn transform_rect_logical(
 /// The outer centre is preserved, so the scaled content stays centred
 /// on the full window box including the titlebar.
 #[must_use]
+#[allow(dead_code)] // Used by the deferred outer-frame resize transition path.
 pub fn scaled_center_outer(content: LogicalRect, outer: LogicalRect, factor: f64) -> LogicalRect {
     let content = sanitize_logical(content);
     let outer = sanitize_logical(outer);
@@ -727,10 +729,12 @@ pub fn plan_window_frame(input: &FrameInput) -> WindowFramePlan {
 /// Time is injectable via [`FrameClock::at`] for tests;
 /// [`FrameClock::advance`] moves the sample forward monotonically.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Frame-scoped clock API retained for future shared draw paths.
 pub struct FrameClock {
     now: Instant,
 }
 
+#[allow(dead_code)]
 impl FrameClock {
     /// Samples the current time (once per present).
     #[must_use]

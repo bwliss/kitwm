@@ -62,12 +62,14 @@ pub enum NativeMouseButton {
     Middle,
     Forward,
     Back,
+    #[allow(dead_code)]
     Other(u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MouseScrollDelta {
     LineDelta(f32, f32),
+    #[allow(dead_code)]
     PixelDelta(PhysicalPosition<f64>),
 }
 
@@ -375,12 +377,14 @@ impl HostWindow {
         self.redraw_requested.store(true, Ordering::SeqCst);
     }
 
+    #[allow(dead_code)]
     pub fn window_id(&self) -> u32 {
         self.window_id
     }
 
     /// Borrows the SDL window drawable; `pre_present_notify` is not needed
     /// because SDL3 presents directly through the compositor surface.
+    #[allow(dead_code)]
     pub fn present_notify(&self) {}
 
     /// Raw handles for Vulkan surface creation (Wayland, X11/Xlib).
@@ -597,8 +601,8 @@ impl NativeWindowLoop {
                 y,
                 ..
             } if window_id == self.host.window_id => {
-                let position = self.pointer_position(x, y);
-                let size = self.dims();
+                let _position = self.pointer_position(x, y);
+                let _size = self.dims();
                 match sdl_mouse_button(mouse_btn) {
                     Some(button) => self.pending.push(NativeWindowEvent::Input(
                         InputEvent::PointerButton {

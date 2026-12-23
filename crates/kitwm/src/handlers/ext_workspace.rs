@@ -21,7 +21,7 @@ use smithay::{
             },
         },
         wayland_server::{
-            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
+            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, WEnum,
             backend::GlobalId,
             protocol::{wl_output::WlOutput, wl_surface::WlSurface},
         },
@@ -291,6 +291,7 @@ pub use smithay::reexports::wayland_protocols::ext::workspace::v1::server::ext_w
 
 /// State bits for a workspace.
 pub const WS_ACTIVE: u32 = 1;
+#[allow(dead_code)] // Defined by the protocol for future urgency state publication.
 pub const WS_URGENT: u32 = 2;
 pub const WS_HIDDEN: u32 = 4;
 

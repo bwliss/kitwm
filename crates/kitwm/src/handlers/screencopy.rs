@@ -154,7 +154,7 @@ use smithay::reexports::wayland_server::{
     backend::GlobalId,
     protocol::{wl_buffer::WlBuffer, wl_output::WlOutput},
 };
-use smithay::wayland::{Dispatch2, GlobalData, GlobalDispatch2};
+use smithay::wayland::{Dispatch2, GlobalDispatch2};
 
 /// Global user data for the wlr-screencopy manager (local type so the
 /// Dispatch2 impls satisfy the orphan rule).

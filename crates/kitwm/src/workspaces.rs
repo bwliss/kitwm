@@ -421,6 +421,7 @@ pub enum SwipeOutcome {
 /// the full extent. `direction` is aggregate slide direction
 /// (`-1.0` toward lower coordinates, `+1.0` toward higher).
 #[must_use]
+#[allow(dead_code)] // Geometry helper retained for workspace swipe animations.
 pub fn swipe_offsets(progress: f64, extent: f64, direction: f64) -> (f64, f64) {
     let progress = if progress.is_finite() {
         progress.clamp(0.0, 1.0)

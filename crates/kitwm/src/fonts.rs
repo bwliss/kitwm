@@ -89,6 +89,7 @@ pub fn face(family: &str, weight: u16) -> Option<&'static [u8]> {
 }
 
 /// The preferred families in fallback order.
+#[allow(dead_code)] // Public fallback list; currently only read by font tests.
 pub const UI_FAMILIES: &[&str] = &[
     "Google Sans Flex",
     "Plus Jakarta Sans",
@@ -156,6 +157,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)] // Retained assertion helper; it is not a registered test yet.
     fn euclid_alias_uses_jakarta() {
         assert_eq!(face("Euclid Circular A", 400), Some(JAKARTA_REGULAR));
     }
