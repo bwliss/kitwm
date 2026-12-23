@@ -2,6 +2,7 @@ mod compositor;
 mod decoration;
 pub mod ext_workspace;
 pub mod hyprland;
+pub mod window_export;
 mod layer_shell;
 pub mod screencopy;
 mod session_lock;
@@ -230,7 +231,7 @@ use smithay::wayland::{
     dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
     foreign_toplevel_list::{ForeignToplevelListHandler, ForeignToplevelListState},
     fractional_scale::FractionalScaleHandler,
-    idle_inhibit::{IdleInhibitHandler, IdleInhibitManagerState},
+    idle_inhibit::IdleInhibitHandler,
     idle_notify::{IdleNotifierHandler, IdleNotifierState},
     input_method::{InputMethodHandler, PopupSurface},
     keyboard_shortcuts_inhibit::{
@@ -303,6 +304,10 @@ impl XdgActivationHandler for Kitwm {
             .map(|client| client.window.clone());
         if let Some(window) = window {
             let (_, class) = crate::state::window_title(&window);
+            if !self.settings.input.focus_on_activate {
+                tracing::debug!(%class, "ignoring activation request: focus_on_activate is off");
+                return;
+            }
             let requested_exe = token_data
                 .app_id
                 .as_deref()

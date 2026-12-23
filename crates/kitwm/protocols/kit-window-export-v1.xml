@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="kit_window_export_v1">
+  <copyright>
+    SPDX-License-Identifier: MIT
+  </copyright>
+
+  <interface name="kit_window_export_manager_v1" version="1">
+    <description summary="capture framed compositor windows with exact metadata">
+      Exposes unclipped per-window RGBA captures (content, SSD titlebar,
+      borders and corner rounding) without baking compositor blur or shadows,
+      plus exact geometry, corner radii and shadow parameters so clients such
+      as Bwliss can composite live blur through transparent RGBA regions.
+    </description>
+
+    <request name="capture_framed">
+      <arg name="frame" type="new_id" interface="kit_window_export_frame_v1"/>
+      <arg name="handle" type="object" interface="zwlr_foreign_toplevel_handle_v1"/>
+    </request>
+
+    <request name="destroy" type="destructor"/>
+  </interface>
+
+  <interface name="kit_window_export_frame_v1" version="1">
+    <event name="geometry">
+      <arg name="outer_x" type="int"/>
+      <arg name="outer_y" type="int"/>
+      <arg name="outer_w" type="int"/>
+      <arg name="outer_h" type="int"/>
+      <arg name="content_x" type="int"/>
+      <arg name="content_y" type="int"/>
+      <arg name="content_w" type="int"/>
+      <arg name="content_h" type="int"/>
+    </event>
+
+    <event name="radii">
+      <arg name="tl" type="fixed"/>
+      <arg name="tr" type="fixed"/>
+      <arg name="br" type="fixed"/>
+      <arg name="bl" type="fixed"/>
+    </event>
+
+    <event name="shadow">
+      <arg name="enabled" type="uint"/>
+      <arg name="blur" type="fixed"/>
+      <arg name="offset_x" type="fixed"/>
+      <arg name="offset_y" type="fixed"/>
+      <arg name="r" type="uint"/>
+      <arg name="g" type="uint"/>
+      <arg name="b" type="uint"/>
+      <arg name="opacity" type="fixed"/>
+    </event>
+
+    <event name="blur_flags">
+      <arg name="opaque" type="uint"/>
+      <arg name="titlebar_height" type="int"/>
+      <arg name="has_border" type="uint"/>
+    </event>
+
+    <event name="buffer">
+      <arg name="format" type="uint"/>
+      <arg name="width" type="uint"/>
+      <arg name="height" type="uint"/>
+      <arg name="stride" type="uint"/>
+    </event>
+
+    <event name="buffer_done"/>
+
+    <request name="copy">
+      <arg name="buffer" type="object" interface="wl_buffer"/>
+    </request>
+
+    <event name="ready"/>
+    <event name="failed"/>
+
+    <request name="destroy" type="destructor"/>
+  </interface>
+</protocol>
