@@ -17,8 +17,10 @@ anyhow.workspace = true
 bitflags.workspace = true
 calloop.workspace = true
 glint = { path = "../../../libglint", features = ["compositor"] }
+systematics = { path = "../../../libsystematics" }
 fontdb = "0.24"
 fontdue = "0.9"
+ttf-parser = "0.25"
 kit-ipc = { path = "../kit-ipc" }
 kit-layout = { path = "../kit-layout" }
 libc.workspace = true
