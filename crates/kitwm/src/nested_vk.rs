@@ -6,17 +6,16 @@
 
 use anyhow::{Context as _, anyhow, bail};
 use glint::vulkan::{
-    BlurOptions, ColorDescription, NativeBlur, NativeRenderer, PresentResult, VulkanContext,
+    ColorDescription, NativeBlur, NativeRenderer, PresentResult, VulkanContext,
     VulkanRenderer, VulkanSurfaceHandle, VulkanWsi,
 };
 use smithay::{
     backend::{
-        allocator::Fourcc,
-        renderer::{Bind, Frame, ImportMem, Offscreen as _, Renderer, Texture},
+        renderer::{Bind, Frame, Offscreen as _, Renderer, Texture},
     },
     output::Output,
     reexports::calloop::LoopHandle,
-    utils::{Buffer, Physical, Rectangle, Size, Transform},
+    utils::{Physical, Rectangle, Size, Transform},
 };
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
@@ -44,6 +43,15 @@ pub struct VulkanNested {
     // present is pending; presenting it via the awaiting retry
     // finishes that redraw instead of presenting it all over again.
     awaiting_cursor_only: bool,
+    // KIT_CAPTURE_* frame dumping (mirrors drm.rs): compositor-side
+    // PPM captures of presented frames, including the lock screen
+    // (where wlr-screencopy is correctly denied).
+    capture_dir: Option<std::path::PathBuf>,
+    capture_trigger: Option<std::path::PathBuf>,
+    capture_every: u64,
+    capture_limit: u64,
+    capture_index: u64,
+    frame_number: u64,
 }
 
 /// One surface's contribution to a `SceneRevision`: object id,
@@ -239,6 +247,7 @@ fn cursor_path_blocked(state: &Kitwm) -> bool {
         || !state.pending_captures.is_empty()
         || !state.pending_wlr_captures.is_empty()
         || !state.pending_exports.is_empty()
+        || !state.pending_window_exports.is_empty()
         || state.overview.is_some()
         || state.switcher.is_some()
         || state.pending_maximize.is_some()
@@ -318,6 +327,20 @@ impl VulkanNested {
             clean_target: None,
             scene_revision: None,
             awaiting_cursor_only: false,
+            capture_dir: std::env::var_os("KIT_CAPTURE_DIR").map(std::path::PathBuf::from),
+            capture_trigger: std::env::var_os("KIT_CAPTURE_TRIGGER")
+                .map(std::path::PathBuf::from),
+            capture_every: std::env::var("KIT_CAPTURE_EVERY")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(1)
+                .max(1),
+            capture_limit: std::env::var("KIT_CAPTURE_LIMIT")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(240),
+            capture_index: 0,
+            frame_number: 0,
         })
     }
 
@@ -356,6 +379,47 @@ impl VulkanNested {
     /// not change, and firing them would advance client animations
     /// for a cursor move (layer clients still get the paced idle
     /// unstall from the winit timer while they wait).
+    /// Writes a PPM of the just-presented target when frame capture
+    /// is armed (see `KIT_CAPTURE_DIR` in drm.rs). Best-effort: any
+    /// readback failure is logged and skipped.
+    fn maybe_capture_presented_frame(&mut self) {
+        use smithay::backend::renderer::ExportMem as _;
+        let Some(dir) = self.capture_dir.clone() else {
+            return;
+        };
+        let active = self.capture_trigger.as_ref().is_none_or(|t| t.exists());
+        if active
+            && self.capture_index < self.capture_limit
+            && self.frame_number % self.capture_every == 0
+        {
+            if let Some(target) = self.target.as_ref() {
+                let (width, height) = (target.width, target.height);
+                let region = smithay::utils::Rectangle::from_size(
+                    (width as i32, height as i32).into(),
+                );
+                match self.renderer.copy_texture(
+                    target,
+                    region,
+                    smithay::backend::allocator::Fourcc::Argb8888,
+                ) {
+                    Ok(mapping) => match self.renderer.map_texture(&mapping) {
+                        Ok(pixels) => {
+                            let path = dir.join(format!("frame-{:05}.ppm", self.capture_index));
+                            if let Err(err) = write_capture_ppm(&path, pixels, width, height) {
+                                tracing::warn!(?err, "frame capture failed");
+                            } else {
+                                self.capture_index += 1;
+                            }
+                        }
+                        Err(err) => tracing::warn!(?err, "frame capture map failed"),
+                    },
+                    Err(err) => tracing::warn!(?err, "frame capture copy failed"),
+                }
+            }
+        }
+        self.frame_number += 1;
+    }
+
     fn present_cursor_only(
         &mut self,
         window: &HostWindow,
@@ -444,6 +508,7 @@ impl VulkanNested {
             let callbacks_due = matches!(presented, PresentResult::Presented);
             match presented {
                 PresentResult::Presented => {
+                    self.maybe_capture_presented_frame();
                     self.awaiting_present = false;
                     self.pace_log(state);
                     state.confirm_lock();
@@ -502,6 +567,7 @@ impl VulkanNested {
                     .context("presenting the queued Vulkan frame")?
                 {
                     PresentResult::Presented => {
+                        self.maybe_capture_presented_frame();
                         self.awaiting_present = false;
                         self.pace_log(state);
                         state.present_feedback(_output);
@@ -613,7 +679,7 @@ impl VulkanNested {
             ColorDescription::srgb()
         };
         let _color = self.renderer.output_color_scope(Some(color));
-        let (mut layers_ms, mut windows_ms, mut chrome_ms) = (0u128, 0u128, 0u128);
+        let (layers_ms, windows_ms, chrome_ms): (u128, u128, u128);
         {
             let xray = state.settings.effects.blur_xray;
             let layer_blur = state.settings.effects.blur_layers;
@@ -633,8 +699,8 @@ impl VulkanNested {
             // desktop background (the shell draws its wallpaper as a
             // Background layer). Xray blur sources a snapshot of
             // this target taken after the bands below its consumer.
-            let sync = frame.finish()?;
-            let mut attempts = 0;
+            let _sync = frame.finish()?;
+            let _attempts = 0;
             crate::scene::draw_layers(
                 &mut self.renderer,
                 target,
@@ -788,6 +854,7 @@ impl VulkanNested {
             crate::cursor::draw_cursor(&mut self.renderer, target, state, scale)?;
             state.fulfill_captures(&mut self.renderer, target);
             state.fulfill_exports(&mut self.renderer, target);
+            state.fulfill_window_exports(&mut self.renderer, target);
         }
 
         let scene_elapsed = frame_start.elapsed();
@@ -816,6 +883,7 @@ impl VulkanNested {
         let callbacks_due = matches!(presented, PresentResult::Presented);
         match presented {
             PresentResult::Presented => {
+                self.maybe_capture_presented_frame();
                 self.awaiting_present = false;
                 self.pace_log(state);
                 state.present_feedback(_output);
@@ -894,4 +962,22 @@ fn surface_handle(window: &HostWindow) -> anyhow::Result<VulkanSurfaceHandle> {
             bail!("unsupported window system for Vulkan: window {window:?}, display {display:?}")
         }
     }
+}
+
+/// Writes one captured frame as binary PPM (ARGB readback is
+/// B,G,R,A on disk; emitted as R,G,B like drm.rs).
+fn write_capture_ppm(
+    path: &std::path::Path,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut body = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for pixel in pixels.chunks_exact(4) {
+        body.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+    }
+    let mut file = std::fs::File::create(path)?;
+    write!(file, "P6\n{width} {height}\n255\n")?;
+    file.write_all(&body)
 }
