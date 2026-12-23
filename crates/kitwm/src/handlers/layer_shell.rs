@@ -10,13 +10,20 @@ use smithay::{
     wayland::{
         compositor::with_states,
         shell::wlr_layer::{
-            Layer, LayerSurface as WlrLayerSurface, LayerSurfaceConfigure, LayerSurfaceData,
-            WlrLayerShellHandler, WlrLayerShellState,
+            KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceConfigure,
+            LayerSurfaceData, WlrLayerShellHandler, WlrLayerShellState,
         },
     },
 };
 
 use crate::Kitwm;
+
+fn first_exclusive_layer<T>(
+    layers: impl IntoIterator<Item = T>,
+    is_exclusive: impl Fn(&T) -> bool,
+) -> Option<T> {
+    layers.into_iter().find(is_exclusive)
+}
 
 /// Sends the initial configure for a layer surface after its first commit.
 ///
@@ -118,24 +125,61 @@ impl WlrLayerShellHandler for Kitwm {
             map.unmap_layer(&layer);
             map.arrange();
         }
-        // Restore keyboard focus to the focused window if the dead
-        // surface held it (closed overlay).
+        // Restore focus to the highest remaining exclusive layer surface
+        // before falling back to the focused client. A screenshot overlay
+        // can be closed over an open launcher or notification centre; those
+        // surfaces remain mapped and must regain keyboard input.
         {
             use smithay::wayland::seat::WaylandFocus as _;
             let gone = surface.wl_surface().clone();
-            if let Some(keyboard) = self.seat.get_keyboard()
-                && keyboard.current_focus().as_ref() == Some(&gone)
-            {
-                let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-                let target = self
-                    .focused
-                    .as_ref()
-                    .and_then(|w| w.wl_surface().map(|s| s.into_owned()));
-                keyboard.set_focus(self, target, serial);
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                if keyboard.current_focus().as_ref() == Some(&gone) {
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    let mut layer_focus = None;
+                    'outputs: for output in self.space.outputs() {
+                        let map = layer_map_for_output(output);
+                        for band in [Layer::Overlay, Layer::Top, Layer::Bottom, Layer::Background] {
+                            if let Some(layer) =
+                                first_exclusive_layer(map.layers_on(band).rev(), |layer| {
+                                    self.layer_keyboard_interactivity(layer.wl_surface())
+                                        == Some(KeyboardInteractivity::Exclusive)
+                                })
+                            {
+                                layer_focus = Some(layer.wl_surface().clone());
+                                break 'outputs;
+                            }
+                        }
+                    }
+                    let target = layer_focus.or_else(|| {
+                        self.focused
+                            .as_ref()
+                            .and_then(|w| w.wl_surface().map(|s| s.into_owned()))
+                    });
+                    keyboard.set_focus(self, target, serial);
+                }
             }
         }
         if Kitwm::zdebug() {
             tracing::debug!(zorder = %self.layer_dump(), "after layer_destroyed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_exclusive_layer;
+
+    #[test]
+    fn focus_restore_chooses_the_topmost_exclusive_layer() {
+        let stack = [(1, false), (2, true), (3, true), (4, false)];
+        let restored = first_exclusive_layer(stack, |(_, exclusive)| *exclusive);
+        assert_eq!(restored, Some((2, true)));
+    }
+
+    #[test]
+    fn focus_restore_falls_back_when_no_layer_is_exclusive() {
+        let stack = [(1, false), (2, false)];
+        let restored = first_exclusive_layer(stack, |(_, exclusive)| *exclusive);
+        assert_eq!(restored, None);
     }
 }
