@@ -1042,7 +1042,12 @@ impl Kitwm {
                                 {
                                     let release_bindings =
                                         state.settings.bindrs.clone();
-                                    for binding in &release_bindings {
+                                    // Last definition wins, matching press
+                                    // binding lookup (`Keymap::lookup`):
+                                    // later config files (the trailing
+                                    // Bwliss overrides block) can override
+                                    // an earlier tap-Super binding.
+                                    for binding in release_bindings.iter().rev() {
                                         let want_super = binding
                                             .mods
                                             .iter()
