@@ -3406,6 +3406,13 @@ impl Kitwm {
     /// The interpreter talks back through the normal IPC socket, so the
     /// configuration path is identical for startup, reload and a user running
     /// `python3 ~/.config/kit/config.py` by hand.
+    pub fn stop_python_config(&mut self) {
+        if let Some(mut child) = self.python_config.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     pub fn start_python_config(&mut self) {
         let Some(path) = self.config_path.clone() else {
             tracing::info!("no Python configuration found; using defaults");

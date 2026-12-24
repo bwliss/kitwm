@@ -753,6 +753,10 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         crate::scene::LAYER_MASK_FRAGMENT,
     );
     let _ = renderer.animation_program(
+        glint::vulkan::ProgramType::Close,
+        crate::scene::POPUP_MASK_FRAGMENT,
+    );
+    let _ = renderer.animation_program(
         glint::vulkan::ProgramType::Resize,
         crate::genie::SHADOW_BLUR_FRAGMENT,
     );
@@ -937,6 +941,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         )
         .map_err(|err| anyhow::anyhow!("inserting the libinput event source: {err:?}"))?;
 
+    let saved_crtc = card.get_crtc(crtc_handle).ok();
     card.set_crtc(
         crtc_handle,
         Some(framebuffers[0]),
@@ -1028,7 +1033,52 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         // calloop 0.13 LoopSignal::stop only affects EventLoop::run;
         // the manual DRM loop must poll the quit flag itself.
         if state.quit_requested {
-            tracing::info!("quit requested; exiting");
+            tracing::info!("quit requested; exiting cleanly");
+            // Drain any in-flight page flip before restoring the CRTC and
+            // destroying scanout framebuffers so hybrid/nvidia-drm drivers
+            // don't leave the VT stuck black.
+            if flip_pending {
+                let _ = wait_flip(&card);
+            }
+            // Close libseat input device fds and release background helpers.
+            libinput_handle.suspend();
+            libinput_devices.clear();
+            state.stop_python_config();
+            state.xwm = None;
+            state.backdrop_cache.clear();
+            state.layer_blur_cache.clear();
+            // Restore the CRTC that was active before kitwm started (or
+            // disable it cleanly) while we still hold DRM master.
+            if session_active.load(std::sync::atomic::Ordering::SeqCst) {
+                let restored = saved_crtc.as_ref().is_some_and(|crtc| {
+                    card.set_crtc(
+                        crtc.handle(),
+                        crtc.framebuffer(),
+                        crtc.position(),
+                        &[connector_handle],
+                        crtc.mode(),
+                    )
+                    .is_ok()
+                });
+                if !restored {
+                    let _ = card.set_crtc(crtc_handle, None, (0, 0), &[], None);
+                }
+            }
+            if let Some(gbm) = gbm_present.take() {
+                for fb in gbm.framebuffers {
+                    let _ = card.destroy_framebuffer(fb);
+                }
+            }
+            for fb in framebuffers {
+                let _ = card.destroy_framebuffer(fb);
+            }
+            if let Some(sock) = state.ipc_path() {
+                let _ = std::fs::remove_file(sock);
+            }
+            state.drm_session = None;
+            if direct {
+                let _ = card.release_master_lock();
+            }
             break Ok(());
         }
         let active_now = session_active.load(std::sync::atomic::Ordering::SeqCst);

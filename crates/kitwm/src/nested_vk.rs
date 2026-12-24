@@ -307,6 +307,10 @@ impl VulkanNested {
             crate::scene::LAYER_MASK_FRAGMENT,
         );
         let _ = renderer.animation_program(
+            glint::vulkan::ProgramType::Close,
+            crate::scene::POPUP_MASK_FRAGMENT,
+        );
+        let _ = renderer.animation_program(
             glint::vulkan::ProgramType::Resize,
             crate::genie::SHADOW_BLUR_FRAGMENT,
         );
