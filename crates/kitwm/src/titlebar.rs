@@ -370,7 +370,25 @@ impl Style {
         }
         self.icon_size = self.icon_size.clamp(0, 128);
         self.icon_radius = self.icon_radius.clamp(0, 64);
-        self.font.truncate(256);
+        // Family names arrive from config files and Settings alike:
+        // trim padding (a padded name misses every fontdb query) and
+        // fall back to the bundled default when empty, instead of
+        // letting the query's generic-sans fallback silently swap in
+        // an unrelated face. Truncation must land on a char boundary.
+        self.font = self.font.trim().to_owned();
+        if self.font.is_empty() {
+            self.font = "Google Sans Flex".into();
+        }
+        self.fallback_font = self.fallback_font.trim().to_owned();
+        for name in [&mut self.font, &mut self.fallback_font] {
+            if name.len() > 256 {
+                let mut end = 256;
+                while end > 0 && !name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                name.truncate(end);
+            }
+        }
         for color in [
             &mut self.border_color,
             &mut self.background,
@@ -487,6 +505,17 @@ fn query_face_id(database: &fontdb::Database, family: &str, weight: u16) -> Opti
                 break;
             }
         }
+    }
+    if ids.is_empty() {
+        // The requested family (exact, Variable-stem and prefix scans)
+        // matched nothing: say so before substituting, or a typo'd or
+        // not-yet-installed family silently renders in an unrelated
+        // sans and the titlebar looks like the setting was ignored.
+        tracing::warn!(
+            family,
+            weight,
+            "titlebar font family not found; substituting a system sans"
+        );
     }
     if ids.is_empty() {
         // Distributions ship different default families. Ask for the
@@ -647,18 +676,17 @@ fn supported_font_axes(family: &str, weight: u16) -> Arc<Vec<(String, f32, f32, 
 }
 
 /// Resolves the titlebar font for `style`: a `wght` axis request
-/// (when the face supports it, clamped to its range) overrides
-/// `font_weight` for face selection; every other supported axis is
-/// validated and clamped here but silently dropped by the rasterizer
-/// (fontdue draws the default instance). Unsupported axes — static
-/// fonts included — vanish without a trace.
+/// overrides `font_weight` for face selection — clamped to the
+/// face's own range when it declares the axis, otherwise to
+/// 100..=1000 so static families (bundled instances and system
+/// fonts alike) pick their nearest weight face. Every other
+/// supported axis is validated and clamped here but silently
+/// dropped by the rasterizer (fontdue draws the default instance).
+/// Unsupported non-`wght` axes vanish without a trace.
 pub(crate) fn titlebar_font(style: &Style) -> Option<Arc<Font>> {
     let mut weight = style.font_weight;
     if !style.font_axes.is_empty() {
         let supported = supported_font_axes(&style.font, style.font_weight);
-        // Bundled static instances have no axes, but their weight
-        // buckets still honour a `wght` request via face selection.
-        let bundled = crate::fonts::face(&style.font, style.font_weight).is_some();
         for (tag, value) in &style.font_axes {
             let range = supported
                 .iter()
@@ -670,7 +698,7 @@ pub(crate) fn titlebar_font(style: &Style) -> Option<Arc<Font>> {
                 }
                 // Other supported axes: validated/clamped above,
                 // dropped here (see `Style::font_axes` docs).
-            } else if tag == "wght" && bundled {
+            } else if tag == "wght" {
                 weight = value.clamp(100.0, 1000.0).round() as u16;
             }
         }
@@ -2906,6 +2934,40 @@ mod tests {
         style.font_letter_spacing = 999.0;
         style.sanitize();
         assert_eq!(style.font_letter_spacing, 32.0);
+    }
+
+    #[test]
+    fn sanitize_trims_font_family_and_defaults_empty() {
+        let mut style = Style::default();
+        style.font = "  Inter  ".into();
+        style.fallback_font = "  Roboto Flex ".into();
+        style.sanitize();
+        assert_eq!(style.font, "Inter");
+        assert_eq!(style.fallback_font, "Roboto Flex");
+        // Empty/whitespace falls back to the bundled default instead
+        // of the query's generic-sans substitution.
+        style.font = "   ".into();
+        style.sanitize();
+        assert_eq!(style.font, "Google Sans Flex");
+        // Overlong names truncate on a char boundary (no panic).
+        style.font = "é".repeat(200);
+        style.sanitize();
+        assert!(style.font.len() <= 256);
+        assert!(titlebar_font(&style).is_some());
+    }
+
+    #[test]
+    fn wght_axis_selects_weight_for_system_fonts_too() {
+        // The Settings wght slider must reach system families, not
+        // just bundled buckets: both weights load with real coverage.
+        for wght in [400.0f32, 900.0] {
+            let mut style = Style::default();
+            style.font = "sans-serif".into();
+            style.font_axes = vec![("wght".into(), wght)];
+            let font = titlebar_font(&style).expect("system font at wght");
+            let layout = layout_text(&font, "wev", 15.0);
+            assert!(layout.width > 5.0, "wght {wght} width {}", layout.width);
+        }
     }
 
     #[test]
