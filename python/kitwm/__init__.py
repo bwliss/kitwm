@@ -370,6 +370,7 @@ def blur(
     downsample: bool = True,
     layers: bool = False,
     layer_xray: bool = False,
+    popups: bool = False,
     noise: float = 0.0,
     noise_mono: bool = True,
 ) -> None:
@@ -395,6 +396,7 @@ def blur(
         blur_downsample=bool(downsample),
         blur_layers=bool(layers),
         blur_layer_xray=bool(layer_xray),
+        blur_popups=bool(popups),
         blur_noise=max(0.0, min(1.0, float(noise))),
         blur_noise_mono=bool(noise_mono),
     )

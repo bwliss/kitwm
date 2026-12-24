@@ -4071,61 +4071,63 @@ pub fn draw_windows_local_blur(
         // patch clipped to the popup rects (inset by the shell clients'
         // 24dp card margin) so popup glass blurs what lies below the
         // window instead of showing it sharp through the surface.
-        if let Some((texture, captured, patch_dest)) = patch {
-            let mut union: Option<Rectangle<i32, Physical>> = None;
-            for element in &entry.popup_elements {
-                let g = element.geometry(draw_scale.into());
-                union = Some(match union {
-                    None => g,
-                    Some(u) => {
-                        let loc = (u.loc.x.min(g.loc.x), u.loc.y.min(g.loc.y));
-                        Rectangle::new(
-                            loc.into(),
+        if state.settings.effects.blur_popups {
+            if let Some((texture, captured, patch_dest)) = patch {
+                let mut union: Option<Rectangle<i32, Physical>> = None;
+                for element in &entry.popup_elements {
+                    let g = element.geometry(draw_scale.into());
+                    union = Some(match union {
+                        None => g,
+                        Some(u) => {
+                            let loc = (u.loc.x.min(g.loc.x), u.loc.y.min(g.loc.y));
+                            Rectangle::new(
+                                loc.into(),
+                                (
+                                    (u.loc.x + u.size.w).max(g.loc.x + g.size.w) - loc.0,
+                                    (u.loc.y + u.size.h).max(g.loc.y + g.size.h) - loc.1,
+                                )
+                                    .into(),
+                            )
+                        }
+                    });
+                }
+                if let Some(u) = union {
+                    let m = (24.0 * draw_scale).round() as i32;
+                    let dest = Rectangle::new(
+                        (u.loc.x + m, u.loc.y + m).into(),
+                        ((u.size.w - 2 * m).max(1), (u.size.h - 2 * m).max(1)).into(),
+                    )
+                    .intersection(*patch_dest);
+                    if let Some(dest) = dest {
+                        let origin = if *captured {
+                            (patch_dest.loc.x, patch_dest.loc.y)
+                        } else {
+                            (0, 0)
+                        };
+                        let src = Rectangle::<f64, Buffer>::new(
                             (
-                                (u.loc.x + u.size.w).max(g.loc.x + g.size.w) - loc.0,
-                                (u.loc.y + u.size.h).max(g.loc.y + g.size.h) - loc.1,
+                                f64::from(dest.loc.x - origin.0),
+                                f64::from(dest.loc.y - origin.1),
                             )
                                 .into(),
-                        )
+                            (
+                                f64::from(dest.size.w),
+                                f64::from(dest.size.h),
+                            )
+                                .into(),
+                        );
+                        frame.set_corner_radii([16.0 * draw_scale as f32; 4]);
+                        let _ = frame.render_texture_from_to(
+                            texture,
+                            src,
+                            dest,
+                            full_damage,
+                            &[],
+                            smithay::utils::Transform::Normal,
+                            1.0,
+                        );
+                        frame.set_corner_radii([0.0; 4]);
                     }
-                });
-            }
-            if let Some(u) = union {
-                let m = (24.0 * draw_scale).round() as i32;
-                let dest = Rectangle::new(
-                    (u.loc.x + m, u.loc.y + m).into(),
-                    ((u.size.w - 2 * m).max(1), (u.size.h - 2 * m).max(1)).into(),
-                )
-                .intersection(*patch_dest);
-                if let Some(dest) = dest {
-                    let origin = if *captured {
-                        (patch_dest.loc.x, patch_dest.loc.y)
-                    } else {
-                        (0, 0)
-                    };
-                    let src = Rectangle::<f64, Buffer>::new(
-                        (
-                            f64::from(dest.loc.x - origin.0),
-                            f64::from(dest.loc.y - origin.1),
-                        )
-                            .into(),
-                        (
-                            f64::from(dest.size.w),
-                            f64::from(dest.size.h),
-                        )
-                            .into(),
-                    );
-                    frame.set_corner_radii([16.0 * draw_scale as f32; 4]);
-                    let _ = frame.render_texture_from_to(
-                        texture,
-                        src,
-                        dest,
-                        full_damage,
-                        &[],
-                        smithay::utils::Transform::Normal,
-                        1.0,
-                    );
-                    frame.set_corner_radii([0.0; 4]);
                 }
             }
         }

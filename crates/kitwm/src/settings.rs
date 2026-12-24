@@ -432,6 +432,8 @@ pub struct Input {
     pub numlock_by_default: bool,
     /// Natural scrolling for pointer and touchpad devices.
     pub natural_scroll: bool,
+    /// Reverse horizontal workspace-switching swipe gestures (e.g. 4-finger left/right).
+    pub gesture_reverse: bool,
     /// Swap primary and secondary pointer buttons.
     pub left_handed: bool,
     /// Tap-to-click on touchpads.
@@ -473,6 +475,7 @@ impl Default for Input {
             repeat_delay: 600,
             numlock_by_default: false,
             natural_scroll: false,
+            gesture_reverse: false,
             left_handed: false,
             tap_to_click: false,
             disable_while_typing: false,
@@ -538,6 +541,8 @@ pub struct Effects {
     pub blur_layers: bool,
     /// Layer blur samples only the wallpaper, ignoring windows below.
     pub blur_layer_xray: bool,
+    /// Blur the backdrop behind translucent XDG popups (e.g. context menus).
+    pub blur_popups: bool,
     /// Film grain intensity over blurred backdrops (0 = off, 1 = strong).
     pub blur_noise: f32,
     /// Monochromatic grain (shared across channels) when true.
@@ -572,6 +577,7 @@ impl Default for Effects {
             blur_downsample: true,
             blur_layers: false,
             blur_layer_xray: false,
+            blur_popups: false,
             blur_noise: 0.0,
             blur_noise_mono: true,
         }

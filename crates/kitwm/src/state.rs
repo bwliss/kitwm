@@ -1190,6 +1190,7 @@ impl Kitwm {
                 "downsample": self.settings.effects.blur_downsample,
                 "layers": self.settings.effects.blur_layers,
                 "layer_xray": self.settings.effects.blur_layer_xray,
+                "popups": self.settings.effects.blur_popups,
                 "noise": self.settings.effects.blur_noise,
                 "noise_mono": self.settings.effects.blur_noise_mono,
             }),
@@ -11100,7 +11101,12 @@ impl Kitwm {
                 if dominant < 24.0 || fingers < 2 {
                     return;
                 }
-                let bind = self.gesture_bind_for(fingers, dir);
+                let lookup_dir = if self.settings.input.gesture_reverse && axis_horizontal {
+                    if dir == "left" { "right" } else { "left" }
+                } else {
+                    dir
+                };
+                let bind = self.gesture_bind_for(fingers, lookup_dir);
                 let action = bind.as_ref().map(|b| b.action.clone()).unwrap_or_default();
                 let focused = self.focused.clone();
                 let floating_focused = focused.as_ref().is_some_and(|window| {
@@ -11112,7 +11118,11 @@ impl Kitwm {
                 });
                 match action.as_str() {
                     "workspace" => {
-                        let forward = matches!(dir, "left" | "up");
+                        let forward = if self.settings.input.gesture_reverse && axis_horizontal {
+                            matches!(dir, "right" | "up")
+                        } else {
+                            matches!(dir, "left" | "up")
+                        };
                         if self.gesture_begin_workspace(forward) {
                             let old_tags = self
                                 .workspace_transition
@@ -11278,7 +11288,11 @@ impl Kitwm {
                         }
                         "workspace" => {
                             let forward = if ax.abs() >= ay.abs() {
-                                ax < 0.0
+                                if self.settings.input.gesture_reverse {
+                                    ax > 0.0
+                                } else {
+                                    ax < 0.0
+                                }
                             } else {
                                 ay < 0.0
                             };
