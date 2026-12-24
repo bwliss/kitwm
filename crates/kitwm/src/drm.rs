@@ -662,20 +662,27 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             }
         }
     };
+    let input_needs_suspend = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let input_needs_resume = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _session = session;
     if let Some(notifier) = notifier {
         let active = session_active.clone();
         let modeset = needs_modeset.clone();
+        let suspend_flag = input_needs_suspend.clone();
+        let resume_flag = input_needs_resume.clone();
         event_loop
             .handle()
             .insert_source(notifier, move |event, _, _| match event {
                 SessionEvent::ActivateSession => {
                     active.store(true, std::sync::atomic::Ordering::SeqCst);
                     modeset.store(true, std::sync::atomic::Ordering::SeqCst);
+                    resume_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     tracing::info!("session activated");
                 }
                 SessionEvent::PauseSession => {
                     active.store(false, std::sync::atomic::Ordering::SeqCst);
+                    suspend_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    resume_flag.store(false, std::sync::atomic::Ordering::SeqCst);
                     tracing::info!("session paused (VT switch)");
                 }
             })
@@ -880,47 +887,51 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     // node explicitly.
     let mut libinput_context = smithay::reexports::input::Libinput::new_from_path(interface);
     let flat_accel = std::env::var_os("KIT_FLAT_ACCEL").is_some();
-    // (device, is_touchpad)
-    let mut libinput_devices: Vec<(smithay::reexports::input::Device, bool)> = Vec::new();
-    let mut applied_accel: Option<(bool, f64, f64)> = None;
-    let mut applied_device: Option<(bool, bool, bool, bool)> = None;
-    let mut added = 0usize;
-    if let Ok(entries) = std::fs::read_dir("/dev/input") {
-        let mut paths: Vec<_> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("event"))
-            })
-            .collect();
-        paths.sort();
-        for path in paths {
-            if let Some(mut device) = libinput_context.path_add_device(&path.to_string_lossy()) {
-                if flat_accel {
-                    let _ = device
-                        .config_accel_set_profile(smithay::reexports::input::AccelProfile::Flat);
-                }
-                let is_touchpad = {
-                    use smithay::reexports::input::DeviceCapability;
-                    (device.has_capability(DeviceCapability::Pointer)
-                        && device.has_capability(DeviceCapability::Gesture))
-                        || (device.has_capability(DeviceCapability::Pointer)
-                            && {
+    let add_libinput_devices =
+        |ctx: &mut smithay::reexports::input::Libinput| -> Vec<(smithay::reexports::input::Device, bool)> {
+            let mut devices = Vec::new();
+            let mut paths: Vec<_> = std::fs::read_dir("/dev/input")
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("event"))
+                })
+                .collect();
+            paths.sort();
+            for path in paths {
+                if let Some(mut device) = ctx.path_add_device(&path.to_string_lossy()) {
+                    if flat_accel {
+                        let _ = device.config_accel_set_profile(
+                            smithay::reexports::input::AccelProfile::Flat,
+                        );
+                    }
+                    let is_touchpad = {
+                        use smithay::reexports::input::DeviceCapability;
+                        (device.has_capability(DeviceCapability::Pointer)
+                            && device.has_capability(DeviceCapability::Gesture))
+                            || (device.has_capability(DeviceCapability::Pointer) && {
                                 let name = device.name().to_lowercase();
                                 name.contains("touchpad")
                                     || name.contains("trackpad")
                                     || name.contains("synaptics")
                             })
-                };
-                libinput_devices.push((device, is_touchpad));
-                added += 1;
-                tracing::info!(path = %path.display(), "libinput device added");
+                    };
+                    devices.push((device, is_touchpad));
+                    tracing::info!(path = %path.display(), "libinput device added");
+                }
             }
-        }
-    }
-    tracing::info!(added, "libinput path devices ready");
+            devices
+        };
+    // (device, is_touchpad)
+    let mut libinput_devices = add_libinput_devices(&mut libinput_context);
+    let mut applied_accel: Option<(bool, f64, f64)> = None;
+    let mut applied_device: Option<(bool, bool, bool, bool)> = None;
+    tracing::info!(added = libinput_devices.len(), "libinput path devices ready");
     // Clone shares the context (libinput_ref): the smithay backend only
     // exposes &context, but suspend/resume need &mut to close/reopen the
     // libseat device fds across VT switches and system suspend.
@@ -1005,7 +1016,9 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     }
 
     let mut current = 0usize;
-    let mut session_was_active = session_active.load(std::sync::atomic::Ordering::SeqCst);
+    let mut libinput_suspended = false;
+    let mut input_resume_retry_at: Option<std::time::Instant> = None;
+    let mut input_resume_attempts = 0u32;
     // A page flip has been queued and its completion event not yet
     // consumed. Consumed lazily just before the next flip (below) so
     // the vblank wait overlaps this frame's render/readback instead
@@ -1082,34 +1095,80 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             break Ok(());
         }
         let active_now = session_active.load(std::sync::atomic::Ordering::SeqCst);
-        if active_now != session_was_active {
-            session_was_active = active_now;
-            if active_now {
-                // logind reactivated the session: reopen the input
-                // devices (their libseat fds were closed at pause)
-                // before the next dispatch, and reapply accel config
-                // that libinput resets on resume.
-                if let Err(()) = libinput_handle.resume() {
-                    tracing::warn!("libinput resume failed after session activation");
-                } else {
-                    tracing::info!("libinput resumed after session activation");
-                }
-                applied_accel = None;
-                applied_device = None;
-            } else {
+        let saw_pause = input_needs_suspend.swap(false, std::sync::atomic::Ordering::SeqCst);
+        let saw_activate = input_needs_resume.swap(false, std::sync::atomic::Ordering::SeqCst);
+        // Handle PauseSession even if ActivateSession arrived in the exact
+        // same dispatch batch (common across system suspend/resume): libseat
+        // revoked every fd during the pause, so we must suspend before resume.
+        if saw_pause || (!active_now && !libinput_suspended) {
+            if !libinput_suspended {
                 libinput_handle.suspend();
-                // Releases that happen while suspended never reach us;
-                // drop held-key state so it cannot stick across the pause.
-                state.keys_down.clear();
-                state.kb_modifiers = (false, false, false, false);
-                tracing::info!("libinput suspended on session pause");
+                libinput_suspended = true;
             }
+            state.keys_down.clear();
+            state.kb_modifiers = (false, false, false, false);
+            tracing::info!("libinput suspended on session pause");
         }
         if !active_now {
             // The VT is switched away (or the machine is suspending).
             // Keep dispatching session/IPC events but do not touch the
             // card or input until logind hands them back.
             continue;
+        }
+        let retry_due = input_resume_retry_at.is_some_and(|at| std::time::Instant::now() >= at);
+        if saw_activate || (libinput_suspended && retry_due) {
+            if !libinput_suspended {
+                libinput_handle.suspend();
+                libinput_suspended = true;
+            }
+            match libinput_handle.resume() {
+                Ok(()) => {
+                    // Re-scan /dev/input only if a previous attempt dropped
+                    // stale nodes, otherwise keep the freshly reopened set.
+                    if libinput_devices.is_empty() {
+                        libinput_devices = add_libinput_devices(&mut libinput_handle);
+                    }
+                    libinput_suspended = false;
+                    input_resume_retry_at = None;
+                    input_resume_attempts = 0;
+                    applied_accel = None;
+                    applied_device = None;
+                    tracing::info!(
+                        devices = libinput_devices.len(),
+                        "libinput resumed after session activation"
+                    );
+                }
+                Err(()) => {
+                    input_resume_attempts = input_resume_attempts.saturating_add(1);
+                    tracing::warn!(
+                        attempt = input_resume_attempts,
+                        "libinput resume failed after session activation; will retry"
+                    );
+                    // A device node may have disappeared or re-enumerated
+                    // across suspend, causing libinput_resume() to fail for
+                    // all remaining paths. Clear stale handles and re-add
+                    // every live /dev/input/event* node.
+                    for (dev, _) in libinput_devices.drain(..) {
+                        libinput_handle.path_remove_device(dev);
+                    }
+                    let _ = libinput_handle.resume();
+                    libinput_devices = add_libinput_devices(&mut libinput_handle);
+                    if !libinput_devices.is_empty() {
+                        libinput_suspended = false;
+                        input_resume_retry_at = None;
+                        input_resume_attempts = 0;
+                        applied_accel = None;
+                        applied_device = None;
+                        tracing::info!(
+                            devices = libinput_devices.len(),
+                            "libinput recovered by rescanning /dev/input"
+                        );
+                    } else {
+                        input_resume_retry_at =
+                            Some(std::time::Instant::now() + Duration::from_millis(250));
+                    }
+                }
+            }
         }
         if needs_modeset.swap(false, std::sync::atomic::Ordering::SeqCst) {
             let fb = match &gbm_present {
