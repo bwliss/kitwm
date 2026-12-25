@@ -265,6 +265,10 @@ pub struct Kitwm {
     /// its capacity across frames avoids faulting in a fresh multi-MB
     /// mapping every capture.
     pub capture_scratch: Vec<u8>,
+    /// 1x1 opaque black buffer stretched under the unfocused-window
+    /// dim veil (lazy-initialized on first dim draw).
+    pub dim_overlay_buffer:
+        Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer>,
     /// Last successful present; capture pacing clocks from here.
     pub last_present_at: std::time::Instant,
     /// Last loop-side SHM capture readback enqueue (pacing).
@@ -922,6 +926,7 @@ impl Kitwm {
             pending_captures: Vec::new(),
             pending_shm: None,
             capture_scratch: Vec::new(),
+            dim_overlay_buffer: None,
             last_present_at: std::time::Instant::now(),
             last_capture_readback_at: None,
             guest_content_skip_until: None,
@@ -1968,18 +1973,35 @@ impl Kitwm {
     /// Applies the configured output scale to every output and refreshes
     /// fractional-scale preferences on mapped surfaces.
     pub fn refresh_output_scale(&self) {
-        let scale = match self.settings.appearance.scale {
-            Some(scale) if scale.is_finite() && scale > 0.0 => {
-                smithay::output::Scale::Fractional(scale)
-            }
-            _ => smithay::output::Scale::Integer(1),
-        };
         // Only touch outputs/surfaces when the scale actually
         // changed: re-setting state + poking every surface on
         // EVERY reload (even for unrelated toggles like xray)
         // made clients reconfigure and the desktop flicker.
         let mut changed = false;
         for output in self.space.outputs() {
+            // Snap the requested scale to a *clean* one for this
+            // mode (Hyprland `cleanScale`): logical * scale must be
+            // integral on both axes. A non-clean scale makes every
+            // fractional-aware client's buffer land a pixel or two
+            // off the destination rect the compositor computes from
+            // the exact float, so the whole desktop resamples (and
+            // screenshots of it soften further). Smithay already
+            // quantizes the advertised preferred scale to 1/120
+            // steps; snapping the output scale to the same grid and
+            // to clean logical sizes keeps buffer == destination
+            // exactly, texel for texel.
+            let scale = match self.settings.appearance.scale {
+                Some(requested) if requested.is_finite() && requested > 0.0 => {
+                    let clean = output.current_mode().map_or(requested, |mode| {
+                        f64::from(crate::output_ext::sanitize_scale(
+                            (mode.size.w.max(0) as u32, mode.size.h.max(0) as u32),
+                            requested as f32,
+                        ))
+                    });
+                    smithay::output::Scale::Fractional(clean)
+                }
+                _ => smithay::output::Scale::Integer(1),
+            };
             if (output.current_scale().fractional_scale() - scale.fractional_scale()).abs()
                 > 0.000001
             {
@@ -3760,12 +3782,9 @@ impl Kitwm {
         }
         // Mirror scripted Effects onto the animation-tree leaves.
         {
-            use crate::anim_tree::{AnimStyle, CurveKind, Leaf, LeafConfig};
+            use crate::anim_tree::{AnimStyle, Leaf, LeafConfig};
             let fx = &self.settings.effects;
-            let bez = |c: [f64; 4]| {
-                CurveKind::Bezier([c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32])
-            };
-            let mut set = |leaf: Leaf, ms: u32, curve: CurveKind, style: &str, enabled: bool| {
+            let mut set = |leaf: Leaf, ms: u32, curve: crate::anim_tree::CurveKind, style: &str, enabled: bool| {
                 self.anim.set_leaf_config(LeafConfig {
                     leaf,
                     enabled,
@@ -3774,12 +3793,13 @@ impl Kitwm {
                     style: AnimStyle::parse(style),
                 });
             };
-            set(Leaf::WindowsIn, fx.open_ms.max(fx.fade_in_ms) as u32, bez(fx.open_curve), &format!("popin {}%", (fx.open_zoom * 100.0).round() as i32), fx.open_ms > 0);
-            set(Leaf::WindowsOut, fx.close_ms.max(fx.fade_out_ms) as u32, bez(fx.close_curve), &format!("popin {}%", (fx.close_zoom * 100.0).round() as i32), fx.close_ms > 0);
-            set(Leaf::WindowsMove, fx.move_ms as u32, bez(fx.move_curve), "", fx.move_ms > 0);
-            set(Leaf::FadeIn, fx.fade_in_ms as u32, bez(fx.fade_in_curve), "", fx.fade_in_ms > 0);
-            set(Leaf::FadeOut, fx.fade_out_ms as u32, bez(fx.fade_out_curve), "", fx.fade_out_ms > 0);
-            set(Leaf::Workspaces, self.settings.workspaces.duration as u32, bez(self.settings.workspaces.curve), &self.settings.workspaces.transition.clone(), self.settings.workspaces.duration > 0);
+            set(Leaf::WindowsIn, fx.open_ms.max(fx.fade_in_ms) as u32, fx.open_curve.to_curve_kind(), &format!("popin {}%", (fx.open_zoom * 100.0).round() as i32), fx.open_ms > 0);
+            set(Leaf::WindowsOut, fx.close_ms.max(fx.fade_out_ms) as u32, fx.close_curve.to_curve_kind(), &format!("popin {}%", (fx.close_zoom * 100.0).round() as i32), fx.close_ms > 0);
+            set(Leaf::WindowsMove, fx.move_ms as u32, fx.move_curve.to_curve_kind(), "", fx.move_ms > 0);
+            set(Leaf::FadeIn, fx.fade_in_ms as u32, fx.fade_in_curve.to_curve_kind(), "", fx.fade_in_ms > 0);
+            set(Leaf::FadeOut, fx.fade_out_ms as u32, fx.fade_out_curve.to_curve_kind(), "", fx.fade_out_ms > 0);
+            set(Leaf::FadeDim, fx.dim_in_ms.max(fx.dim_out_ms) as u32, fx.dim_in_curve.to_curve_kind(), "", fx.dim_amount > 0.0);
+            set(Leaf::Workspaces, self.settings.workspaces.duration as u32, self.settings.workspaces.curve.to_curve_kind(), &self.settings.workspaces.transition.clone(), self.settings.workspaces.duration > 0);
         }
         // Blur-affecting settings may have changed (xray, radius,
         // passes, noise, layers): invalidate backdrop caches so the
@@ -3988,6 +4008,9 @@ impl Kitwm {
             fs_bar_slide: 0,
             wlr_handles: Vec::new(),
             last_wlr_state: u32::MAX,
+            dim_from: 0.0,
+            dim_to: 0.0,
+            dim_started: None,
         });
         // Register membership in the workspace-object layer.
         if tags != 0 {
@@ -4669,10 +4692,15 @@ impl Kitwm {
         {
             return true;
         }
-        // Only dmabuf captures still need a present (GPU-to-GPU
-        // copy into the freshly rendered target); SHM captures are
-        // serviced from the retained target between presents.
-        let capture_due = {
+        // Dmabuf captures need a present (GPU-to-GPU copy into the
+        // freshly rendered target), paced to the present interval.
+        // SHM captures are serviced from the retained target, but
+        // servicing only runs inside a render iteration: on a static
+        // desktop (notably the nested backend, whose redraws are
+        // gated on this predicate) a pending SHM capture or an
+        // in-flight SHM readback must also force frames or grim-style
+        // clients hang forever waiting for `ready`.
+        let (capture_due, shm_capture_pending) = {
             use smithay::backend::renderer::{BufferType, buffer_type};
             let dmabuf_pending = self
                 .pending_captures
@@ -4682,12 +4710,25 @@ impl Kitwm {
                     .pending_wlr_captures
                     .iter()
                     .any(|p| matches!(buffer_type(&p.buffer), Some(BufferType::Dma)));
-            dmabuf_pending
-                && now.checked_duration_since(self.last_present_at).unwrap_or_default()
-                    >= self.present_interval
+            let shm_pending = self.pending_shm.is_some()
+                || self
+                    .pending_captures
+                    .iter()
+                    .any(|p| matches!(buffer_type(&p.frame.buffer()), Some(BufferType::Shm)))
+                || self
+                    .pending_wlr_captures
+                    .iter()
+                    .any(|p| matches!(buffer_type(&p.buffer), Some(BufferType::Shm)));
+            (
+                dmabuf_pending
+                    && now.checked_duration_since(self.last_present_at).unwrap_or_default()
+                        >= self.present_interval,
+                shm_pending,
+            )
         };
         if self.needs_redraw
             || capture_due
+            || shm_capture_pending
             || self.backdrop_retry_at.is_some_and(|at| now >= at)
             || !self.pending_exports.is_empty()
             || !self.pending_window_exports.is_empty()
@@ -4709,6 +4750,15 @@ impl Kitwm {
             return true;
         }
         let open_ms = self.settings.effects.open_ms;
+        // Springs ignore the nominal duration: keep presenting until
+        // the spring's own settle estimate has passed.
+        let open_window_ms = self
+            .settings
+            .effects
+            .open_curve
+            .to_curve_kind()
+            .settle_duration(std::time::Duration::from_millis(open_ms))
+            .as_millis();
         self.views
             .iter()
             .flat_map(|view| view.clients.iter())
@@ -4716,6 +4766,7 @@ impl Kitwm {
                 client.fs_bar.is_some()
                     || client.titlebar.hover_animating()
                     || client.maximize_anim.is_some()
+                    || dim_progress(client, &self.settings, now) != client.dim_to
                     || self
                         .anim
                         .get(crate::anim_tree::AnimKey::new(
@@ -4728,13 +4779,12 @@ impl Kitwm {
                         && !client.noanimation
                         && !client.game_mode_active()
                         && (client.first_presented_at.is_none()
-                            || open_start(client).is_some_and(
-                                |t| now
-                                    .checked_duration_since(t)
+                            || open_start(client).is_some_and(|t| {
+                                now.checked_duration_since(t)
                                     .unwrap_or_default()
                                     .as_millis()
-                                    < u128::from(open_ms),
-                            )))
+                                    < open_window_ms
+                            })))
             })
     }
 
@@ -4821,7 +4871,7 @@ impl Kitwm {
                         bar_visible: bar_height > 0,
                         bar_height: self.titlebar_style.reserved(),
                         outer_radii: [0.0; 4],
-                        bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                        bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                         border_width: 0,
                         scale: 1.0,
                     },
@@ -4880,7 +4930,7 @@ impl Kitwm {
                                 bar_visible: bar_height > 0,
                                 bar_height: self.titlebar_style.reserved(),
                                 outer_radii: [0.0; 4],
-                                bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                                bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                                 border_width: 0,
                                 scale: 1.0,
                             },
@@ -4929,7 +4979,7 @@ impl Kitwm {
                                 bar_visible: false,
                                 bar_height: self.titlebar_style.reserved(),
                                 outer_radii: [0.0; 4],
-                                bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                                bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                                 border_width: 0,
                                 scale: 1.0,
                             },
@@ -4991,7 +5041,7 @@ impl Kitwm {
                                 bar_visible: bar_height > 0,
                                 bar_height,
                                 outer_radii: [0.0; 4],
-                                bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                                bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                                 border_width: 0,
                                 scale: 1.0,
                             },
@@ -5334,7 +5384,7 @@ impl Kitwm {
                                 bar_visible: true,
                                 bar_height: bar_h,
                                 outer_radii: [0.0; 4],
-                                bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                                bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                                 border_width: 0,
                                 scale: 1.0,
                             },
@@ -5694,7 +5744,7 @@ impl Kitwm {
                                 bar_visible: true,
                                 bar_height: bar_h,
                                 outer_radii: [0.0; 4],
-                                bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                                bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                                 border_width: 0,
                                 scale: 1.0,
                             },
@@ -6187,7 +6237,7 @@ impl Kitwm {
                 old_tags,
                 new_tags,
                 duration: settings.duration,
-                curve: settings.curve,
+                curve: settings.curve.to_curve_kind(),
                 vertical,
                 extent,
                 direction: if left { -1.0 } else { 1.0 },
@@ -6201,7 +6251,7 @@ impl Kitwm {
                 old_tags,
                 new_tags,
                 duration: settings.duration,
-                curve: settings.curve,
+                curve: settings.curve.to_curve_kind(),
                 vertical,
                 extent,
                 direction: if left { -1.0 } else { 1.0 },
@@ -6308,7 +6358,7 @@ impl Kitwm {
         let expired = match self.workspace_transition.as_mut() {
             Some(transition) => {
                 transition.freeze_progress();
-                transition.time() >= 1.0
+                transition.time() >= 1.0 || transition.settled()
             }
             None => return,
         };
@@ -6415,10 +6465,44 @@ impl Kitwm {
         }
     }
 
+    /// Retargets per-window dim transitions on focus changes.
+    /// Called from `tick_move_animations` (the per-frame `&mut self`
+    /// entry both backends call before draw, including when move
+    /// animations are disabled): a window that gained/lost focus
+    /// starts a new transition from its current eased value, so
+    /// rapid focus flips never snap. Focused windows and game-mode
+    /// windows are never dimmed; `dim_amount = 0` disables dimming
+    /// (any in-flight transition still settles through its easing,
+    /// but the overlay alpha it feeds is zero).
+    pub fn tick_dim_animations(&mut self) {
+        let now = std::time::Instant::now();
+        let focused = self.focused.clone();
+        let settings = &self.settings;
+        for view in &mut self.views {
+            for client in &mut view.clients {
+                let target = if settings.effects.dim_amount <= 0.0
+                    || client.game_mode_active()
+                    || focused.as_ref() == Some(&client.window)
+                {
+                    0.0
+                } else {
+                    1.0
+                };
+                if target != client.dim_to {
+                    let from = dim_progress(client, settings, now);
+                    client.dim_from = from;
+                    client.dim_to = target;
+                    client.dim_started = Some(now);
+                }
+            }
+        }
+    }
+
     pub fn tick_move_animations(&mut self) {
         use crate::anim_tree::{AnimKey, Leaf};
         self.maybe_run_autostart();
         self.begin_windows_in_for_newly_presented();
+        self.tick_dim_animations();
         let now = std::time::Instant::now();
         let leaf = self.anim.config_for(Leaf::WindowsMove);
         if self.settings.effects.move_ms == 0 || leaf.is_instant() {
@@ -6649,7 +6733,7 @@ impl Kitwm {
                                 bar_visible: true,
                                 bar_height: bar_h,
                                 outer_radii: [0.0; 4],
-                                bar_bottom_radius: self.titlebar_style.bottom_radius.max(0) as f32,
+                                bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                                 border_width: 0,
                                 scale: 1.0,
                             },
@@ -8435,7 +8519,7 @@ pub fn open_animation_alpha(
     // `fade` token under the mirror, so `fade_in_alpha` on the
     // default style reduces to the eased progress clamped to
     // [0, 1] (alpha cannot overshoot; scene also clamps products).
-    let (ms, curve) = if settings.effects.fade_in_ms > 0 {
+    let (ms, easing) = if settings.effects.fade_in_ms > 0 {
         (settings.effects.fade_in_ms, settings.effects.fade_in_curve)
     } else {
         (settings.effects.open_ms, settings.effects.open_curve)
@@ -8443,14 +8527,15 @@ pub fn open_animation_alpha(
     if ms == 0 || client.noanimation || client.game_mode_active() {
         return 1.0;
     }
+    let kind = easing.to_curve_kind();
     let Some(started) = open_start(client) else {
         return 1.0;
     };
     let elapsed = now.checked_duration_since(started).unwrap_or_default();
-    if elapsed.as_millis() >= u128::from(ms) {
+    if kind.is_settled_at(elapsed, std::time::Duration::from_millis(ms)) {
         return 1.0;
     }
-    let eased = eased_progress_at(curve, elapsed, ms);
+    let eased = eased_progress_at(kind, elapsed, ms);
     let faded = crate::anim_tree::fade_in_alpha(&crate::anim_tree::AnimStyle::default(), eased);
     let begin = settings.effects.fade_in_begin.clamp(0.0, 1.0);
     (begin + (1.0 - begin) * faded).clamp(0.0, 1.0)
@@ -8476,10 +8561,11 @@ pub fn open_animation_scale(
         return 1.0;
     };
     let elapsed = now.checked_duration_since(started).unwrap_or_default();
-    if elapsed.as_millis() >= u128::from(ms) {
+    let kind = settings.effects.open_curve.to_curve_kind();
+    if kind.is_settled_at(elapsed, std::time::Duration::from_millis(ms)) {
         return 1.0;
     }
-    let eased = eased_progress_at(settings.effects.open_curve, elapsed, ms);
+    let eased = eased_progress_at(kind, elapsed, ms);
     open_scale_at(settings.effects.open_zoom, eased)
 }
 
@@ -8494,13 +8580,11 @@ pub fn open_animation_scale(
 /// `duration_ms`, via `anim_tree::CurveKind::eval_progress` -- the
 /// identical closed-form evaluation `AnimatedVar::tick` performs
 /// each tick, so helper samples and manager ticks agree.
-fn eased_progress_at(curve: [f64; 4], elapsed: std::time::Duration, duration_ms: u64) -> f32 {
-    let curve = crate::anim_tree::CurveKind::Bezier([
-        curve[0] as f32,
-        curve[1] as f32,
-        curve[2] as f32,
-        curve[3] as f32,
-    ]);
+fn eased_progress_at(
+    curve: crate::anim_tree::CurveKind,
+    elapsed: std::time::Duration,
+    duration_ms: u64,
+) -> f32 {
     curve.eval_progress(elapsed, std::time::Duration::from_millis(duration_ms))
 }
 
@@ -8617,15 +8701,50 @@ pub fn maximize_progress(
         return None;
     }
     let elapsed = now.checked_duration_since(anim.started).unwrap_or_default();
-    if elapsed.as_millis() >= u128::from(ms) {
+    let kind = settings.effects.maximize_curve.to_curve_kind();
+    if kind.is_settled_at(elapsed, std::time::Duration::from_millis(ms)) {
         return None;
     }
-    let e = f64::from(eased_progress_at(
-        settings.effects.maximize_curve,
-        elapsed,
-        ms,
-    ));
+    let e = f64::from(eased_progress_at(kind, elapsed, ms));
     Some((e, maximize_rect_at(anim.old_content, anim.new_content, e)))
+}
+
+/// Current dim amount for a client, `0..=1` (1 = fully dimmed),
+/// before multiplying by `effects.dim_amount`. Pure: reads the
+/// stored transition (`dim_from`/`dim_to`/`dim_started`, retargeted
+/// by `tick_dim_animations`) and the live dim easings, so scene
+/// sampling and tick retargeting always agree. Dimming uses the
+/// dim-in easing/duration, undimming the dim-out pair; springs
+/// overshoot is clamped into `[0, 1]` (a black veil cannot go
+/// negative, and alpha above the target would read as a flash).
+#[must_use]
+pub fn dim_progress(
+    client: &crate::view::ClientEntry,
+    settings: &crate::settings::Settings,
+    now: std::time::Instant,
+) -> f32 {
+    let Some(started) = client.dim_started else {
+        return client.dim_to.clamp(0.0, 1.0);
+    };
+    let dimming = client.dim_to > client.dim_from;
+    let (ms, easing) = if dimming {
+        (
+            settings.effects.dim_in_ms,
+            settings.effects.dim_in_curve,
+        )
+    } else {
+        (
+            settings.effects.dim_out_ms,
+            settings.effects.dim_out_curve,
+        )
+    };
+    let kind = easing.to_curve_kind();
+    let elapsed = now.checked_duration_since(started).unwrap_or_default();
+    if kind.is_settled_at(elapsed, std::time::Duration::from_millis(ms)) {
+        return client.dim_to.clamp(0.0, 1.0);
+    }
+    let eased = kind.eval_progress(elapsed, std::time::Duration::from_millis(ms));
+    (client.dim_from + (client.dim_to - client.dim_from) * eased).clamp(0.0, 1.0)
 }
 
 /// Frame-purpose window geometry: the toplevel surface's own rect,
@@ -10146,8 +10265,8 @@ impl Kitwm {
                     outer_margins: (0, 0, 0, 0),
                     scale,
                     outer_radii: [eff_radius.max(0) as f32; 4],
-                    titlebar_radius: self.settings.titlebar.radius.max(0) as f32,
-                    titlebar_bottom_radius: self.settings.titlebar.bottom_radius.max(0) as f32,
+                    titlebar_radius: self.settings.titlebar_effective_radii().0,
+                    titlebar_bottom_radius: self.settings.titlebar_effective_radii().1,
                     alpha: live_alpha,
                     stretch_allowed: false,
                     natural_visual: true,
@@ -10510,8 +10629,8 @@ impl crate::handlers::window_export::WindowExportHandler for Kitwm {
             outer_margins: (0, 0, 0, 0),
             scale,
             outer_radii: [eff_radius.max(0) as f32; 4],
-            titlebar_radius: self.settings.titlebar.radius.max(0) as f32,
-            titlebar_bottom_radius: self.settings.titlebar.bottom_radius.max(0) as f32,
+            titlebar_radius: self.settings.titlebar_effective_radii().0,
+            titlebar_bottom_radius: self.settings.titlebar_effective_radii().1,
             alpha: live_alpha,
             stretch_allowed: false,
             natural_visual: true,
@@ -11372,7 +11491,7 @@ impl Kitwm {
                 old_tags,
                 new_tags,
                 duration: 1000,
-                curve: [0.0, 0.0, 1.0, 1.0],
+                curve: crate::anim_tree::CurveKind::Bezier([0.0, 0.0, 1.0, 1.0]),
                 vertical: false,
                 extent,
                 direction: if forward { -1.0 } else { 1.0 },
@@ -11435,7 +11554,7 @@ mod anim_helper_tests {
     #[test]
     fn eased_progress_overshoots_and_alpha_clamps() {
         // md3_expressive: y2 = 1.12, mid-flight progress exceeds 1.
-        let curve = [0.05, 0.9, 0.1, 1.12];
+        let curve = crate::anim_tree::CurveKind::Bezier([0.05, 0.9, 0.1, 1.12]);
         let mut max = f32::MIN;
         for step in 0..=200 {
             let e = eased_progress_at(curve, Duration::from_millis(step * 280 / 200), 280);

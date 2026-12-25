@@ -1862,6 +1862,38 @@ pub struct Bar {
     last_glyph_always: bool,
 }
 
+/// A copy of the titlebar style with every raster dimension scaled
+/// by `s` (supersampling at fractional output scales). Only the
+/// rasterizer consumes the result; callers keep using the logical
+/// style for layout and hit testing.
+fn scaled_titlebar_style(style: &Style, s: f64) -> Style {
+    let mut scaled = style.clone();
+    let si = |v: i32| (f64::from(v) * s).round() as i32;
+    let sf = |v: f32| v * s as f32;
+    scaled.height = si(scaled.height);
+    scaled.radius = si(scaled.radius);
+    scaled.bottom_radius = si(scaled.bottom_radius);
+    scaled.gap = si(scaled.gap);
+    scaled.padding_x = si(scaled.padding_x);
+    scaled.padding_y = si(scaled.padding_y);
+    scaled.traffic_radius = si(scaled.traffic_radius);
+    scaled.traffic_gap = si(scaled.traffic_gap);
+    scaled.traffic_padding = si(scaled.traffic_padding);
+    scaled.icon_size = si(scaled.icon_size);
+    scaled.icon_radius = si(scaled.icon_radius);
+    scaled.shadow_size = si(scaled.shadow_size);
+    scaled.shadow_blur = sf(scaled.shadow_blur);
+    scaled.font_size = sf(scaled.font_size);
+    scaled.font_letter_spacing = sf(scaled.font_letter_spacing);
+    scaled.border_width = si(scaled.border_width);
+    scaled.outline_width = si(scaled.outline_width);
+    scaled.bottom_outline_width = si(scaled.bottom_outline_width);
+    for button in &mut scaled.buttons {
+        button.radius = si(button.radius);
+    }
+    scaled
+}
+
 impl Bar {
     /// Creates an empty bar for one client.
     #[must_use]
@@ -1925,7 +1957,7 @@ impl Bar {
         })
     }
 
-    /// Rebuilds the texture when its inputs changed.
+    /// Rebuilds the texture when its inputs changed (logical scale).
     pub fn update(
         &mut self,
         style: &Style,
@@ -1936,7 +1968,66 @@ impl Bar {
         style_revision: u64,
         frozen: bool,
     ) {
-        let width = width.clamp(1, 8192);
+        self.update_inner(style, width, title, app_id, focused, style_revision, frozen, 1.0);
+    }
+
+    /// Rebuilds the texture rasterized at `scale`x the logical size
+    /// (fractional output scales): the texture pixels are supersampled
+    /// so title text stays sharp when the element is drawn stretched
+    /// by the output scale, while hit rects, pad, and reported widths
+    /// remain logical. `scale` 1.0 is identical to [`Bar::update`].
+    pub fn update_scaled(
+        &mut self,
+        style: &Style,
+        width: i32,
+        title: &str,
+        app_id: &str,
+        focused: bool,
+        style_revision: u64,
+        frozen: bool,
+        scale: f64,
+    ) {
+        self.update_inner(
+            style,
+            width,
+            title,
+            app_id,
+            focused,
+            style_revision,
+            frozen,
+            scale,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_inner(
+        &mut self,
+        style: &Style,
+        width: i32,
+        title: &str,
+        app_id: &str,
+        focused: bool,
+        style_revision: u64,
+        frozen: bool,
+        scale: f64,
+    ) {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let logical_width = width.clamp(1, 8192);
+        let scaled_style;
+        let (style, width) = if (scale - 1.0).abs() < 1e-6 {
+            (style, width)
+        } else {
+            scaled_style = scaled_titlebar_style(style, scale);
+            (
+                &scaled_style,
+                (f64::from(logical_width) * scale).round() as i32,
+            )
+        };
+        let width = width.clamp(1, (8192.0 * scale) as i32);
         let now = std::time::Instant::now();
         self.last_glyph_always = style.glyph_always;
         for index in 0..3 {
@@ -2769,6 +2860,28 @@ impl Bar {
             memory.copy_from_slice(&pixels);
             Ok::<_, std::convert::Infallible>(vec![Rectangle::from_size(size)])
         });
+        // Supersampled raster: restore the logical-facing fields the
+        // body just wrote in scaled units (hit rects, pad, widths).
+        // The texture itself stays scaled (`texture_size` is the
+        // raster size the draw sites use as the source rect).
+        if (scale - 1.0).abs() >= 1e-6 {
+            self.pad = (f64::from(self.pad) / scale).round() as i32;
+            self.width = logical_width;
+            self.height = ((f64::from(self.height) / scale).round() as i32).clamp(1, 256);
+            self.raster_width = logical_width;
+            for hit in &mut self.buttons {
+                if let Some(rect) = hit {
+                    rect.loc = Point::from((
+                        (f64::from(rect.loc.x) / scale).round() as i32,
+                        (f64::from(rect.loc.y) / scale).round() as i32,
+                    ));
+                    rect.size = Size::from((
+                        ((f64::from(rect.size.w) / scale).round() as i32).max(1),
+                        ((f64::from(rect.size.h) / scale).round() as i32).max(1),
+                    ));
+                }
+            }
+        }
     }
 
     fn hover_animating_at(&self, now: std::time::Instant) -> bool {
@@ -3720,7 +3833,11 @@ mod traffic_light_tests {
             let i = (y * 40 + x) * 4;
             [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
         };
-        let margin = px(5, 1);
+        // (4, 8) is inside the bar (CSS-fitted 13px radius on a 16px
+        // bar) and inside the icon's transparent source margin, two
+        // pixels clear of the tile edge so bilinear sampling cannot
+        // leak tile ink into it.
+        let margin = px(4, 8);
         let bg = px(35, 4);
         // Bilinear edge sampling may leak a couple of alpha LSBs from
         // the tile; the margin must otherwise match the bare bar.
@@ -4254,5 +4371,80 @@ mod bench_tests {
             "traffic glyph (bold x5) avg: {:.4} ms",
             start.elapsed().as_secs_f64() * 1000.0 / n as f64
         );
+    }
+
+    #[test]
+    fn scaled_raster_supersamples_texture_but_keeps_logical_geometry() {
+        let style = Style::default();
+        let mut bar = Bar::new();
+        bar.update_scaled(&style, 400, "Title", "app", true, 1, false, 1.25);
+        let logical = bar.texture_size();
+        // Raster is 1.25x: wider than the logical bar plus pads.
+        assert!(logical.w > 400, "texture {logical:?} should supersample");
+        // Reported geometry stays logical for hit-testing/layout.
+        assert_eq!(bar.raster_width(), 400);
+        assert_eq!(bar.width, 400);
+        assert_eq!(bar.height, style.height);
+        for hit in bar.buttons.iter().flatten() {
+            assert!(
+                hit.loc.x >= 0 && hit.loc.x + hit.size.w <= 400,
+                "hit rect {hit:?} escaped the logical bar"
+            );
+        }
+        // Scale 1.0 path is unchanged.
+        let mut plain = Bar::new();
+        plain.update(&style, 400, "Title", "app", true, 1, false);
+        assert!(plain.texture_size().w < logical.w);
+    }
+
+    #[test]
+    fn bar_radius_above_half_height_keeps_css_arc() {
+        // Regression: a 22px top radius on a 35px bar (4px junction)
+        // used to clamp to 17.5px in the raster while border/shadow
+        // consumers kept 22px, drawing a second offset outline at
+        // the top corners. The raster must now follow the full CSS
+        // arc: top row inset ~17px, smooth monotone approach to the
+        // straight left edge, square bottom-left corner.
+        let (w, h) = (220usize, 35usize);
+        let stride = w * 4;
+        for r in [22.0f32, 30.0] {
+            let mut pixels = vec![0u8; stride * h];
+            fill_rounded(
+                &mut pixels,
+                stride,
+                (0, 0, w as i32, h as i32),
+                w as f32,
+                h as f32,
+                [r, r, 4.0, 4.0],
+                [0.25, 0.27, 0.3, 1.0],
+            );
+            let leftmost: Vec<i32> = (0..h)
+                .map(|y| {
+                    (0..w)
+                        .find(|&x| pixels[y * stride + x * 4 + 3] > 128)
+                        .map(|x| x as i32)
+                        .unwrap_or(-1)
+                })
+                .collect();
+            assert!(
+                leftmost[0] >= 15,
+                "r={r}: top row leftmost {} should follow the unclamped arc",
+                leftmost[0]
+            );
+            // Top arc: monotone approach to the straight edge. The
+            // last 4px are the small bottom arc, allowed to inset.
+            for (y, pair) in leftmost.windows(2).enumerate() {
+                let ok = if y + 1 < h - 4 {
+                    pair[1] <= pair[0] && pair[0] - pair[1] <= 5
+                } else {
+                    (pair[1] - pair[0]).abs() <= 1
+                };
+                assert!(ok, "r={r}: left edge not smooth at row {y}: {leftmost:?}");
+            }
+            assert!(
+                leftmost[h - 1] <= 2 && leftmost[h - 3] <= 1,
+                "r={r}: bottom-left corner must stay near-square: {leftmost:?}"
+            );
+        }
     }
 }

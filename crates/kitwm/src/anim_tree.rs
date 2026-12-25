@@ -332,6 +332,45 @@ impl CurveKind {
     pub const fn is_spring(&self) -> bool {
         matches!(self, Self::Spring(_))
     }
+
+    /// How long this curve takes to finish from rest: the nominal
+    /// duration for beziers; for springs, an analytic settle estimate
+    /// from the decay envelope (`exp(-zeta*omega*t)` reaching 0.1% —
+    /// the same tolerance `spring_segment_scalar` snaps at), capped
+    /// at 10s. Used wherever a wall-clock duration gates completion
+    /// (ghost expiry, frame-needed checks, transition expiry).
+    #[must_use]
+    pub fn settle_duration(&self, nominal: Duration) -> Duration {
+        match self {
+            Self::Bezier(_) => nominal,
+            Self::Spring(params) => {
+                let alpha = f64::from(params.zeta() * params.omega0());
+                if !alpha.is_finite() || alpha <= 0.0 {
+                    return Duration::from_secs(10);
+                }
+                let secs = (1000.0f64).ln() / alpha;
+                if !secs.is_finite() || secs <= 0.0 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs_f64(secs.min(10.0))
+                }
+            }
+        }
+    }
+
+    /// Whether a segment `elapsed` into a nominal `duration` has
+    /// finished: beziers end at the duration; springs end when the
+    /// closed-form step response has snapped to exactly `(1, 0)`.
+    #[must_use]
+    pub fn is_settled_at(&self, elapsed: Duration, duration: Duration) -> bool {
+        match self {
+            Self::Bezier(_) => elapsed >= duration,
+            Self::Spring(params) => {
+                let (value, velocity) = spring_unit(*params, elapsed.as_secs_f32());
+                value == 1.0 && velocity == 0.0
+            }
+        }
+    }
 }
 
 /// Looks up a named curve from the user's config plus Hyprland's
@@ -2055,5 +2094,36 @@ mod tests {
         assert!(manager.get(key).is_none());
         assert!(manager.tick_all(at(base, 1000)).is_empty());
         assert!(manager.is_empty());
+    }
+
+    #[test]
+    fn spring_curve_settle_duration_and_completion() {
+        let spring = CurveKind::Spring(SpringParams::SPRING_REFLOW);
+        let settle = spring.settle_duration(Duration::ZERO);
+        assert!(
+            settle > Duration::from_millis(300) && settle < Duration::from_secs(2),
+            "reflow settle {settle:?}"
+        );
+        assert!(!spring.is_settled_at(Duration::ZERO, Duration::ZERO));
+        assert!(spring.is_settled_at(Duration::from_secs(5), Duration::ZERO));
+        // Beziers settle exactly at the nominal duration.
+        let bezier = CurveKind::Bezier(MD3_DECEL);
+        assert_eq!(
+            bezier.settle_duration(Duration::from_millis(250)),
+            Duration::from_millis(250)
+        );
+        assert!(!bezier.is_settled_at(
+            Duration::from_millis(249),
+            Duration::from_millis(250)
+        ));
+        assert!(bezier.is_settled_at(
+            Duration::from_millis(250),
+            Duration::from_millis(250)
+        ));
+        // The reflow spring overshoots its goal mid-flight.
+        let peak = (0..=100)
+            .map(|i| spring_step(SpringParams::SPRING_REFLOW, i as f32 * 0.01))
+            .fold(f32::MIN, f32::max);
+        assert!(peak > 1.01, "expected overshoot, peak={peak}");
     }
 }

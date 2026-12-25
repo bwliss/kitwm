@@ -25,8 +25,8 @@ pub struct Transition {
     pub started: Instant,
     /// Animation duration.
     pub duration: Duration,
-    /// Bezier control points.
-    pub curve: [f64; 4],
+    /// Easing curve (bezier or spring).
+    pub curve: crate::anim_tree::CurveKind,
     /// Horizontal or vertical slide.
     pub vertical: bool,
     /// Total travel distance in pixels.
@@ -70,8 +70,8 @@ pub struct PendingSwitch {
     pub new_tags: u32,
     /// Duration in milliseconds.
     pub duration: u64,
-    /// Bezier control points.
-    pub curve: [f64; 4],
+    /// Easing curve (bezier or spring).
+    pub curve: crate::anim_tree::CurveKind,
     /// Vertical slide.
     pub vertical: bool,
     /// Total travel distance.
@@ -121,7 +121,18 @@ impl Transition {
 
     /// Snapshots the live eased progress for the coming frame.
     pub fn freeze_progress(&mut self) {
-        self.frame_progress = bezier(self.curve, f64::from(self.time())) as f32;
+        self.frame_progress = self
+            .curve
+            .eval_progress(self.started.elapsed(), self.duration);
+    }
+
+    /// Whether the transition's easing has finished (springs settle
+    /// on their own physics, possibly before/after the nominal
+    /// duration the raw `time()` fraction assumes).
+    #[must_use]
+    pub fn settled(&self) -> bool {
+        self.curve
+            .is_settled_at(self.started.elapsed(), self.duration)
     }
 
     /// Pixel offset for the outgoing workspace.
@@ -514,7 +525,12 @@ mod tests {
             new_tags: 2,
             started: Instant::now(),
             duration: Duration::from_millis(1),
-            curve: [f64::NAN, f64::INFINITY, -1e300, 1e300],
+            curve: crate::anim_tree::CurveKind::Bezier([
+                f64::NAN as f32,
+                f64::INFINITY as f32,
+                -1e30,
+                1e30,
+            ]),
             vertical: false,
             extent: f32::MAX,
             direction: 1.0,
@@ -535,7 +551,7 @@ mod tests {
             new_tags: 2,
             started: Instant::now() - Duration::from_millis(50),
             duration: Duration::from_millis(100),
-            curve: [0.0, 0.0, 1.0, 1.0],
+            curve: crate::anim_tree::CurveKind::Bezier([0.0, 0.0, 1.0, 1.0]),
             vertical: false,
             extent: 100.0,
             direction: 1.0,

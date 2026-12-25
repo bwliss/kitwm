@@ -531,8 +531,38 @@ def genie(**values: Any) -> None:
     target.update(values)
 
 
+def curve(x1: float, y1: float, x2: float, y2: float) -> list[float]:
+    """A CSS cubic-bezier easing for ``*_curve`` animation settings.
+
+    Example: ``kit.effects(open_curve=kit.curve(0.05, 0.9, 0.1, 1.12))``.
+    ``y`` values may leave ``[0, 1]`` for overshoot/anticipation.
+    """
+    return [x1, y1, x2, y2]
+
+
+def spring(stiffness: float, damping: float, mass: float = 1.0) -> dict[str, float]:
+    """A physical spring easing for ``*_curve`` animation settings.
+
+    Example: ``kit.effects(close_curve=kit.spring(190, 21, 1))``.
+    Springs ignore the leaf's millisecond duration — the physics
+    (``mass * x'' + damping * x' + stiffness * (x - goal) = 0``)
+    decides when the motion settles. Damping ratio
+    ``zeta = damping / (2 * sqrt(stiffness * mass))`` below 1
+    overshoots the goal.
+    """
+    return {"stiffness": stiffness, "damping": damping, "mass": mass}
+
+
 def effects(**values: Any) -> None:
-    """Sets effect toggles and timings."""
+    """Sets effect toggles and timings.
+
+    Every ``*_curve`` value accepts a bezier (``kit.curve(...)`` or a
+    plain ``[x1, y1, x2, y2]`` list) or a spring dict
+    (``kit.spring(...)``). Dimming unfocused windows is the black
+    overlay ``dim_amount`` (0..=1) with separate ``dim_in_ms`` /
+    ``dim_out_ms`` ramps and ``dim_in_curve`` / ``dim_out_curve``
+    easings.
+    """
     _section("effects", values)
 
 

@@ -267,6 +267,11 @@ fn cursor_path_blocked(state: &Kitwm) -> bool {
                 || client.titlebar.hover_animating()
                 || client.maximize_anim.is_some()
                 || client.closing_since.is_some()
+                || crate::state::dim_progress(
+                    client,
+                    &state.settings,
+                    std::time::Instant::now(),
+                ) != client.dim_to
                 || (open_ms > 0
                     && !client.noanimation
                     && !client.game_mode_active()

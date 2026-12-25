@@ -785,7 +785,7 @@ fn capture_window(
                     && state.settings.titlebar.attached
             });
         let top = if attached {
-            state.settings.titlebar.radius.max(0)
+            state.settings.titlebar_effective_radii().0 as i32
         } else {
             base
         };

@@ -228,6 +228,13 @@ pub struct ClientEntry {
     pub wlr_handles: Vec<crate::handlers::hyprland::ZwlrForeignToplevelHandleV1>,
     /// Last wlr state bitmask sent (maximized/minimized/activated/fullscreen).
     pub last_wlr_state: u32,
+    /// Dim transition start value (0 = bright, 1 = fully dimmed).
+    pub dim_from: f32,
+    /// Dim transition target value.
+    pub dim_to: f32,
+    /// Dim transition start; `None` means settled at `dim_to`.
+    /// Retargeted by `Kitwm::tick_dim_animations` on focus changes.
+    pub dim_started: Option<std::time::Instant>,
 }
 
 impl ClientEntry {

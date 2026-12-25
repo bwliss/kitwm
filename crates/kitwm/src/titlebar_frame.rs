@@ -96,8 +96,10 @@ mod tests {
         inp.bar_bottom_radius = 4.0;
 
         let attached = plan_titlebar_frame(&inp);
-        // Bar radii fit to the 35px strip: 20 clamps to 17.5.
-        assert_eq!(attached.bar_radii, [10.0, 17.5, 4.0, 4.0]);
+        // Bar radii fit to the 35px strip by the CSS adjacent-sum
+        // rule: [10, 20, 4, 4] sums fit every side (right 20+4 <= 35),
+        // so nothing scales.
+        assert_eq!(attached.bar_radii, [10.0, 20.0, 4.0, 4.0]);
         assert_eq!(attached.content_radii, [4.0, 4.0, 6.0, 3.0]);
         assert_eq!(attached.bar_overlay_radii, [0.0; 4]);
         assert_eq!(attached.border_radii_inset, [8.0, 18.0, 4.0, 1.0]);
@@ -106,15 +108,16 @@ mod tests {
         detached_inp.attached = false;
         let detached = plan_titlebar_frame(&detached_inp);
         assert_eq!(detached.content_radii, [10.0, 20.0, 6.0, 3.0]);
-        // Detached bar texture: top radius on all four corners.
-        assert_eq!(detached.bar_radii, [10.0, 17.5, 10.0, 17.5]);
+        // Detached bar texture: top radius on all four corners; side
+        // pairs sum to 30 <= 35, so CSS fitting leaves them intact.
+        assert_eq!(detached.bar_radii, [10.0, 20.0, 10.0, 20.0]);
 
         let mut hidden_inp = inp;
         hidden_inp.bar_visible = false;
         let hidden = plan_titlebar_frame(&hidden_inp);
         assert_eq!(hidden.content_radii, [10.0, 20.0, 6.0, 3.0]);
         assert_eq!(hidden.bar_radii, [0.0; 4]);
-        assert_eq!(hidden.bar_overlay_radii, [10.0, 17.5, 0.0, 0.0]);
+        assert_eq!(hidden.bar_overlay_radii, [10.0, 20.0, 0.0, 0.0]);
         assert_eq!(hidden.border_radii_inset, [8.0, 18.0, 4.0, 1.0]);
     }
 
@@ -149,11 +152,13 @@ mod tests {
         inp.outer_radii = [1000.0; 4];
         inp.bar_bottom_radius = 100.0;
         let frame = plan_titlebar_frame(&inp);
-        // Outer fitted to 600/2 = 300; bar fitted to its 35px height.
-        assert_eq!(frame.bar_radii[0], 17.5);
-        assert_eq!(frame.bar_radii[2], 17.5);
-        // Content radii fit to the content rect (565/2), not the outer.
-        assert_eq!(frame.content_radii[2], 282.5);
+        // Outer CSS-fits to 300 (pairs 2000 scaled by 600/2000); the
+        // bar radii [300, 300, 100, 100] fit the 35px strip by
+        // 35/400, per-corner, with no half-height cap.
+        assert_eq!(frame.bar_radii[0], 26.25);
+        assert_eq!(frame.bar_radii[2], 8.75);
+        // Content radii fit to the content rect, not the outer.
+        assert_eq!(frame.content_radii[2], 300.0);
         assert_eq!(frame.content_radii[0], 100.0);
     }
 

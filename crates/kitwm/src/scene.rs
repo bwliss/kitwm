@@ -538,6 +538,13 @@ fn refresh_window_chrome(
     let fp = state.settings_fp;
     let settings = &state.settings;
     let style_revision = state.titlebar_revision;
+    // Rasterize chrome at the output's physical scale so fractional
+    // scales don't upscale logical-resolution title text.
+    let chrome_scale = state
+        .space
+        .outputs()
+        .next()
+        .map_or(1.0, |output| output.current_scale().fractional_scale());
     let frozen = false; // decorations track current geometry (Hyprland-style)
     let focused = state.focused.clone();
     let old_workspace = state
@@ -752,7 +759,7 @@ fn refresh_window_chrome(
                     bar_style.shadow = false;
                 }
                 let updated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    client.titlebar.update(
+                    client.titlebar.update_scaled(
                         &bar_style,
                         raster_w,
                         &title,
@@ -760,6 +767,7 @@ fn refresh_window_chrome(
                         is_focused,
                         style_revision,
                         frozen,
+                        chrome_scale,
                     );
                 }));
                 if updated.is_err() {
@@ -1432,6 +1440,8 @@ struct WindowDraw {
     >,
     titlebar: Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>>,
     border: Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>>,
+    /// Dim veil: `(element, outer radii logical, alpha)`.
+    dim: Option<(MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>, [f32; 4], f32)>,
 }
 
 fn draw_element<R>(
@@ -1525,6 +1535,78 @@ where
     let _ = damage;
     let full_dst = [Rectangle::from_size(dst.size)];
     element.draw(frame, element.src(), dst, &full_dst, &[], None)
+}
+
+/// The shared 1x1 opaque-black buffer for dim veils, created on
+/// first use and cached on the state.
+fn dim_buffer(
+    state: &mut Kitwm,
+) -> Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer> {
+    if state.dim_overlay_buffer.is_none() {
+        state.dim_overlay_buffer = Some(
+            smithay::backend::renderer::element::memory::MemoryRenderBuffer::from_slice(
+                &[0, 0, 0, 255],
+                Fourcc::Abgr8888,
+                Size::from((1, 1)),
+                1,
+                smithay::utils::Transform::Normal,
+                None,
+            ),
+        );
+    }
+    state.dim_overlay_buffer.clone()
+}
+
+/// Builds the unfocused-window dim veil element: the shared 1x1
+/// black buffer stretched over `dst` (physical). The veil is drawn
+/// with [`draw_dim_veil`] at the eased dim alpha.
+fn dim_veil_element(
+    renderer: &mut glint::vulkan::NativeRenderer,
+    buffer: &smithay::backend::renderer::element::memory::MemoryRenderBuffer,
+    dst: Rectangle<i32, Physical>,
+    scale: f64,
+) -> Option<MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>> {
+    if dst.size.w <= 0 || dst.size.h <= 0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let logical = Size::from((
+        ((f64::from(dst.size.w) / scale).round() as i32).max(1),
+        ((f64::from(dst.size.h) / scale).round() as i32).max(1),
+    ));
+    MemoryRenderBufferRenderElement::from_buffer(
+        renderer,
+        Point::<f64, Physical>::from((f64::from(dst.loc.x), f64::from(dst.loc.y))),
+        buffer,
+        None,
+        Some(Rectangle::from_size(Size::from((1.0, 1.0)))),
+        Some(logical),
+        Kind::Unspecified,
+    )
+    .ok()
+}
+
+/// Draws a dim veil element: a solid black quad at `alpha`, rounded
+/// by the outer corner radii (logical px). This is a true black
+/// overlay composited over the fully opaque window — not window
+/// transparency — so unfocused content darkens in place (and
+/// backdrop blur behind translucent windows still shows through the
+/// window, dimmed, instead of the window itself going glassy).
+fn draw_dim_veil(
+    frame: &mut glint::vulkan::NativeFrame<'_>,
+    element: &MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>,
+    radii: [f32; 4],
+    alpha: f32,
+    scale: f64,
+    damage: &[Rectangle<i32, Physical>],
+) -> Result<(), glint::vulkan::NativeError> {
+    if alpha <= 0.001 {
+        return Ok(());
+    }
+    frame.set_corner_radii(radii.map(|r| r * scale as f32));
+    frame.set_content_alpha(alpha);
+    let res = draw_element(frame, element, damage, scale, None);
+    frame.set_corner_radii([0.0; 4]);
+    res
 }
 
 /// Content draw via the shader clip rect (Hyprland window box):
@@ -2084,6 +2166,8 @@ pub fn draw_windows(
         radii: [f32; 4],
         content_alpha: f32,
         popup_alpha: f32,
+        dim_alpha: f32,
+        outer_radii: [f32; 4],
         shadow: Option<crate::decor::Decoration>,
         gpu_shadow: Option<crate::decor::GpuShadowSpec>,
         gpu_border: Option<crate::decor::GpuBorderSpec>,
@@ -2146,6 +2230,8 @@ pub fn draw_windows(
                 radii: [0.0; 4],
                 content_alpha: 1.0,
                 popup_alpha: 1.0,
+                dim_alpha: 0.0,
+                outer_radii: [0.0; 4],
                 shadow: None,
                 gpu_shadow: None,
                 gpu_border: None,
@@ -2269,8 +2355,8 @@ pub fn draw_windows(
             outer_margins: (0, 0, 0, 0),
             scale,
             outer_radii: [eff_radius.max(0) as f32; 4],
-            titlebar_radius: settings.titlebar.radius.max(0) as f32,
-            titlebar_bottom_radius: settings.titlebar.bottom_radius.max(0) as f32,
+            titlebar_radius: settings.titlebar_effective_radii().0,
+            titlebar_bottom_radius: settings.titlebar_effective_radii().1,
             alpha: content_alpha
                 * crate::state::open_animation_alpha(client, settings, now)
                 * client.fs_since.map_or(1.0, |since| {
@@ -2292,6 +2378,16 @@ pub fn draw_windows(
             outer_goal: goal_outer,
             radii: plan.content_radii,
             content_alpha: plan.alpha,
+            dim_alpha: (settings.effects.dim_amount
+                * crate::state::dim_progress(client, settings, now)
+                * crate::state::open_animation_alpha(client, settings, now)
+                * client.fs_since.map_or(1.0, |since| {
+                    leaf_fade_factor(state, crate::anim_tree::Leaf::FadeIn, since, now)
+                })
+                * transition_alpha(state.workspace_transition.as_ref(), client.tags)
+                * if client.game_mode_active() { 0.0 } else { 1.0 })
+                .clamp(0.0, 1.0),
+            outer_radii: plan.outer_radii,
             // plan.alpha folded in the mapped opacity; divide it
             // back out so popups stay opaque (see blur path).
             popup_alpha: (plan.alpha / eff_opacity.max(0.001)).clamp(0.0, 1.0),
@@ -2351,6 +2447,7 @@ pub fn draw_windows(
 
     // Override-redirect X11 surfaces always sit above managed windows.
     data.extend(or_data);
+    let dim_buffer = dim_buffer(state);
     let mut draws = Vec::with_capacity(data.len());
     for entry in data {
         let (elements, popup_elements) = safe_window_elements(
@@ -2492,11 +2589,28 @@ pub fn draw_windows(
             };
             (spec.clone(), dst)
         });
+        let dim = if entry.dim_alpha > 0.001 {
+            let dst = phys_rect(
+                transform_rect(
+                    entry.outer_goal,
+                    entry.content,
+                    entry.visual.unwrap_or(entry.content),
+                ),
+                scale,
+            );
+            dim_buffer
+                .as_ref()
+                .and_then(|buffer| dim_veil_element(renderer, buffer, dst, scale))
+                .map(|element| (element, entry.outer_radii, entry.dim_alpha))
+        } else {
+            None
+        };
         draws.push(WindowDraw {
             elements,
             shadow,
             gpu_shadow,
             gpu_border,
+            dim,
             margins: visible_margins(&entry.window, entry.content.size),
             natural_visual: entry.natural_visual,
             radii: entry.radii,
@@ -2586,6 +2700,11 @@ pub fn draw_windows(
             }
         } else if let Some(border) = &draw.border {
             draw_element(&mut frame, border, &full, scale, None)?;
+        }
+        // Dim veil: black overlay over content + chrome (popups stay
+        // undimmed, like the window's own transient UI).
+        if let Some((element, radii, alpha)) = &draw.dim {
+            draw_dim_veil(&mut frame, element, *radii, *alpha, scale, &full)?;
         }
         // Popups render last within the window: above its own chrome,
         // at animation alpha without the mapped client opacity.
@@ -2751,10 +2870,11 @@ pub fn draw_blurred_windows(
         let mut content_radii = [effective.radius.max(0) as f32; 4];
         let mut outer_radii = [effective.radius.max(0) as f32; 4];
         if client.titlebar_visible && frame.bar.is_some() && settings.titlebar.attached {
-            content_radii[0] = settings.titlebar.bottom_radius.max(0) as f32;
-            content_radii[1] = settings.titlebar.bottom_radius.max(0) as f32;
-            outer_radii[0] = settings.titlebar.radius.max(0) as f32;
-            outer_radii[1] = settings.titlebar.radius.max(0) as f32;
+            let (eff_top, eff_bottom) = settings.titlebar_effective_radii();
+            content_radii[0] = eff_bottom;
+            content_radii[1] = eff_bottom;
+            outer_radii[0] = eff_top;
+            outer_radii[1] = eff_top;
         }
         let alpha = if is_focused {
             settings.appearance.active_opacity
@@ -3203,6 +3323,12 @@ pub fn draw_windows_local_blur(
     now: std::time::Instant,
 ) -> anyhow::Result<()> {
     let _guest_skip = begin_draw_pass(state, now);
+    // Lazily created 1x1 black buffer for dim veils (cached on the
+    // state once built; kept local because entry building holds a
+    // shared borrow of `state.settings`).
+    let mut dim_buffer_local: Option<
+        smithay::backend::renderer::element::memory::MemoryRenderBuffer,
+    > = None;
     // The primary pass owns the retry deadline: an earlier failed
     // backdrop capture must be retried even when nothing else dirties
     // the desktop. The overlay pass runs after it in the same present
@@ -3246,6 +3372,8 @@ pub fn draw_windows_local_blur(
         outer_radii: [f32; 4],
         alpha: f32,
         patch_alpha: f32,
+        /// Dim veil element + alpha (black overlay, not transparency).
+        dim: Option<(MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>, f32)>,
         id: u64,
         opaque: bool,
     }
@@ -3347,6 +3475,7 @@ pub fn draw_windows_local_blur(
                 outer_radii: [0.0; 4],
                 alpha: 1.0,
                 patch_alpha: 1.0,
+                dim: None,
                 id: 0,
                 opaque: true,
             });
@@ -3389,6 +3518,13 @@ pub fn draw_windows_local_blur(
         // opacity must not dilute it, or the sharp scene below
         // leaks through the glass. Only animation fades apply.
         let patch_alpha = (base_alpha * open_alpha * fs_alpha * trans_alpha).clamp(0.0, 1.0);
+        let dim_alpha = (settings.effects.dim_amount
+            * crate::state::dim_progress(client, settings, now)
+            * open_alpha
+            * fs_alpha
+            * trans_alpha
+            * if eff_game { 0.0 } else { 1.0 })
+            .clamp(0.0, 1.0);
         let max_visual = crate::state::maximize_progress(client, settings, now)
             .map(|(_, rect)| rect);
         let visual = max_visual.or_else(|| {
@@ -3524,6 +3660,27 @@ pub fn draw_windows_local_blur(
             |visual| transform_rect(frame.outer(), frame.content, visual),
         );
         let outer_phys = phys_rect(outer, scale);
+        let dim = if dim_alpha > 0.001 {
+            if dim_buffer_local.is_none() {
+                let buffer =
+                    smithay::backend::renderer::element::memory::MemoryRenderBuffer::from_slice(
+                        &[0, 0, 0, 255],
+                        Fourcc::Abgr8888,
+                        Size::from((1, 1)),
+                        1,
+                        smithay::utils::Transform::Normal,
+                        None,
+                    );
+                state.dim_overlay_buffer = Some(buffer.clone());
+                dim_buffer_local = Some(buffer);
+            }
+            dim_buffer_local
+                .as_ref()
+                .and_then(|buffer| dim_veil_element(renderer, buffer, outer_phys, scale))
+                .map(|element| (element, dim_alpha))
+        } else {
+            None
+        };
         // Full-coverage opaque region (corner+center samples)? Apps
         // with opaque content set one (GTK/Qt); anything else keeps
         // the blurred backdrop patch.
@@ -3660,8 +3817,8 @@ pub fn draw_windows_local_blur(
             outer_margins: (0, 0, 0, 0),
             scale,
             outer_radii: [eff_radius.max(0) as f32; 4],
-            titlebar_radius: settings.titlebar.radius.max(0) as f32,
-            titlebar_bottom_radius: settings.titlebar.bottom_radius.max(0) as f32,
+            titlebar_radius: settings.titlebar_effective_radii().0,
+            titlebar_bottom_radius: settings.titlebar_effective_radii().1,
             alpha,
             stretch_allowed: max_visual.is_none(),
             natural_visual,
@@ -3691,6 +3848,7 @@ pub fn draw_windows_local_blur(
             outer_radii: plan.outer_radii,
             alpha: plan.alpha,
             patch_alpha,
+            dim,
             id: client.id,
             opaque,
         });
@@ -4097,6 +4255,11 @@ pub fn draw_windows_local_blur(
         } else if let Some(border) = &entry.border {
             // Built at the visual rect; drawing unscaled.
             draw_element_scaled(frame, border, full_damage, draw_scale, None, None)?;
+        }
+        // Dim veil: black overlay over content + chrome (popups stay
+        // undimmed, like the window's own transient UI).
+        if let Some((element, alpha)) = &entry.dim {
+            draw_dim_veil(frame, element, entry.outer_radii, *alpha, draw_scale, full_damage)?;
         }
         // Popups render last within the window: above its own chrome.
         // They keep the animation fades but not the mapped client
@@ -5693,13 +5856,22 @@ pub fn draw_closing(
     // whole frame once — backdrop blur, shadow, content, titlebar,
     // border — then shrink/fade it live-recomputed each frame.
     let close_ms = state.settings.effects.close_ms as f64;
-    let curve = state.settings.effects.close_curve;
-    let fade_curve = state.settings.effects.fade_out_curve;
+    let curve = state.settings.effects.close_curve.to_curve_kind();
+    let fade_curve = state.settings.effects.fade_out_curve.to_curve_kind();
     let fade_ms = state.settings.effects.fade_out_ms;
     let close_zoom = f64::from(state.settings.effects.close_zoom.clamp(0.05, 1.0));
-    let ghost_ms = close_ms
-        .max(if fade_ms > 0 { fade_ms as f64 } else { 0.0 })
-        .max(1.0);
+    // Expiry covers the longer of shrink/fade settle times (springs
+    // settle on their own physics, not the nominal durations).
+    let close_settle_ms =
+        curve.settle_duration(std::time::Duration::from_millis(close_ms as u64)).as_millis() as f64;
+    let fade_settle_ms = if fade_ms > 0 {
+        fade_curve
+            .settle_duration(std::time::Duration::from_millis(fade_ms))
+            .as_millis() as f64
+    } else {
+        0.0
+    };
+    let ghost_ms = close_settle_ms.max(fade_settle_ms).max(1.0);
 
     struct Ghost {
         window: smithay::desktop::Window,
@@ -5964,7 +6136,7 @@ pub fn draw_closing(
                             && state.settings.titlebar.attached
                     });
                     let top_r = if attached_r {
-                        state.settings.titlebar.radius.max(0)
+                        state.settings.titlebar_effective_radii().0 as i32
                     } else {
                         base_r
                     };
@@ -6017,15 +6189,19 @@ pub fn draw_closing(
                 }
             }
         }
-        let t = (ghost.started.elapsed().as_secs_f64() * 1000.0 / close_ms).clamp(0.0, 1.0);
-        let e = crate::workspace::bezier(curve, t);
+        let e = f64::from(curve.eval_progress(
+            ghost.started.elapsed(),
+            std::time::Duration::from_millis(close_ms as u64),
+        ));
         let fade_begin = f64::from(state.settings.effects.fade_out_begin.clamp(0.0, 1.0));
         let alpha = (if just_captured.contains(&ghost.window) {
             fade_begin
         } else if fade_ms > 0 {
-            let ft = (ghost.started.elapsed().as_secs_f64() * 1000.0 / fade_ms as f64)
-                .clamp(0.0, 1.0);
-            fade_begin * (1.0 - crate::workspace::bezier(fade_curve, ft))
+            let fe = f64::from(fade_curve.eval_progress(
+                ghost.started.elapsed(),
+                std::time::Duration::from_millis(fade_ms),
+            ));
+            fade_begin * (1.0 - fe)
         } else {
             fade_begin * (1.0 - e)
         })
@@ -6099,7 +6275,7 @@ pub fn draw_closing(
                     && state.settings.titlebar.attached
             });
             let top = if attached {
-                state.settings.titlebar.radius.max(0)
+                state.settings.titlebar_effective_radii().0 as i32
             } else {
                 base
             };

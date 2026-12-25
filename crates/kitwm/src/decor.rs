@@ -733,7 +733,7 @@ pub fn gpu_shadow_spec(
     };
     let r = radius.max(0) as f32;
     let radii = if attached {
-        let t = settings.titlebar.radius.max(0) as f32;
+        let t = settings.titlebar_effective_radii().0;
         [t, t, r, r]
     } else {
         [r, r, r, r]
@@ -918,10 +918,10 @@ pub fn gpu_border_spec_rect(
     // bar sides as a light square halo at the junction.
     let attached = titlebar_visible && settings.titlebar.attached;
     let radii = if include && titlebar_visible {
-        let t = settings.titlebar.radius.max(0) as f32;
+        let t = settings.titlebar_effective_radii().0;
         [t, t, r, r]
     } else if attached {
-        let b = settings.titlebar.bottom_radius.max(0) as f32;
+        let b = settings.titlebar_effective_radii().1;
         [b, b, r, r]
     } else {
         [r, r, r, r]
@@ -968,9 +968,9 @@ pub fn shadow_for<'a>(
     // and protruded past the sides as a separate blob.
     let sil = if attached_bar { frame.outer() } else { content };
     let top_radius = if attached_bar {
-        settings.titlebar.radius.max(0)
+        settings.titlebar_effective_radii().0
     } else {
-        effective.radius.max(0)
+        effective.radius.max(0) as f32
     };
     // The hole footprint depends on the client margins and the
     // titlebar bottom radius, neither of which the style key
@@ -1049,8 +1049,8 @@ pub fn shadow_for<'a>(
         width,
         height,
         CornerRadius {
-            top_left: top_radius as f32 / scale as f32,
-            top_right: top_radius as f32 / scale as f32,
+            top_left: top_radius / scale as f32,
+            top_right: top_radius / scale as f32,
             bottom_right: effective.radius.max(0) as f32 / scale as f32,
             bottom_left: effective.radius.max(0) as f32 / scale as f32,
         },
@@ -1081,13 +1081,13 @@ pub fn shadow_for<'a>(
     // content), with per-rect radii matching the scene clips.
     let holes = {
         let frame = client.frame.as_ref().expect("frame checked above");
-        let bottom_radius = settings.titlebar.bottom_radius.max(0) as f32;
+        let (bar_top_radius, bottom_radius) = settings.titlebar_effective_radii();
         let eff_radius = effective.radius.max(0) as f32;
         let (bar_radii, content_radii) = if attached_bar {
             (
                 CornerRadius {
-                    top_left: settings.titlebar.radius.max(0) as f32,
-                    top_right: settings.titlebar.radius.max(0) as f32,
+                    top_left: bar_top_radius,
+                    top_right: bar_top_radius,
                     bottom_right: bottom_radius,
                     bottom_left: bottom_radius,
                 },
@@ -1200,6 +1200,7 @@ pub fn border_for<'a>(
     key ^= u64::from(effective.border_include_titlebar);
     key ^= (titlebar_visible as u64) << 1;
     key ^= (settings.titlebar.radius.max(0) as u64) << 8;
+    key ^= (settings.titlebar.bottom_radius.max(0) as u64) << 16;
     if client.border_key == Some(key) {
         return client.border.as_ref();
     }
@@ -1207,11 +1208,13 @@ pub fn border_for<'a>(
     style_key ^= u64::from(effective.border_include_titlebar);
     style_key ^= (titlebar_visible as u64) << 1;
     style_key ^= (settings.titlebar.radius.max(0) as u64) << 8;
+    style_key ^= (settings.titlebar.bottom_radius.max(0) as u64) << 16;
     let seen_size = (outer.size.w, outer.size.h);
+    let (bar_top_radius, bar_bottom_radius) = settings.titlebar_effective_radii();
     let radius = if effective.border_include_titlebar && titlebar_visible {
         CornerRadius {
-            top_left: settings.titlebar.radius.max(0) as f32,
-            top_right: settings.titlebar.radius.max(0) as f32,
+            top_left: bar_top_radius,
+            top_right: bar_top_radius,
             bottom_right: effective.radius.max(0) as f32,
             bottom_left: effective.radius.max(0) as f32,
         }
@@ -1221,8 +1224,8 @@ pub fn border_for<'a>(
         // not the window radius (which bulged past the bar sides
         // as a light square halo).
         CornerRadius {
-            top_left: settings.titlebar.bottom_radius.max(0) as f32,
-            top_right: settings.titlebar.bottom_radius.max(0) as f32,
+            top_left: bar_bottom_radius,
+            top_right: bar_bottom_radius,
             bottom_right: effective.radius.max(0) as f32,
             bottom_left: effective.radius.max(0) as f32,
         }

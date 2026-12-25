@@ -1347,6 +1347,11 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                         || client.closing_since.is_some()
                         || client.fs_bar.is_some()
                         || client.titlebar.hover_animating()
+                        || crate::state::dim_progress(
+                            client,
+                            &state.settings,
+                            std::time::Instant::now(),
+                        ) != client.dim_to
                     {
                         any_animating = true;
                     }

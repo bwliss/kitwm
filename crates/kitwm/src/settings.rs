@@ -484,6 +484,99 @@ impl Default for Input {
     }
 }
 
+/// Physical spring parameters (Hyprland `spring:` curve): a damped
+/// harmonic oscillator `mass * x'' + damping * x' + stiffness * (x -
+/// goal) = 0`, evaluated in closed form by `anim_tree::spring_unit`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpringSpec {
+    /// Spring constant `k`.
+    #[serde(default = "default_spring_stiffness")]
+    pub stiffness: f32,
+    /// Damping coefficient `c`.
+    #[serde(default = "default_spring_damping")]
+    pub damping: f32,
+    /// Mass `m`.
+    #[serde(default = "default_spring_mass")]
+    pub mass: f32,
+}
+
+fn default_spring_stiffness() -> f32 {
+    190.0
+}
+
+fn default_spring_damping() -> f32 {
+    21.0
+}
+
+fn default_spring_mass() -> f32 {
+    1.0
+}
+
+impl Default for SpringSpec {
+    fn default() -> Self {
+        Self {
+            stiffness: default_spring_stiffness(),
+            damping: default_spring_damping(),
+            mass: default_spring_mass(),
+        }
+    }
+}
+
+impl From<SpringSpec> for crate::anim_tree::SpringParams {
+    fn from(spec: SpringSpec) -> Self {
+        Self {
+            stiffness: spec.stiffness,
+            damping: spec.damping,
+            mass: spec.mass,
+        }
+    }
+}
+
+/// Animation easing: either a CSS cubic-bezier `[x1, y1, x2, y2]` or a
+/// physical [`SpringSpec`]. Serializes untagged, so existing configs
+/// carrying plain arrays keep parsing as curves while spring objects
+/// (`{"stiffness": …, "damping": …, "mass": …}`) select the spring.
+/// Springs ignore the leaf's millisecond duration — the physics
+/// decides when the motion settles (see `CurveKind::settle_duration`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Easing {
+    /// Cubic-bezier control points `(x1, y1, x2, y2)`.
+    Curve([f64; 4]),
+    /// Damped harmonic oscillator.
+    Spring(SpringSpec),
+}
+
+impl Easing {
+    /// The animation-tree curve for this easing.
+    #[must_use]
+    pub fn to_curve_kind(&self) -> crate::anim_tree::CurveKind {
+        match self {
+            Self::Curve(points) => crate::anim_tree::CurveKind::Bezier([
+                points[0] as f32,
+                points[1] as f32,
+                points[2] as f32,
+                points[3] as f32,
+            ]),
+            Self::Spring(spec) => {
+                crate::anim_tree::CurveKind::Spring(crate::anim_tree::SpringParams::from(*spec))
+            }
+        }
+    }
+
+    /// Whether this easing is a spring.
+    #[must_use]
+    pub const fn is_spring(&self) -> bool {
+        matches!(self, Self::Spring(_))
+    }
+}
+
+impl Default for Easing {
+    fn default() -> Self {
+        Self::Curve([0.05, 0.9, 0.1, 1.0])
+    }
+}
+
 /// Visual effects.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -496,31 +589,44 @@ pub struct Effects {
     pub open_ms: u64,
     /// Window close duration in milliseconds.
     pub close_ms: u64,
-    /// Open animation bezier curve (x1, y1, x2, y2).
-    pub open_curve: [f64; 4],
-    /// Close animation bezier curve (x1, y1, x2, y2).
-    pub close_curve: [f64; 4],
+    /// Open animation easing: bezier `[x1, y1, x2, y2]` or spring.
+    pub open_curve: Easing,
+    /// Close animation easing: bezier or spring.
+    pub close_curve: Easing,
     /// Maximize/unmaximize animation duration in milliseconds
     /// (mutter-style: snapshot scales/fades over the live window).
     pub maximize_ms: u64,
-    /// Maximize animation bezier curve (x1, y1, x2, y2); the default
+    /// Maximize animation easing: bezier or spring; the default
     /// approximates mutter's ease-out-quad.
-    pub maximize_curve: [f64; 4],
+    pub maximize_curve: Easing,
     /// Layout-driven move/resize animation duration in milliseconds
     /// (Hyprland windowsMove); 0 disables.
     pub move_ms: u64,
-    /// Move animation bezier curve (x1, y1, x2, y2).
-    pub move_curve: [f64; 4],
+    /// Move animation easing: bezier or spring.
+    pub move_curve: Easing,
     /// Open pop-in scale ratio (Hyprland popin %); 0.85 default.
     pub open_zoom: f32,
     /// Close pop-in scale ratio (Hyprland popin %); 0.45 default.
     pub close_zoom: f32,
     /// Separate fade-in duration (Hyprland fadeIn leaf); 0 = follow open.
     pub fade_in_ms: u64,
-    pub fade_in_curve: [f64; 4],
+    pub fade_in_curve: Easing,
     /// Separate fade-out duration (Hyprland fadeOut leaf); 0 = follow close.
     pub fade_out_ms: u64,
-    pub fade_out_curve: [f64; 4],
+    pub fade_out_curve: Easing,
+    /// Black-overlay dimming of unfocused windows: overlay alpha at
+    /// full dim, 0..=1 (0 disables). This is a true black veil over
+    /// the fully opaque window, not window transparency — pair it
+    /// with `inactive_opacity = 1` for the classic dim-inactive look.
+    pub dim_amount: f32,
+    /// How long dimming takes once a window loses focus, in ms.
+    pub dim_in_ms: u64,
+    /// Dim-in easing (bezier or spring).
+    pub dim_in_curve: Easing,
+    /// How long undimming takes once a window regains focus, in ms.
+    pub dim_out_ms: u64,
+    /// Dim-out easing (bezier or spring).
+    pub dim_out_curve: Easing,
     /// Opacity at which an opening window starts (mango
     /// fade_in_begin_opacity; 0 = fully transparent).
     pub fade_in_begin: f32,
@@ -556,20 +662,25 @@ impl Default for Effects {
             genie_enabled: false,
             open_ms: 0,
             close_ms: 0,
-            open_curve: [0.05, 0.9, 0.1, 1.0],
-            close_curve: [0.05, 0.9, 0.1, 1.0],
+            open_curve: Easing::Curve([0.05, 0.9, 0.1, 1.0]),
+            close_curve: Easing::Curve([0.05, 0.9, 0.1, 1.0]),
             maximize_ms: 250,
-            maximize_curve: [0.25, 0.46, 0.45, 0.94],
+            maximize_curve: Easing::Curve([0.25, 0.46, 0.45, 0.94]),
             move_ms: 0,
-            move_curve: [0.05, 0.7, 0.1, 1.0],
+            move_curve: Easing::Curve([0.05, 0.7, 0.1, 1.0]),
             open_zoom: 0.85,
             close_zoom: 0.45,
             fade_in_ms: 0,
-            fade_in_curve: [0.05, 0.7, 0.1, 1.0],
+            fade_in_curve: Easing::Curve([0.05, 0.7, 0.1, 1.0]),
             fade_out_ms: 0,
             fade_in_begin: 0.0,
             fade_out_begin: 1.0,
-            fade_out_curve: [0.3, 0.0, 0.8, 0.15],
+            fade_out_curve: Easing::Curve([0.3, 0.0, 0.8, 0.15]),
+            dim_amount: 0.0,
+            dim_in_ms: 200,
+            dim_in_curve: Easing::Curve([0.05, 0.7, 0.1, 1.0]),
+            dim_out_ms: 200,
+            dim_out_curve: Easing::Curve([0.05, 0.7, 0.1, 1.0]),
             blur_enabled: false,
             blur_passes: 3,
             blur_radius: 4.0,
@@ -592,8 +703,8 @@ pub struct Workspaces {
     pub transition: String,
     /// Duration in milliseconds.
     pub duration: u64,
-    /// Bezier control points, x1, y1, x2, y2.
-    pub curve: [f64; 4],
+    /// Transition easing: bezier `[x1, y1, x2, y2]` or spring.
+    pub curve: Easing,
     /// Gap between workspaces during a slide, in pixels.
     pub gap: i32,
     /// Slide percentage (Hyprland's `20%` suffix).
@@ -610,7 +721,7 @@ impl Default for Workspaces {
         Self {
             transition: "slide".into(),
             duration: 400,
-            curve: [0.05, 0.9, 0.1, 1.0],
+            curve: Easing::Curve([0.05, 0.9, 0.1, 1.0]),
             gap: 0,
             percent: 100.0,
             wraparound: false,
@@ -980,6 +1091,43 @@ fn sanitize_opacity(opacity: &mut f32) {
     *opacity = opacity.clamp(0.0, 1.0);
 }
 
+/// Sanitizes one easing in place: bezier components must be finite
+/// (fallback to the default curve) and are clamped to `[-4, 4]`;
+/// spring parameters are clamped to sane ranges with a minimum
+/// damping ratio (zeta >= 0.02) so a spring always settles instead
+/// of oscillating (nearly) forever.
+fn sanitize_easing(easing: &mut Easing) {
+    match easing {
+        Easing::Curve(points) => {
+            if points.iter().any(|v| !v.is_finite()) {
+                *points = [0.05, 0.9, 0.1, 1.0];
+            }
+            for value in points.iter_mut() {
+                *value = value.clamp(-4.0, 4.0);
+            }
+        }
+        Easing::Spring(spec) => {
+            let fallback = SpringSpec::default();
+            if !spec.stiffness.is_finite() {
+                spec.stiffness = fallback.stiffness;
+            }
+            if !spec.damping.is_finite() {
+                spec.damping = fallback.damping;
+            }
+            if !spec.mass.is_finite() {
+                spec.mass = fallback.mass;
+            }
+            spec.stiffness = spec.stiffness.clamp(0.5, 20_000.0);
+            spec.mass = spec.mass.clamp(0.05, 1_000.0);
+            spec.damping = spec.damping.clamp(0.0, 5_000.0);
+            let min_damping = 2.0 * 0.02 * (spec.stiffness * spec.mass).sqrt();
+            if spec.damping < min_damping {
+                spec.damping = min_damping;
+            }
+        }
+    }
+}
+
 /// Splits Hyprland's `slide 20%` style into the base style and percentage.
 #[must_use]
 pub fn parse_workspace_style(style: &str) -> (&str, Option<f64>) {
@@ -1211,6 +1359,9 @@ impl Settings {
         self.effects.move_ms = self.effects.move_ms.min(60_000);
         self.effects.fade_in_ms = self.effects.fade_in_ms.min(60_000);
         self.effects.fade_out_ms = self.effects.fade_out_ms.min(60_000);
+        self.effects.dim_in_ms = self.effects.dim_in_ms.min(60_000);
+        self.effects.dim_out_ms = self.effects.dim_out_ms.min(60_000);
+        sanitize_opacity(&mut self.effects.dim_amount);
         if !self.effects.fade_in_begin.is_finite() {
             self.effects.fade_in_begin = 0.0;
         }
@@ -1227,17 +1378,18 @@ impl Settings {
             self.effects.close_zoom = 0.45;
         }
         self.effects.close_zoom = self.effects.close_zoom.clamp(0.05, 1.0);
-        for curve in [
+        for easing in [
             &mut self.effects.open_curve,
             &mut self.effects.close_curve,
             &mut self.effects.maximize_curve,
             &mut self.effects.move_curve,
             &mut self.effects.fade_in_curve,
             &mut self.effects.fade_out_curve,
+            &mut self.effects.dim_in_curve,
+            &mut self.effects.dim_out_curve,
+            &mut self.workspaces.curve,
         ] {
-            if curve.iter().any(|v| !v.is_finite()) {
-                *curve = [0.05, 0.9, 0.1, 1.0];
-            }
+            sanitize_easing(easing);
         }
         self.effects.blur_passes = self.effects.blur_passes.clamp(1, 8);
         if !self.effects.blur_radius.is_finite() {
@@ -1257,12 +1409,6 @@ impl Settings {
             self.workspaces.percent = 100.0;
         }
         self.workspaces.percent = self.workspaces.percent.clamp(0.0, 400.0);
-        for value in &mut self.workspaces.curve {
-            if !value.is_finite() {
-                *value = 0.5;
-            }
-            *value = value.clamp(-4.0, 4.0);
-        }
         let base_style = self
             .workspaces
             .transition
@@ -1284,6 +1430,32 @@ impl Settings {
         }
         self.events.truncate(4096);
         self.autostart.truncate(256);
+    }
+
+    /// Titlebar corner radii after CSS fitting to the bar height:
+    /// `(top, bottom)` as actually rendered by the bar raster.
+    ///
+    /// Every other consumer of the titlebar radius — border ring,
+    /// GPU border/shadow specs, shadow holes, ghost masks, frame
+    /// plans — must use these values instead of the raw settings
+    /// radii. The raw values diverge from the raster whenever a
+    /// radius exceeds half the bar height or an adjacent pair
+    /// overflows it (e.g. 22px top + 4px junction on a 35px bar):
+    /// the ring then follows a wider arc than the bar fill and
+    /// reads as a second, offset outline at the top corners.
+    #[must_use]
+    pub fn titlebar_effective_radii(&self) -> (f32, f32) {
+        let top = self.titlebar.radius.max(0) as f32;
+        let bottom = self.titlebar.bottom_radius.max(0) as f32;
+        let height = self.titlebar.height.max(1) as f32;
+        let fitted = glint::CornerRadius {
+            top_left: top,
+            top_right: top,
+            bottom_right: bottom,
+            bottom_left: bottom,
+        }
+        .fitted(f32::MAX, height);
+        (fitted.top_left, fitted.bottom_left)
     }
 
     /// Renders `preload_rules` for the GTK preload shim.
@@ -1555,5 +1727,83 @@ mod event_style_tests {
         assert!(text.contains("0\t^enteauth$\n"));
         assert!(text.contains("1\t^firefox$\n"));
         assert_eq!(text.matches('\t').count(), 2);
+    }
+
+    #[test]
+    fn easing_parses_curve_arrays_and_spring_objects() {
+        // Existing configs carry plain arrays: still curves.
+        let settings: Settings =
+            serde_json::from_str(r#"{"effects":{"open_curve":[0.05,0.9,0.1,1.12]}}"#)
+                .expect("curve array parses");
+        assert_eq!(
+            settings.effects.open_curve,
+            Easing::Curve([0.05, 0.9, 0.1, 1.12])
+        );
+        assert!(!settings.effects.open_curve.is_spring());
+        // Spring objects select the spring easing (untagged).
+        let settings: Settings = serde_json::from_str(
+            r#"{"effects":{"close_curve":{"stiffness":190.0,"damping":21.0,"mass":1.0},"dim_amount":0.4,"dim_in_ms":250}}"#,
+        )
+        .expect("spring object parses");
+        assert_eq!(
+            settings.effects.close_curve,
+            Easing::Spring(SpringSpec {
+                stiffness: 190.0,
+                damping: 21.0,
+                mass: 1.0,
+            })
+        );
+        assert!(settings.effects.close_curve.is_spring());
+        assert_eq!(settings.effects.dim_amount, 0.4);
+        assert_eq!(settings.effects.dim_in_ms, 250);
+        // Partial spring objects take field defaults.
+        let settings: Settings =
+            serde_json::from_str(r#"{"effects":{"move_curve":{"stiffness":300.0}}}"#)
+                .expect("partial spring parses");
+        assert_eq!(
+            settings.effects.move_curve,
+            Easing::Spring(SpringSpec {
+                stiffness: 300.0,
+                damping: 21.0,
+                mass: 1.0,
+            })
+        );
+        // Round-trip: a spring serializes back to an object, a curve
+        // to an array.
+        let json = serde_json::to_value(&settings.effects.move_curve).unwrap();
+        assert_eq!(json["stiffness"], serde_json::json!(300.0));
+        let json = serde_json::to_value(&settings.effects.open_curve).unwrap();
+        assert!(json.is_array());
+    }
+
+    #[test]
+    fn spring_sanitize_floors_damping_ratio() {
+        let mut settings: Settings = serde_json::from_str(
+            r#"{"effects":{"open_curve":{"stiffness":20000.0,"damping":0.0,"mass":1000.0},"dim_amount":7.0}}"#,
+        )
+        .expect("extreme spring parses");
+        settings.sanitize();
+        let Easing::Spring(spec) = settings.effects.open_curve else {
+            panic!("expected spring");
+        };
+        // zeta floored at 0.02 so the spring always settles.
+        let zeta = spec.damping / (2.0 * (spec.stiffness * spec.mass).sqrt());
+        assert!(zeta >= 0.02 - 1e-6, "zeta={zeta}");
+        assert_eq!(settings.effects.dim_amount, 1.0);
+    }
+
+    #[test]
+    fn titlebar_effective_radii_css_fit_to_bar_height() {
+        // 22px top + 4px junction on a 35px bar fits untouched; a
+        // 40px top scales both down by 35/44.
+        let mut settings = Settings::default();
+        settings.titlebar.height = 35;
+        settings.titlebar.radius = 22;
+        settings.titlebar.bottom_radius = 4;
+        assert_eq!(settings.titlebar_effective_radii(), (22.0, 4.0));
+        settings.titlebar.radius = 40;
+        let (top, bottom) = settings.titlebar_effective_radii();
+        assert!((top + bottom - 35.0).abs() < 1e-4, "top={top} bottom={bottom}");
+        assert!(top > bottom);
     }
 }
