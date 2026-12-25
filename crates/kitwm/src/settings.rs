@@ -1008,6 +1008,49 @@ impl Default for Ui {
     }
 }
 
+/// Compositor-side idle, dimming, lock, screen-off and sleep policy.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Idle {
+    /// Master toggle for automatic idle actions.
+    pub enabled: bool,
+    /// Temporary keep-awake override (suppresses all idle timers).
+    pub keep_awake: bool,
+    /// Dim screen after `dim_after_secs`.
+    pub dim_enabled: bool,
+    /// Seconds of inactivity before dimming.
+    pub dim_after_secs: u64,
+    /// Lock session after `lock_after_secs`.
+    pub lock_enabled: bool,
+    /// Seconds of inactivity before locking.
+    pub lock_after_secs: u64,
+    /// Turn display off after `screen_off_after_secs`.
+    pub screen_off_enabled: bool,
+    /// Seconds of inactivity before turning displays off.
+    pub screen_off_after_secs: u64,
+    /// Suspend system after `suspend_after_secs`.
+    pub suspend_enabled: bool,
+    /// Seconds of inactivity before suspending.
+    pub suspend_after_secs: u64,
+}
+
+impl Default for Idle {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            keep_awake: false,
+            dim_enabled: false,
+            dim_after_secs: 300,
+            lock_enabled: false,
+            lock_after_secs: 600,
+            screen_off_enabled: false,
+            screen_off_after_secs: 900,
+            suspend_enabled: false,
+            suspend_after_secs: 1800,
+        }
+    }
+}
+
 /// The complete configuration document.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1026,6 +1069,8 @@ pub struct Settings {
     pub effects: Effects,
     /// Workspace switching.
     pub workspaces: Workspaces,
+    /// Idle, dimming, lock, screen-off and sleep timers.
+    pub idle: Idle,
     /// Keyboard bindings.
     pub bindings: Vec<BindingConfig>,
     /// Release bindings (mango `bindr`): fire on key release when no
@@ -1409,6 +1454,15 @@ impl Settings {
             self.workspaces.percent = 100.0;
         }
         self.workspaces.percent = self.workspaces.percent.clamp(0.0, 400.0);
+
+        for secs in [
+            &mut self.idle.dim_after_secs,
+            &mut self.idle.lock_after_secs,
+            &mut self.idle.screen_off_after_secs,
+            &mut self.idle.suspend_after_secs,
+        ] {
+            *secs = (*secs).clamp(10, 86_400);
+        }
         let base_style = self
             .workspaces
             .transition

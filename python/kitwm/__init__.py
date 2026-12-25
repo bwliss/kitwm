@@ -571,6 +571,11 @@ def workspaces(**values: Any) -> None:
     _section("workspaces", values)
 
 
+def idle(**values: Any) -> None:
+    """Sets compositor-side idle, dimming, lock, screen-off and sleep policy."""
+    _section("idle", values)
+
+
 def _parse_combo(combo: str) -> tuple[list[str], str]:
     parts = [part.strip() for part in combo.split("+") if part.strip()]
     if not parts:
