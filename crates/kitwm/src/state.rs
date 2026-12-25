@@ -1972,7 +1972,7 @@ impl Kitwm {
 
     /// Applies the configured output scale to every output and refreshes
     /// fractional-scale preferences on mapped surfaces.
-    pub fn refresh_output_scale(&self) {
+    pub fn refresh_output_scale(&self) -> bool {
         // Only touch outputs/surfaces when the scale actually
         // changed: re-setting state + poking every surface on
         // EVERY reload (even for unrelated toggles like xray)
@@ -2010,7 +2010,7 @@ impl Kitwm {
             }
         }
         if !changed {
-            return;
+            return false;
         }
         let mut surfaces: Vec<_> = self
             .space
@@ -2052,6 +2052,7 @@ impl Kitwm {
                 }
             }
         }
+        true
     }
 
     /// Resets idle timers after input activity.
@@ -3573,11 +3574,35 @@ impl Kitwm {
                 }
             }
         }
+        let icon_theme_changed =
+            self.settings.appearance.icon_theme_priority != settings.appearance.icon_theme_priority;
+        let blur_changed = self.settings.effects.blur_enabled != settings.effects.blur_enabled
+            || self.settings.effects.blur_passes != settings.effects.blur_passes
+            || (self.settings.effects.blur_radius - settings.effects.blur_radius).abs() > 1e-6
+            || self.settings.effects.blur_xray != settings.effects.blur_xray
+            || self.settings.effects.blur_downsample != settings.effects.blur_downsample
+            || self.settings.effects.blur_layers != settings.effects.blur_layers
+            || self.settings.effects.blur_layer_xray != settings.effects.blur_layer_xray
+            || self.settings.effects.blur_popups != settings.effects.blur_popups
+            || (self.settings.effects.blur_noise - settings.effects.blur_noise).abs() > 1e-6
+            || self.settings.effects.blur_noise_mono != settings.effects.blur_noise_mono;
         self.settings = settings;
         self.config_error = None;
         self.sync_kde_decoration();
-        self.refresh_output_scale();
+        let scale_changed = self.refresh_output_scale();
         self.apply_config();
+        if blur_changed || scale_changed {
+            self.bump_backdrop_version();
+        }
+        if icon_theme_changed {
+            self.icon_cache.clear();
+            for view in &mut self.views {
+                for client in &mut view.clients {
+                    client.titlebar.icon = None;
+                    client.titlebar.icon_app_id.clear();
+                }
+            }
+        }
         if let Some(message) = expression_error {
             self.set_config_error(message);
         }
@@ -3833,20 +3858,10 @@ impl Kitwm {
             set(Leaf::FadeDim, fx.dim_in_ms.max(fx.dim_out_ms) as u32, fx.dim_in_curve.to_curve_kind(), "", fx.dim_amount > 0.0);
             set(Leaf::Workspaces, self.settings.workspaces.duration as u32, self.settings.workspaces.curve.to_curve_kind(), &self.settings.workspaces.transition.clone(), self.settings.workspaces.duration > 0);
         }
-        // Blur-affecting settings may have changed (xray, radius,
-        // passes, noise, layers): invalidate backdrop caches so the
-        // next present recaptures atomically instead of reusing
-        // patches from the previous mode (e.g. xray toggles).
-        self.bump_backdrop_version();
-        // Icon theme/priority may have changed: drop resolved icons and
-        // let the next present re-resolve through the new order.
-        self.icon_cache.clear();
-        for view in &mut self.views {
-            for client in &mut view.clients {
-                client.titlebar.icon = None;
-                client.titlebar.icon_app_id.clear();
-            }
-        }
+        // Backdrop caches are bumped only when blur or scale actually change
+        // (see apply_settings_inner) to avoid flicker on unrelated reloads.
+        // Icon cache is cleared only when icon_theme_priority changes
+        // (see apply_settings_inner) to avoid titlebar icon flashes.
         // Publish live titlebar state for the GTK no-CSD shim: it
         // rechecks this flag per hook call, so toggling titlebars
         // here enables/disables stripping in already-running GTK
@@ -9223,8 +9238,12 @@ directory = os.path.dirname(os.path.abspath(config))
 sys.path.insert(0, directory)
 import kitwm
 
+_real_apply = kitwm.apply
+kitwm.apply = lambda *args, **kwargs: None
+
 try:
     runpy.run_path(config, run_name="__main__")
+    kitwm.apply = _real_apply
     kitwm.apply()
 except BaseException:
     text = traceback.format_exc()

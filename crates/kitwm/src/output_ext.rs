@@ -281,33 +281,16 @@ pub fn clean_scale(pixel_size: (u32, u32), requested: f32) -> Option<f32> {
     None
 }
 
-/// Clamps to Kit's scale range and snaps to a clean scale, searching
-/// neighbouring 1/120 steps like Hyprland's rule applier. Falls back
-/// to the clamped request snapped to the 1/120 grid (logical size
-/// then rounds in `effective_size`) instead of Hyprland's
-/// error-and-default-scale path. Non-finite or non-positive requests
-/// become 1.0.
+/// Clamps to Kit's scale range and snaps to the nearest 1/120 grid step
+/// so every distinct fractional scale request takes effect and matches
+/// the `wp_fractional_scale_v1` wire quantization. Non-finite or
+/// non-positive requests become 1.0.
 #[must_use]
-pub fn sanitize_scale(pixel_size: (u32, u32), requested: f32) -> f32 {
+pub fn sanitize_scale(_pixel_size: (u32, u32), requested: f32) -> f32 {
     if !requested.is_finite() || requested <= 0.0 {
         return 1.0;
     }
     let clamped = requested.clamp(MIN_SCALE, MAX_SCALE);
-    if let Some(clean) = clean_scale(pixel_size, clamped) {
-        return clean;
-    }
-    let base = (clamped * SCALE_DENOMINATOR).round();
-    for i in 1..90 {
-        for candidate in [base + i as f32, base - i as f32] {
-            let scale = candidate / SCALE_DENOMINATOR;
-            if !(MIN_SCALE..=MAX_SCALE).contains(&scale) {
-                continue;
-            }
-            if let Some(clean) = clean_scale(pixel_size, scale) {
-                return clean;
-            }
-        }
-    }
     (clamped * SCALE_DENOMINATOR).round() / SCALE_DENOMINATOR
 }
 
@@ -670,9 +653,12 @@ mod tests {
         assert_eq!(sanitize_scale((1920, 1080), 0.01), MIN_SCALE);
         assert_eq!(sanitize_scale((1920, 1080), f32::NAN), 1.0);
         assert_eq!(sanitize_scale((1920, 1080), -2.0), 1.0);
-        // Search finds 128/120 for an unclean 1.1 request.
+        // Snaps directly to the 1/120 grid so 0.85, 0.90, 0.95 stay distinct.
+        assert!((sanitize_scale((1920, 1080), 0.95) - 114.0 / 120.0).abs() < 1e-6);
+        assert!((sanitize_scale((1920, 1080), 0.90) - 108.0 / 120.0).abs() < 1e-6);
+        assert!((sanitize_scale((1920, 1080), 0.85) - 102.0 / 120.0).abs() < 1e-6);
         let applied = sanitize_scale((2560, 1600), 1.1);
-        assert!((applied - 128.0 / 120.0).abs() < 1e-6);
+        assert!((applied - 132.0 / 120.0).abs() < 1e-6);
     }
 
     #[test]
