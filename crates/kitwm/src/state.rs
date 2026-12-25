@@ -4662,9 +4662,18 @@ impl Kitwm {
             .iter()
             .flat_map(|view| view.clients.iter())
             .find(|client| &client.window == window)
-            .filter(|client| client.floating && !client.maximized && !client.fullscreen)
-            .and_then(|client| client.frame.as_ref())
-            .map(|frame| frame.content.size)
+            .filter(|client| {
+                client.floating
+                    && !client.maximized
+                    && !client.fullscreen
+                    && !client.minimized
+                    && client.closing_since.is_none()
+            })
+            .and_then(|client| {
+                client
+                    .float_size
+                    .or_else(|| client.frame.as_ref().map(|frame| frame.content.size))
+            })
             .filter(|size| size.w >= 8 && size.h >= 8);
         let Some(size) = size else {
             return;

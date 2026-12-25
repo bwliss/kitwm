@@ -379,14 +379,13 @@ fn spawn_audio_worker(
                 break;
             }
             if delta != 0 {
-                if delta > 0 {
-                    let _ = Command::new("wpctl")
-                        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+                // Unmute on both volume increase and decrease.
+                let _ = Command::new("wpctl")
+                    .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
                 let step = if delta > 0 {
                     format!("{}%+", delta.min(100))
                 } else {
