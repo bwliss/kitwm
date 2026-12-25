@@ -197,6 +197,8 @@ pub fn is_repeatable_binding(action: &str, args: &[String], sym: Keysym) -> bool
 struct MediaQueue {
     vol_delta: AtomicI32,
     bright_delta: AtomicI32,
+    vol_seq: std::sync::atomic::AtomicU64,
+    bright_seq: std::sync::atomic::AtomicU64,
     sink_mute_toggles: AtomicU32,
     mic_mute_toggles: AtomicU32,
     vol_running: AtomicBool,
@@ -206,11 +208,89 @@ struct MediaQueue {
 static MEDIA_QUEUE: MediaQueue = MediaQueue {
     vol_delta: AtomicI32::new(0),
     bright_delta: AtomicI32::new(0),
+    vol_seq: std::sync::atomic::AtomicU64::new(0),
+    bright_seq: std::sync::atomic::AtomicU64::new(0),
     sink_mute_toggles: AtomicU32::new(0),
     mic_mute_toggles: AtomicU32::new(0),
     vol_running: AtomicBool::new(false),
     bright_running: AtomicBool::new(false),
 };
+
+struct HeldMediaRepeat {
+    raw_sym: u32,
+    action: String,
+    args: Vec<String>,
+    started_at: std::time::Instant,
+    last_fire_at: std::time::Instant,
+}
+
+static HELD_MEDIA_REPEAT: Mutex<Option<HeldMediaRepeat>> = Mutex::new(None);
+
+/// Starts (or refreshes) compositor-side auto-repeat for held media keys.
+/// Some laptop ECs emit only a single Pressed event for volume keys (`fn+f2`/`fn+f3`).
+pub fn note_media_key_pressed(raw_sym: u32, action: &str, args: &[String], is_repeat: bool) {
+    if !matches!(
+        classify_media_action(action, args),
+        Some(MediaAction::VolumeDelta(_) | MediaAction::BrightnessDelta(_))
+    ) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if let Ok(mut guard) = HELD_MEDIA_REPEAT.lock() {
+        if is_repeat {
+            if let Some(held) = guard.as_mut() {
+                if held.raw_sym == raw_sym {
+                    held.last_fire_at = now;
+                }
+            }
+            return;
+        }
+        *guard = Some(HeldMediaRepeat {
+            raw_sym,
+            action: action.to_owned(),
+            args: args.to_vec(),
+            started_at: now,
+            last_fire_at: now,
+        });
+    }
+}
+
+pub fn note_media_key_released(raw_sym: u32) {
+    if let Ok(mut guard) = HELD_MEDIA_REPEAT.lock() {
+        if guard.as_ref().is_some_and(|held| held.raw_sym == raw_sym) {
+            *guard = None;
+        }
+    }
+}
+
+pub fn media_repeat_active() -> bool {
+    HELD_MEDIA_REPEAT
+        .lock()
+        .is_ok_and(|guard| guard.is_some())
+}
+
+/// Fires held volume/brightness key repeats after a 350ms initial delay.
+pub fn poll_media_repeat(state: &mut Kitwm) {
+    const INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(350);
+    const REPEAT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(65);
+    let fire = {
+        let now = std::time::Instant::now();
+        let Ok(mut guard) = HELD_MEDIA_REPEAT.lock() else {
+            return;
+        };
+        let Some(held) = guard.as_mut() else {
+            return;
+        };
+        if now.saturating_duration_since(held.started_at) < INITIAL_DELAY
+            || now.saturating_duration_since(held.last_fire_at) < REPEAT_INTERVAL
+        {
+            return;
+        }
+        held.last_fire_at = now;
+        (held.action.clone(), held.args.clone())
+    };
+    let _ = try_dispatch_media_key(state, &fire.0, &fire.1);
+}
 
 /// Handles brightness/volume/mute binds asynchronously without `sh -c` or
 /// `LD_PRELOAD`, publishing instant optimistic OSD events via `libatomical`.
@@ -239,6 +319,7 @@ pub fn try_dispatch_media_key(state: &mut Kitwm, action: &str, args: &[String]) 
     let atomical_arc = state.atomical.clone();
     match media {
         MediaAction::VolumeDelta(delta) => {
+            MEDIA_QUEUE.vol_seq.fetch_add(1, Ordering::AcqRel);
             MEDIA_QUEUE
                 .vol_delta
                 .fetch_add(i32::from(delta), Ordering::AcqRel);
@@ -255,6 +336,7 @@ pub fn try_dispatch_media_key(state: &mut Kitwm, action: &str, args: &[String]) 
             spawn_audio_worker(state, atomical_arc);
         }
         MediaAction::BrightnessDelta(delta) => {
+            MEDIA_QUEUE.bright_seq.fetch_add(1, Ordering::AcqRel);
             MEDIA_QUEUE
                 .bright_delta
                 .fetch_add(i32::from(delta), Ordering::AcqRel);
@@ -277,6 +359,7 @@ fn spawn_audio_worker(
     }
     state.workers.submit_urgent(move || {
         loop {
+            let seq = MEDIA_QUEUE.vol_seq.load(Ordering::Acquire);
             let delta = MEDIA_QUEUE.vol_delta.swap(0, Ordering::AcqRel);
             let sink_toggles = MEDIA_QUEUE.sink_mute_toggles.swap(0, Ordering::AcqRel);
             let mic_toggles = MEDIA_QUEUE.mic_mute_toggles.swap(0, Ordering::AcqRel);
@@ -296,6 +379,14 @@ fn spawn_audio_worker(
                 break;
             }
             if delta != 0 {
+                if delta > 0 {
+                    let _ = Command::new("wpctl")
+                        .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
                 let step = if delta > 0 {
                     format!("{}%+", delta.min(100))
                 } else {
@@ -355,14 +446,20 @@ fn spawn_audio_worker(
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
-                    if let Some(writer_arc) = atomical.as_ref() {
-                        if let Ok(mut writer) = writer_arc.lock() {
-                            writer.push_osd_event(
-                                atomical::osd_event_kind::VOLUME_PERCENT,
-                                0,
-                                pct,
-                                u8::from(muted),
-                            );
+                    // Only push settled volume echo when no newer delta arrived
+                    // mid-flight, preventing OSD oscillation during key-hold.
+                    if MEDIA_QUEUE.vol_seq.load(Ordering::Acquire) == seq
+                        && MEDIA_QUEUE.vol_delta.load(Ordering::Acquire) == 0
+                    {
+                        if let Some(writer_arc) = atomical.as_ref() {
+                            if let Ok(mut writer) = writer_arc.lock() {
+                                writer.push_osd_event(
+                                    atomical::osd_event_kind::VOLUME_PERCENT,
+                                    0,
+                                    pct,
+                                    u8::from(muted),
+                                );
+                            }
                         }
                     }
                 }
@@ -384,6 +481,7 @@ fn spawn_brightness_worker(
     }
     state.workers.submit_urgent(move || {
         loop {
+            let seq = MEDIA_QUEUE.bright_seq.load(Ordering::Acquire);
             let delta = MEDIA_QUEUE.bright_delta.swap(0, Ordering::AcqRel);
             if delta == 0 {
                 MEDIA_QUEUE.bright_running.store(false, Ordering::Release);
@@ -410,14 +508,20 @@ fn spawn_brightness_worker(
             if let Ok(out) = output {
                 let text = String::from_utf8_lossy(&out.stdout);
                 if let Some(pct) = parse_brightnessctl_percent(&text) {
-                    if let Some(writer_arc) = atomical.as_ref() {
-                        if let Ok(mut writer) = writer_arc.lock() {
-                            writer.push_osd_event(
-                                atomical::osd_event_kind::BRIGHTNESS_PERCENT,
-                                0,
-                                pct,
-                                0,
-                            );
+                    // Only push settled brightness echo when no newer delta
+                    // arrived mid-flight, preventing OSD oscillation on hold.
+                    if MEDIA_QUEUE.bright_seq.load(Ordering::Acquire) == seq
+                        && MEDIA_QUEUE.bright_delta.load(Ordering::Acquire) == 0
+                    {
+                        if let Some(writer_arc) = atomical.as_ref() {
+                            if let Ok(mut writer) = writer_arc.lock() {
+                                writer.push_osd_event(
+                                    atomical::osd_event_kind::BRIGHTNESS_PERCENT,
+                                    0,
+                                    pct,
+                                    0,
+                                );
+                            }
                         }
                     }
                 }

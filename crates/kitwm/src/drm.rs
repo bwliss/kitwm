@@ -1070,9 +1070,10 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     state.start_xwayland(event_loop);
     loop {
         state.flush_window_sizes(false);
+        crate::keybinds_sync::poll_media_repeat(state);
         // Wake immediately on input/Wayland/IPC via epoll; sleep longer when
         // idle so we do not spin at 125 Hz on a static desktop.
-        let dispatch_timeout = if state.frame_needed() {
+        let dispatch_timeout = if state.frame_needed() || crate::keybinds_sync::media_repeat_active() {
             Duration::from_millis(8)
         } else {
             Duration::from_millis(32)

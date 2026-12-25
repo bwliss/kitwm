@@ -992,6 +992,7 @@ impl Kitwm {
                             && !state.keys_down.insert(down_raw);
                         if key_state == KeyState::Released {
                             state.keys_down.remove(&down_raw);
+                            crate::keybinds_sync::note_media_key_released(down_raw);
                         }
                         // VT switching: in KD_GRAPHICS mode the kernel
                         // does not switch on Ctrl+Alt+Fn, so the
@@ -1157,6 +1158,12 @@ impl Kitwm {
                             {
                                 return FilterResult::Forward;
                             }
+                            crate::keybinds_sync::note_media_key_pressed(
+                                down_raw,
+                                &binding.action,
+                                &binding.args,
+                                key_repeat,
+                            );
                             return FilterResult::Intercept(Shortcut::Binding(
                                 binding.action.clone(),
                                 binding.args.clone(),
