@@ -5013,6 +5013,11 @@ fn layer_rule_flags(
     namespace: &str,
     band_name: &str,
 ) -> (bool, bool) {
+    // Never blur the fullscreen startup/reveal overlay, even while fading out
+    // or before user layer rules finish applying.
+    if namespace.eq_ignore_ascii_case("bwliss-loading") {
+        return (false, false);
+    }
     for rule in &settings.layer_rules {
         if let Some(want) = &rule.namespace {
             let want = want.trim();
