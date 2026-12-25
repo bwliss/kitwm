@@ -2012,13 +2012,45 @@ impl Kitwm {
         if !changed {
             return;
         }
-        let surfaces: Vec<_> = self
+        let mut surfaces: Vec<_> = self
             .space
             .elements()
             .filter_map(window_root_surface)
             .collect();
-        for surface in surfaces {
-            self.refresh_fractional_scale(&surface);
+        for output in self.space.outputs() {
+            let mut map = layer_map_for_output(output);
+            map.arrange();
+            for layer in map.layers() {
+                surfaces.push(layer.wl_surface().clone());
+            }
+        }
+        use smithay::reexports::wayland_server::Resource as _;
+        let mut seen = std::collections::HashSet::new();
+        for root in surfaces {
+            let mut stack = vec![root];
+            while let Some(surface) = stack.pop() {
+                if !seen.insert(surface.id()) {
+                    continue;
+                }
+                self.refresh_fractional_scale(&surface);
+                smithay::wayland::compositor::with_surface_tree_downward(
+                    &surface,
+                    (),
+                    |_, _, _| smithay::wayland::compositor::TraversalAction::DoChildren(()),
+                    |child, _, _| {
+                        if !seen.contains(&child.id()) {
+                            stack.push(child.clone());
+                        }
+                    },
+                    |_, _, _| true,
+                );
+                for (popup, _) in PopupManager::popups_for_surface(&surface) {
+                    let ps = popup.wl_surface().clone();
+                    if !seen.contains(&ps.id()) {
+                        stack.push(ps);
+                    }
+                }
+            }
         }
     }
 
