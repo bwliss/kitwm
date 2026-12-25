@@ -5018,6 +5018,13 @@ fn layer_rule_flags(
     if namespace.eq_ignore_ascii_case("bwliss-loading") {
         return (false, false);
     }
+    // Never blur the desktop marquee (click-drag selection box): it lives
+    // on its own overlay surface precisely so this holds without dropping
+    // the sheets/widgets frost, and it must win over any user layer rule
+    // that substring-matches the widget namespaces.
+    if namespace.eq_ignore_ascii_case("bwliss-widgets-selection") {
+        return (false, false);
+    }
     for rule in &settings.layer_rules {
         if let Some(want) = &rule.namespace {
             let want = want.trim();
@@ -6909,6 +6916,40 @@ pub fn draw_dnd_icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_layer_is_hardcoded_no_blur() {
+        use crate::settings::{LayerRuleConfig, Settings};
+        let mut settings = Settings::default();
+        // Even a catch-all user rule asking for blur must not frost the
+        // marquee surface, while the sheets surface keeps its rule.
+        settings.layer_rules = vec![
+            LayerRuleConfig {
+                namespace: Some("bwliss-widgets".into()),
+                layer: None,
+                blur: Some(true),
+                opaque: None,
+            },
+            LayerRuleConfig {
+                namespace: Some("bwliss-widgets-sheets".into()),
+                layer: Some("overlay".into()),
+                blur: Some(true),
+                opaque: None,
+            },
+        ];
+        assert_eq!(
+            layer_rule_flags(&settings, "bwliss-widgets-selection", "overlay"),
+            (false, false)
+        );
+        assert_eq!(
+            layer_rule_flags(&settings, "BWliss-Widgets-Selection", "overlay"),
+            (false, false)
+        );
+        assert_eq!(
+            layer_rule_flags(&settings, "bwliss-widgets-sheets", "overlay"),
+            (true, false)
+        );
+    }
 
     #[test]
     fn lagging_geometry_transform_preserves_window_inset() {
