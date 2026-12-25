@@ -316,6 +316,24 @@ impl XdgActivationHandler for Kitwm {
                 tracing::debug!(%class, "ignoring activation request for *.exe app");
                 return;
             }
+            let (target_tags, view_active) = self
+                .views
+                .first()
+                .map(|view| {
+                    let tags = view
+                        .clients
+                        .iter()
+                        .find(|client| client.window == window)
+                        .map(|client| client.tags);
+                    (tags, view.active_tags)
+                })
+                .unwrap_or((None, 0));
+            if let Some(tags) = target_tags {
+                if tags != 0 && (tags & view_active) == 0 {
+                    let ws_index = tags.trailing_zeros();
+                    self.switch_tag(ws_index);
+                }
+            }
             self.focus_window(Some(window));
         }
     }

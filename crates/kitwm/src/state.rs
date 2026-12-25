@@ -426,20 +426,6 @@ pub struct Kitwm {
             Layer,
         ),
     >,
-    /// Per-band unified blurred-backdrop cache (Top/Overlay/Bottom):
-    /// band discriminant -> (layer version, capture rect, blur
-    /// options, blurred texture, sharp capture). One capture+blur
-    /// per band per backdrop version instead of one per surface.
-    pub layer_band_blur_cache: std::collections::HashMap<
-        u8,
-        (
-            u64,
-            Rectangle<i32, smithay::utils::Physical>,
-            (u8, f64, bool, u32, bool),
-            glint::vulkan::VulkanTexture,
-            glint::vulkan::VulkanTexture,
-        ),
-    >,
     /// Per-surface alpha-mask textures for layer Glass: wl_surface
     /// object id -> (element commit key, geometry, scale bits, band,
     /// offscreen render of the surface elements at the origin). The
@@ -612,6 +598,16 @@ pub struct Kitwm {
     pub kb_layout_index: usize,
     /// Last XKB RMLVO settings applied to the seat keyboard.
     applied_xkb: (String, String, String),
+    /// Cross-process lock-free state segment published for Bwliss-Shell.
+    pub atomical: Option<std::sync::Arc<std::sync::Mutex<atomical::SharedStateWriter>>>,
+    /// Cross-process lock-free control signal watched for live keybind reloads.
+    pub keybinds_sig: Option<atomical::KeybindsSignal>,
+    /// Last applied `keybinds_sig.version()`.
+    pub keybinds_last_rev: u64,
+    /// Effective release bindings (`settings.bindrs` + `keybinds.json` overrides).
+    pub effective_bindrs: Vec<crate::settings::BindingConfig>,
+    /// Shared bounded worker pool for off-thread compositor tasks (e.g. PAM).
+    pub workers: atomical::WorkerPool,
     /// Caps lock state from the last keyboard event.
     pub caps_lock: bool,
     /// Group id counter for groupjoin.
@@ -861,6 +857,15 @@ impl Kitwm {
             settings.input.xkb_options.clone(),
         );
 
+        let user_binds_path = crate::keybinds_sync::user_keybinds_path();
+        let (init_press, init_release) = crate::keybinds_sync::merge_user_keybinds(
+            &settings.bindings,
+            &settings.bindrs,
+            user_binds_path.as_deref(),
+        );
+        let keybinds_sig = atomical::KeybindsSignal::open_or_create_default();
+        let keybinds_last_rev = keybinds_sig.as_ref().map_or(0, |s| s.version());
+
         Self {
             start_time,
             display_handle: dh,
@@ -962,7 +967,6 @@ impl Kitwm {
             layer_seen_at: std::collections::HashMap::new(),
             decoration_requested: std::collections::HashMap::new(),
             layer_blur_cache: std::collections::HashMap::new(),
-            layer_band_blur_cache: std::collections::HashMap::new(),
             layer_mask_cache: std::collections::HashMap::new(),
             layer_scene_hash: 0,
             edge_resize_active: false,
@@ -981,7 +985,7 @@ impl Kitwm {
             x11_or_above: std::collections::HashMap::new(),
             x11_or_workspaces: std::collections::HashMap::new(),
             hovered_window: None,
-            keymap: crate::bindings::Keymap::from_bindings(&settings.bindings),
+            keymap: crate::bindings::Keymap::from_bindings(&init_press),
             titlebar_style: settings.titlebar.clone(),
             titlebar_revision: 0,
             settings_fp: 0,
@@ -1026,6 +1030,17 @@ impl Kitwm {
             key_mode: "default".to_string(),
             kb_layout_index: 0,
             applied_xkb,
+            atomical: atomical::SharedStateWriter::create_default()
+                .ok()
+                .map(|w| std::sync::Arc::new(std::sync::Mutex::new(w))),
+            keybinds_sig,
+            keybinds_last_rev,
+            effective_bindrs: init_release,
+            workers: atomical::WorkerPool::new(atomical::WorkerPoolConfig {
+                name: "kit-worker".to_owned(),
+                threads: 2,
+                max_queue: 64,
+            }),
             caps_lock: false,
             next_group_id: 1,
             kb_grab: None,
@@ -2058,6 +2073,32 @@ impl Kitwm {
     /// Resets idle timers after input activity.
     pub fn notify_idle_activity(&mut self) {
         self.idle_notifier_state.notify_activity(&self.seat);
+        if let Some(atomical) = &self.atomical {
+            if let Ok(mut writer) = atomical.lock() {
+                let now_ns = atomical::monotonic_now_ns();
+                let (px, py) = self
+                    .seat
+                    .get_pointer()
+                    .map(|p| {
+                        let loc = p.current_location();
+                        (loc.x as f32, loc.y as f32)
+                    })
+                    .unwrap_or((0.0, 0.0));
+                let inhibitors = self.idle_inhibited_surfaces.len() as u32;
+                let locked = u8::from(self.session_locked);
+                writer.update(|s| {
+                    s.activity_ns = now_ns;
+                    s.activity_rev = s.activity_rev.wrapping_add(1);
+                    if s.pointer_x != px || s.pointer_y != py {
+                        s.pointer_x = px;
+                        s.pointer_y = py;
+                        s.pointer_rev = s.pointer_rev.wrapping_add(1);
+                    }
+                    s.inhibitor_count = inhibitors;
+                    s.locked = locked;
+                });
+            }
+        }
     }
 
     /// Whether the focused surface currently inhibits compositor shortcuts.
@@ -3346,7 +3387,7 @@ impl Kitwm {
         fallback.set_checking();
         let user = crate::auth::current_user();
         let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        self.workers.submit(move || {
             let _ = sender.send(crate::auth::authenticate(&user, &password));
         });
         self.lock_auth = Some(receiver);
@@ -3431,6 +3472,14 @@ impl Kitwm {
                 }
             }
         }
+        if let Some(sig) = self.keybinds_sig.as_ref() {
+            let rev = sig.version();
+            if rev != self.keybinds_last_rev {
+                self.keybinds_last_rev = rev;
+                self.rebuild_keymap();
+                tracing::info!(rev, "reloaded user keybinds via libatomical");
+            }
+        }
         if self.last_config_poll.elapsed() < std::time::Duration::from_millis(250) {
             return;
         }
@@ -3464,7 +3513,15 @@ impl Kitwm {
     pub fn stop_python_config(&mut self) {
         if let Some(mut child) = self.python_config.take() {
             let _ = child.kill();
-            let _ = child.wait();
+            // Bounded reap so a hung child cannot stall compositor logout.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) if std::time::Instant::now() >= deadline => break,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
         }
     }
 
@@ -3705,10 +3762,22 @@ impl Kitwm {
         tracing::info!(enabled = want, "KDE server decoration global toggled");
     }
 
+    /// Recompiles press and release keymaps from `settings` + `~/.config/bwliss/keybinds.json`.
+    pub fn rebuild_keymap(&mut self) {
+        let user_binds_path = crate::keybinds_sync::user_keybinds_path();
+        let (press, release) = crate::keybinds_sync::merge_user_keybinds(
+            &self.settings.bindings,
+            &self.settings.bindrs,
+            user_binds_path.as_deref(),
+        );
+        self.keymap = crate::bindings::Keymap::from_bindings(&press);
+        self.effective_bindrs = release;
+    }
+
     /// Re-applies the current settings to live state.
     pub fn apply_config(&mut self) {
         self.settings_fp = crate::scene::settings_fingerprint(&self.settings);
-        self.keymap = crate::bindings::Keymap::from_bindings(&self.settings.bindings);
+        self.rebuild_keymap();
         let wanted_xkb = (
             self.settings.input.xkb_layout.clone(),
             self.settings.input.xkb_variant.clone(),
@@ -4446,6 +4515,7 @@ impl Kitwm {
                     self.seen_window_geometry.remove(&client.id);
                     self.geometry_configure_guard.remove(&client.id);
                     self.geometry_configure_history.remove(&client.id);
+                    self.backdrop_cache.remove(&client.id);
                     if let Some(handle) = client.foreign.take() {
                         handle.send_closed();
                     }
@@ -4705,6 +4775,51 @@ impl Kitwm {
 
     /// Pings IPC watch subscribers that state changed (throttled).
     pub fn publish_ipc(&self) {
+        if let Some(atomical) = &self.atomical {
+            if let Ok(mut writer) = atomical.lock() {
+                let layouts = self.keyboard_layouts();
+                let index = self.kb_layout_index.min(layouts.len().saturating_sub(1));
+                let layout = layouts.get(index).copied().unwrap_or("us");
+                let active_ws = self
+                    .views
+                    .first()
+                    .map(|view| view.active_tags.trailing_zeros().saturating_add(1))
+                    .unwrap_or(1);
+                let output_count = self.views.len().max(1) as u32;
+                let fullscreen = u8::from(
+                    self.views
+                        .iter()
+                        .flat_map(|v| v.clients.iter())
+                        .any(|c| c.fullscreen),
+                );
+                let locked = u8::from(self.session_locked);
+                let inhibitors = self.idle_inhibited_surfaces.len() as u32;
+                let focused_meta: Option<(u64, String, String)> =
+                    self.focused.as_ref().and_then(|win| {
+                        let (title, app_id) = window_title(win);
+                        self.views
+                            .iter()
+                            .flat_map(|v| v.clients.iter())
+                            .find(|c| &c.window == win)
+                            .map(|c| (c.id, title, app_id))
+                    });
+                writer.update(|s| {
+                    s.client_rev = s.client_rev.wrapping_add(1);
+                    s.workspace_rev = s.workspace_rev.wrapping_add(1);
+                    s.active_workspace = active_ws;
+                    s.output_count = output_count;
+                    s.fullscreen = fullscreen;
+                    s.locked = locked;
+                    s.inhibitor_count = inhibitors;
+                    s.set_kb_layout(layout);
+                    if let Some((id, ref title, ref app_id)) = focused_meta {
+                        s.set_focused_window(id, title, app_id);
+                    } else {
+                        s.set_focused_window(0, "", "");
+                    }
+                });
+            }
+        }
         if let Some(ipc) = &self.ipc {
             ipc.events().publish("changed".to_string());
         }
@@ -4786,6 +4901,11 @@ impl Kitwm {
             || self.pending_workspace_switch.is_some()
             || self.workspace_transition.is_some()
             || self.genie.as_ref().is_some_and(|genie| genie.is_active())
+            || self.views.iter().any(|v| {
+                v.visible().iter().any(|c| {
+                    c.titlebar_visible && c.titlebar.marquee_active(&self.titlebar_style)
+                })
+            })
             || self.layer_seen_at.values().any(|t| {
                 now.checked_duration_since(*t).unwrap_or_default()
                     < self
@@ -5978,6 +6098,22 @@ impl Kitwm {
             }
         }
         if previous != self.focused {
+            if let Some(atomical) = &self.atomical {
+                if let Ok(mut writer) = atomical.lock() {
+                    if let Some(win) = &self.focused {
+                        let (title, app_id) = window_title(win);
+                        let id = self
+                            .views
+                            .iter()
+                            .flat_map(|v| v.clients.iter())
+                            .find(|c| &c.window == win)
+                            .map_or(0, |c| c.id);
+                        writer.set_focused_window(id, &title, &app_id);
+                    } else {
+                        writer.set_focused_window(0, "", "");
+                    }
+                }
+            }
             if let Some(previous) = previous {
                 self.emit_window_event("unfocus", &previous);
             }
@@ -6002,6 +6138,11 @@ impl Kitwm {
             || self.pending_maximize.is_some()
             || self.pending_workspace_switch.is_some()
             || self.genie.as_ref().is_some_and(|genie| genie.is_active())
+            || self.views.iter().any(|v| {
+                v.visible().iter().any(|c| {
+                    c.titlebar_visible && c.titlebar.marquee_active(&self.titlebar_style)
+                })
+            })
             || self
                 .views
                 .iter()
@@ -7183,6 +7324,12 @@ impl Kitwm {
     /// Executes a mango binding dispatcher.
     pub fn dispatch_binding(&mut self, action: &str, args: &[String]) {
         self.mark_dirty();
+        if action == "__bwliss_disabled" || action == "__lucid_disabled" {
+            return;
+        }
+        if crate::keybinds_sync::try_dispatch_media_key(self, action, args) {
+            return;
+        }
         // `client,<id>` may appear anywhere in the argument list.
         let client_pos = args.iter().position(|arg| arg == "client");
         let target_id: Option<u64> = client_pos

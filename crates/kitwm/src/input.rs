@@ -1041,7 +1041,7 @@ impl Kitwm {
                                         < std::time::Duration::from_millis(700)
                                 {
                                     let release_bindings =
-                                        state.settings.bindrs.clone();
+                                        state.effective_bindrs.clone();
                                     // Last definition wins, matching press
                                     // binding lookup (`Keymap::lookup`):
                                     // later config files (the trailing
@@ -1123,14 +1123,12 @@ impl Kitwm {
                         if key_state != KeyState::Pressed {
                             return FilterResult::Forward;
                         }
-                        if key_repeat {
-                            return FilterResult::Forward;
-                        }
                         let sym = handle.modified_sym();
-                        if state.config_error.is_some() && sym.raw() == xkb::KEY_Escape {
+                        if !key_repeat && state.config_error.is_some() && sym.raw() == xkb::KEY_Escape {
                             return FilterResult::Intercept(Shortcut::DismissError);
                         }
-                        if sym.raw() == xkb::KEY_Escape
+                        if !key_repeat
+                            && sym.raw() == xkb::KEY_Escape
                             && (state.overview.is_some() || state.switcher.is_some())
                         {
                             state.overview = None;
@@ -1150,10 +1148,22 @@ impl Kitwm {
                                 })
                             });
                         if let Some(binding) = binding {
+                            if key_repeat
+                                && !crate::keybinds_sync::is_repeatable_binding(
+                                    &binding.action,
+                                    &binding.args,
+                                    binding.key,
+                                )
+                            {
+                                return FilterResult::Forward;
+                            }
                             return FilterResult::Intercept(Shortcut::Binding(
                                 binding.action.clone(),
                                 binding.args.clone(),
                             ));
+                        }
+                        if key_repeat {
+                            return FilterResult::Forward;
                         }
                         // Development fallback when no config was supplied.
                         if !state.keymap.is_empty() || !modifiers.logo {

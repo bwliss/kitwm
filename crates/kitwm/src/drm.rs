@@ -150,9 +150,13 @@ fn write_ppm(
 /// the bounded timeout (so callers can drop async/tearing mode if the driver
 /// never delivers events for it).
 fn wait_flip(card: &Card) -> io::Result<bool> {
+    wait_flip_timeout(card, Duration::from_millis(120))
+}
+
+fn wait_flip_timeout(card: &Card, timeout: Duration) -> io::Result<bool> {
     // Short bound: a missing flip event must never freeze input or a
     // workspace switch. Normal vblank completions arrive in <= ~33ms.
-    let deadline = std::time::Instant::now() + Duration::from_millis(120);
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         // libseat/seatd hands us a non-blocking device fd, so an empty read is
         // reported as EAGAIN rather than an empty iterator.
@@ -363,6 +367,18 @@ fn apply_hdr_metadata(
     {
         tracing::warn!(?err, "setting HDR output metadata failed");
     }
+}
+
+fn drm_node_pci_ids(node: &smithay::reexports::drm::node::DrmNode) -> Option<(u32, u32)> {
+    let dev = node.dev_id();
+    let major = libc::major(dev);
+    let minor = libc::minor(dev);
+    let uevent = std::fs::read_to_string(format!("/sys/dev/char/{major}:{minor}/device/uevent")).ok()?;
+    let pci_id = uevent.lines().find_map(|line| line.strip_prefix("PCI_ID="))?;
+    let (v, d) = pci_id.split_once(':')?;
+    let vendor = u32::from_str_radix(v.trim(), 16).ok()?;
+    let device = u32::from_str_radix(d.trim(), 16).ok()?;
+    Some((vendor, device))
 }
 
 fn preferred_render_node() -> Option<smithay::reexports::drm::node::DrmNode> {
@@ -749,6 +765,15 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             init_vulkan(None)
         })
         .context("initializing Vulkan renderer")?;
+    if let (Some(atomical), Some(node)) = (&state.atomical, render_node.as_ref()) {
+        if let Ok(mut writer) = atomical.lock() {
+            let (vendor, device) = drm_node_pci_ids(node).unwrap_or((0, 0));
+            let dev = node.dev_id();
+            let major = libc::major(dev) as u32;
+            let minor = libc::minor(dev) as u32;
+            writer.set_gpu(vendor, device, major, minor);
+        }
+    }
     renderer
         .install_completion_wakeup(&event_loop.handle())
         .context("installing the Vulkan completion wakeup")?;
@@ -806,23 +831,8 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
 
     let mut buffers = Vec::new();
     let mut framebuffers = Vec::new();
-    // Three scanout buffers: the flip wait is deferred to just before
-    // the next flip is queued (see the present path), so the buffer
-    // being written may lag the queued flip by a frame; rotation over
-    // three buffers keeps the write target one extra frame clear of
-    // the buffer the kernel is still scanning out.
-    for _ in 0..3 {
-        let mut dumb = card
-            .create_dumb_buffer((width, height), DrmFourcc::Xrgb8888, 32)
-            .context("creating dumb buffer")?;
-        let fb = card
-            .add_framebuffer(&mut dumb, 24, 32)
-            .context("adding framebuffer")?;
-        buffers.push(dumb);
-        framebuffers.push(fb);
-    }
 
-    // Zero-copy GBM present (probed; falls back to readback above).
+    // Zero-copy GBM present (probed; falls back to readback + dumb buffers).
     // Cursor-only replay is opt-in (KIT_CURSOR_ONLY). Sampling the GBM
     // scanout target into a scratch texture fails (the imported scanout
     // image is not a valid sample source), so the copy only runs when
@@ -872,6 +882,20 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             24,
             32,
         );
+    }
+    // Only allocate CPU-mapped dumb scanout buffers when GBM zero-copy is
+    // unavailable (saves 24 MiB at 1080p / ~99 MiB at 4K on modern GPUs).
+    if gbm_present.is_none() {
+        for _ in 0..3 {
+            let mut dumb = card
+                .create_dumb_buffer((width, height), DrmFourcc::Xrgb8888, 32)
+                .context("creating dumb buffer")?;
+            let fb = card
+                .add_framebuffer(&mut dumb, 24, 32)
+                .context("adding framebuffer")?;
+            buffers.push(dumb);
+            framebuffers.push(fb);
+        }
     }
     state.hdr_active = target_format == Fourcc::Xrgb2101010;
     // Without connector metadata the panel stays in SDR range even
@@ -953,9 +977,13 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         .map_err(|err| anyhow::anyhow!("inserting the libinput event source: {err:?}"))?;
 
     let saved_crtc = card.get_crtc(crtc_handle).ok();
+    let initial_fb = gbm_present
+        .as_ref()
+        .map(|gbm| gbm.framebuffers[0])
+        .or_else(|| framebuffers.first().copied());
     card.set_crtc(
         crtc_handle,
-        Some(framebuffers[0]),
+        initial_fb,
         (0, 0),
         &[connector_handle],
         Some(mode),
@@ -964,20 +992,22 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     apply_hdr_metadata(&card, connector_handle, hdr_metadata);
     tracing::info!("modeset done; entering render loop");
 
-    // SIGTERM/SIGINT from the session manager or the user should leave the VT
-    // cleanly rather than being killed mid-flip.
+    // SIGTERM/SIGINT/SIGHUP from the session manager or the user should leave
+    // the VT cleanly rather than hanging until SDDM is killed.
     match smithay::reexports::calloop::signals::Signals::new(&[
         smithay::reexports::calloop::signals::Signal::SIGTERM,
         smithay::reexports::calloop::signals::Signal::SIGINT,
+        smithay::reexports::calloop::signals::Signal::SIGHUP,
     ]) {
         Ok(signals) => {
             event_loop
                 .handle()
-                .insert_source(signals, |_, _, state| {
+                .insert_source(signals, |sig, _, state| {
                     // LoopSignal::stop only affects EventLoop::run; this
                     // manual loop polls quit_requested (below), so a
                     // session-manager SIGTERM must set the flag too or
                     // the compositor would keep spinning on its VT.
+                    tracing::info!(?sig, "received termination signal; quitting");
                     state.quit_requested = true;
                     state.loop_signal.stop();
                 })
@@ -1040,29 +1070,47 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     state.start_xwayland(event_loop);
     loop {
         state.flush_window_sizes(false);
+        // Wake immediately on input/Wayland/IPC via epoll; sleep longer when
+        // idle so we do not spin at 125 Hz on a static desktop.
+        let dispatch_timeout = if state.frame_needed() {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(32)
+        };
         event_loop
-            .dispatch(Some(Duration::from_millis(8)), state)
+            .dispatch(Some(dispatch_timeout), state)
             .context("dispatching compositor events")?;
         // calloop 0.13 LoopSignal::stop only affects EventLoop::run;
         // the manual DRM loop must poll the quit flag itself.
         if state.quit_requested {
             tracing::info!("quit requested; exiting cleanly");
-            // Drain any in-flight page flip before restoring the CRTC and
-            // destroying scanout framebuffers so hybrid/nvidia-drm drivers
-            // don't leave the VT stuck black.
-            if flip_pending {
-                let _ = wait_flip(&card);
+            // Hard-exit watchdog so a stalled driver/libseat/Vulkan/PAM drop
+            // or blocking atexit handler during logout can never leave the VT
+            // stuck under SDDM.
+            let _ = std::thread::Builder::new()
+                .name("kit-exit-guard".to_owned())
+                .spawn(|| {
+                    std::thread::sleep(Duration::from_millis(600));
+                    // Safety: intentional immediate process termination on logout
+                    // timeout; bypasses potentially blocking Vulkan/driver atexit.
+                    unsafe {
+                        libc::_exit(0);
+                    }
+                });
+            let active_at_exit = session_active.load(std::sync::atomic::Ordering::SeqCst);
+            if flip_pending && active_at_exit {
+                let _ = wait_flip_timeout(&card, Duration::from_millis(40));
             }
-            // Close libseat input device fds and release background helpers.
             libinput_handle.suspend();
             libinput_devices.clear();
             state.stop_python_config();
             state.xwm = None;
+            if let Some(auth) = state.xauthority.take() {
+                let _ = std::fs::remove_file(auth);
+            }
             state.backdrop_cache.clear();
             state.layer_blur_cache.clear();
-            // Restore the CRTC that was active before kitwm started (or
-            // disable it cleanly) while we still hold DRM master.
-            if session_active.load(std::sync::atomic::Ordering::SeqCst) {
+            if active_at_exit {
                 let restored = saved_crtc.as_ref().is_some_and(|crtc| {
                     card.set_crtc(
                         crtc.handle(),
@@ -1088,10 +1136,16 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             if let Some(sock) = state.ipc_path() {
                 let _ = std::fs::remove_file(sock);
             }
+            // Drop GPU resources before releasing the DRM master/session handle.
+            drop(clean_scene);
+            drop(target);
+            drop(renderer);
             state.drm_session = None;
+            drop(_session);
             if direct {
                 let _ = card.release_master_lock();
             }
+            drop(card);
             break Ok(());
         }
         let active_now = session_active.load(std::sync::atomic::Ordering::SeqCst);
@@ -1610,7 +1664,11 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             }
         }
         let region = Rectangle::<i32, Buffer>::from_size(size);
-        let next = (current + 1) % framebuffers.len();
+        let buf_count = gbm_present
+            .as_ref()
+            .map_or_else(|| framebuffers.len(), |gbm| gbm.framebuffers.len())
+            .max(1);
+        let next = (current + 1) % buf_count;
         let flip_wait_start = std::time::Instant::now();
         let mut gbm_failed = false;
         let mut presented_via_gbm = false;
@@ -1714,6 +1772,18 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             }
         }
         if !presented_via_gbm {
+        if buffers.is_empty() {
+            for _ in 0..3 {
+                let mut dumb = card
+                    .create_dumb_buffer((width, height), DrmFourcc::Xrgb8888, 32)
+                    .context("creating lazy dumb buffer")?;
+                let fb = card
+                    .add_framebuffer(&mut dumb, 24, 32)
+                    .context("adding lazy framebuffer")?;
+                buffers.push(dumb);
+                framebuffers.push(fb);
+            }
+        }
         let pitch = buffers[next].pitch() as usize;
         {
             // Blit straight from the readback mapping: the previous

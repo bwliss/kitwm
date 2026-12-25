@@ -446,20 +446,20 @@ fn fonts() -> &'static Mutex<fontdb::Database> {
     FONTS.get_or_init(|| {
         let mut database = fontdb::Database::new();
         database.load_system_fonts();
-        // `load_system_fonts` consults fontconfig when available. Minimal
-        // images often ship fonts without a fontconfig file, so scan the
-        // standard directories as well.
-        for directory in [
-            "/usr/share/fonts",
-            "/usr/local/share/fonts",
-            "/usr/share/X11/fonts",
-        ] {
-            database.load_fonts_dir(directory);
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = std::path::PathBuf::from(home);
-            database.load_fonts_dir(home.join(".fonts"));
-            database.load_fonts_dir(home.join(".local/share/fonts"));
+        // Only fall back to manual directory scans when fontconfig yielded no faces.
+        if database.is_empty() {
+            for directory in [
+                "/usr/share/fonts",
+                "/usr/local/share/fonts",
+                "/usr/share/X11/fonts",
+            ] {
+                database.load_fonts_dir(directory);
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                let home = std::path::PathBuf::from(home);
+                database.load_fonts_dir(home.join(".fonts"));
+                database.load_fonts_dir(home.join(".local/share/fonts"));
+            }
         }
         Mutex::new(database)
     })
@@ -1691,6 +1691,86 @@ pub(crate) fn draw_text(
     }
 }
 
+/// Like [`draw_text`], with linear horizontal fade ramps of `fade_w` px at
+/// both clip edges so scrolling marquee titles dissolve smoothly.
+pub(crate) fn draw_text_faded(
+    pixels: &mut [u8],
+    stride: usize,
+    layout: &TextLayout,
+    x: f32,
+    baseline: f32,
+    clip: (f32, f32),
+    fade_w: f32,
+    color: [f32; 4],
+) {
+    let color = premultiply(color, 1.0);
+    let fade_w = fade_w.max(0.0);
+    let mut pen = x;
+    for (metrics, bitmap) in &layout.glyphs {
+        let left = pen + metrics.xmin as f32;
+        let top = baseline - metrics.ymin as f32 - metrics.height as f32;
+        for gy in 0..metrics.height {
+            for gx in 0..metrics.width {
+                let px = left + gx as f32;
+                let py = top + gy as f32;
+                if px < clip.0 || px >= clip.1 {
+                    continue;
+                }
+                let mut coverage = f32::from(bitmap[gy * metrics.width + gx]) / 255.0;
+                if coverage <= 0.0 {
+                    continue;
+                }
+                if fade_w > 0.0 {
+                    let dl = (px - clip.0) / fade_w;
+                    let dr = (clip.1 - px) / fade_w;
+                    let edge = dl.min(dr).clamp(0.0, 1.0);
+                    coverage *= edge;
+                    if coverage <= 0.001 {
+                        continue;
+                    }
+                }
+                let ix = px as i32;
+                let iy = py as i32;
+                if ix < 0 || iy < 0 {
+                    continue;
+                }
+                let Some(index) = pixel_index(pixels.len(), stride, ix, iy) else {
+                    continue;
+                };
+                let mut glyph = color;
+                glyph[0] *= coverage;
+                glyph[1] *= coverage;
+                glyph[2] *= coverage;
+                glyph[3] *= coverage;
+                blend(&mut pixels[index..index + 4], glyph);
+            }
+        }
+        pen += metrics.advance_width;
+    }
+}
+
+fn titlebar_marquee_enabled() -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    if let Ok(mut guard) = CACHE.lock() {
+        if let Some((at, enabled)) = *guard {
+            if at.elapsed() < Duration::from_secs(1) {
+                return enabled;
+            }
+        }
+        let enabled = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(".config/bwliss/preferences.json"))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("titlebarMarquee").and_then(|b| b.as_bool()))
+            .unwrap_or(true);
+        *guard = Some((Instant::now(), enabled));
+        return enabled;
+    }
+    true
+}
+
 /// Ink bounds of `layout` relative to its pen origin, as `(left, right)`
 /// with `right` exclusive. `None` when no glyph paints any pixel (e.g. a
 /// blank title), so callers can fall back to the advance width.
@@ -1817,7 +1897,7 @@ pub struct Bar {
     /// Shadow padding included around the texture.
     pub pad: i32,
     /// Cached title string.
-    title: String,
+    pub(crate) title: String,
     /// Cached app id.
     app_id: String,
     /// Cached focus state.
@@ -1860,6 +1940,7 @@ pub struct Bar {
     hover_anchor: usize,
     /// Last `glyph_always` mode applied, for `hover_animating`.
     last_glyph_always: bool,
+    last_marquee_active: bool,
 }
 
 /// A copy of the titlebar style with every raster dimension scaled
@@ -1931,6 +2012,7 @@ impl Bar {
             cluster_progress_cached: [0.0; 3],
             hover_anchor: 0,
             last_glyph_always: false,
+            last_marquee_active: false,
         }
     }
 
@@ -1997,6 +2079,12 @@ impl Bar {
             frozen,
             scale,
         );
+    }
+
+    /// Returns true when this titlebar's title overflowed on its last paint
+    /// and scrolling marquee is enabled, so KitWM keeps scheduling frames.
+    pub fn marquee_active(&self, _style: &Style) -> bool {
+        self.last_marquee_active && titlebar_marquee_enabled()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2093,6 +2181,7 @@ impl Bar {
             && self.cached_hover == self.hover
             && self.style_revision == style_revision
             && !hover_animating
+            && !self.marquee_active(style)
             && (0..3).all(|i| (hover_progress[i] - self.hover_progress_cached[i]).abs() < 0.004)
             && (0..3).all(|i| (reveal_progress[i] - self.cluster_progress_cached[i]).abs() < 0.004)
         {
@@ -2813,33 +2902,77 @@ impl Bar {
             if let Some(font) = titlebar_font(style) {
                 let full_layout =
                     cached_layout_spaced(&font, &self.title, style.font_size, style.font_letter_spacing);
-                let layout = ellipsized_title_layout(
-                    &font,
-                    &self.title,
-                    &full_layout,
-                    style.font_size,
-                    title_width,
-                    style.font_letter_spacing,
-                );
-                let x = title_draw_x(style.slot_title, title_x, title_width, &layout, shadow_pad);
                 let mut color = if focused {
                     style.foreground
                 } else {
                     style.foreground_unfocused
                 };
                 color[3] *= dim;
-                draw_text(
-                    &mut pixels,
-                    stride,
-                    &layout,
-                    x,
-                    shadow_pad as f32 + self.height as f32 * 0.5 + style.font_size * 0.35,
-                    (
-                        title_x + shadow_pad as f32,
-                        title_x + title_width + shadow_pad as f32,
-                    ),
-                    color,
+                let baseline =
+                    shadow_pad as f32 + self.height as f32 * 0.5 + style.font_size * 0.35;
+                let clip = (
+                    title_x + shadow_pad as f32,
+                    title_x + title_width + shadow_pad as f32,
                 );
+                let overflows = full_layout.width > title_width + 1.0;
+                self.last_marquee_active = overflows;
+                if titlebar_marquee_enabled() && overflows {
+                    static START: std::sync::OnceLock<std::time::Instant> =
+                        std::sync::OnceLock::new();
+                    let elapsed = START
+                        .get_or_init(std::time::Instant::now)
+                        .elapsed()
+                        .as_secs_f32();
+                    let loop_text = format!("{}     \u{2022}     ", self.title);
+                    let loop_layout = cached_layout_spaced(
+                        &font,
+                        &loop_text,
+                        style.font_size,
+                        style.font_letter_spacing,
+                    );
+                    let segment = loop_layout.width.max(title_width + 1.0);
+                    let hold = 0.9_f32;
+                    let speed = 1.0 / 0.035;
+                    let offset = if elapsed <= hold {
+                        0.0
+                    } else {
+                        ((elapsed - hold) * speed).rem_euclid(segment)
+                    };
+                    let fade_w = (14.0_f32).min(title_width * 0.2);
+                    let start_x = title_x + shadow_pad as f32 - offset;
+                    draw_text_faded(
+                        &mut pixels,
+                        stride,
+                        &loop_layout,
+                        start_x,
+                        baseline,
+                        clip,
+                        fade_w,
+                        color,
+                    );
+                    draw_text_faded(
+                        &mut pixels,
+                        stride,
+                        &loop_layout,
+                        start_x + segment,
+                        baseline,
+                        clip,
+                        fade_w,
+                        color,
+                    );
+                } else {
+                    let layout = ellipsized_title_layout(
+                        &font,
+                        &self.title,
+                        &full_layout,
+                        style.font_size,
+                        title_width,
+                        style.font_letter_spacing,
+                    );
+                    let x =
+                        title_draw_x(style.slot_title, title_x, title_width, &layout, shadow_pad);
+                    draw_text(&mut pixels, stride, &layout, x, baseline, clip, color);
+                }
             }
         }
 

@@ -18,6 +18,7 @@ mod genie_warp;
 mod grabs;
 mod input;
 mod input_ext;
+mod keybinds_sync;
 mod lock_screen;
 mod native_window;
 mod nested;

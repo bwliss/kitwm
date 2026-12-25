@@ -240,6 +240,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "atomical"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -954,6 +961,7 @@ checksum = "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"
 name = "glint"
 version = "0.1.0"
 dependencies = [
+ "atomical",
  "bytemuck",
  "cosmic-text",
  "fontdb 0.23.0",
@@ -1287,6 +1295,7 @@ name = "kitwm"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "atomical",
  "bitflags 2.13.2",
  "calloop",
  "fontdb 0.24.0",
