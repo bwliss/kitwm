@@ -736,7 +736,8 @@ fn refresh_window_chrome(
                     < std::time::Duration::from_secs(2);
                 let bar_steady = entry.bar_applied.as_ref() == Some(&title_sig)
                     && bar_fresh
-                    && !client.titlebar.hover_animating();
+                    && !client.titlebar.hover_animating()
+                    && !client.titlebar.marquee_active(&style);
                 let border_steady = entry.border_applied.as_ref() == Some(&border_sig)
                     && border_fresh;
                 // Titlebar rebuilds are ~3ms: never defer (a deferred
