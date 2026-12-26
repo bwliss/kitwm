@@ -302,26 +302,13 @@ impl Fonts {
                 .ok()
                 .map(Arc::new)
         };
-
-        let regular = embedded(include_bytes!("../../assets/fonts/RobotoFlex-Regular.ttf"))
-            .or_else(|| {
-                find_font(
-                    &dirs,
-                    &[
-                        "RobotoFlex-Regular.ttf",
-                        "DejaVuSans.ttf",
-                        "NotoSans-Regular.ttf",
-                        "LiberationSans-Regular.ttf",
-                        "Cantarell-Regular.ttf",
-                    ],
-                )
-                .and_then(|p| load_font_file(&p))
-            });
-        let medium = embedded(include_bytes!("../../assets/fonts/RobotoFlex-Medium.ttf"))
+        let regular = embedded(include_bytes!("../../assets/fonts/AlloVariable-400.ttf"))
+            .or_else(|| find_font(&dirs, &["DejaVuSans.ttf", "NotoSans-Regular.ttf"])
+                .and_then(|path| load_font_file(&path)));
+        let medium = embedded(include_bytes!("../../assets/fonts/AlloVariable-500.ttf"))
             .or_else(|| regular.clone());
-        let bold = embedded(include_bytes!("../../assets/fonts/RobotoFlex-Bold.ttf"))
-            .or_else(|| medium.clone())
-            .or_else(|| regular.clone());
+        let bold = embedded(include_bytes!("../../assets/fonts/AlloVariable-700.ttf"))
+            .or_else(|| medium.clone());
         let symbols =
             embedded(include_bytes!("../../assets/fonts/MaterialSymbolsRounded-Outlined.ttf"));
         let symbols_filled =

@@ -1,7 +1,6 @@
 //! Kit's layout engine, independent of Wayland and Smithay.
 
 #![deny(unsafe_op_in_unsafe_fn)]
-#![warn(missing_docs)]
 
 use serde::{Deserialize, Serialize};
 

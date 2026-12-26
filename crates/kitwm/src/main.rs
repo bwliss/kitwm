@@ -56,6 +56,7 @@ usage: kitwm [options]
       --xwayland-display <n>
                         use X11 display :<n> for XWayland
       --window-size <WxH> nested window size (default 1280x800)
+      --drm             run on a direct display from a VT
       --version         print the version
   -h, --help            show this help
 ";
@@ -86,7 +87,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.config_path = config_path.clone();
 
     unsafe {
-        std::env::set_var("XDG_CURRENT_DESKTOP", "Kit");
+        if std::env::var_os("BWLISS_PACKAGED_SESSION").is_none() {
+            std::env::set_var("XDG_CURRENT_DESKTOP", "Kit");
+        }
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
         if let Some(path) = state.ipc_path() {
             std::env::set_var("KIT_INSTANCE_SIGNATURE", path);
@@ -111,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
-        return crate::drm::run_drm(&mut event_loop, &mut state);
+        return crate::drm::run_drm(&mut event_loop, &mut state, options.command);
     }
 
     crate::nested::init_nested(&mut event_loop, &mut state, options.window_size)?;

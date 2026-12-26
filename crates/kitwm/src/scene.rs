@@ -6167,7 +6167,7 @@ pub fn draw_switcher(
             pixels[idx + 3] = (a * 255.0) as u8;
         }
     }
-    if let Some(font) = crate::titlebar::load_font("Google Sans Flex", 600) {
+    if let Some(font) = crate::titlebar::load_font("Allo Variable", 600) {
         let font_size = 15.0 * scale as f32;
         for (i, (_, title, _)) in windows.iter().enumerate() {
             let y = (6.0 * scale) as i32 + i as i32 * row_h;

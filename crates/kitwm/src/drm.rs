@@ -221,8 +221,9 @@ fn make_output(state: &mut Kitwm, mode: Mode) -> Output {
 pub fn run_drm(
     event_loop: &mut EventLoop<'static, Kitwm>,
     state: &mut Kitwm,
+    command: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    inner(event_loop, state).map_err(|err| {
+    inner(event_loop, state, command).map_err(|err| {
         Box::new(std::io::Error::other(format!("{err:#}"))) as Box<dyn std::error::Error>
     })
 }
@@ -549,7 +550,11 @@ fn wait_target_idle(
     Ok(())
 }
 
-fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyhow::Result<()> {
+fn inner(
+    event_loop: &mut EventLoop<'static, Kitwm>,
+    state: &mut Kitwm,
+    command: Option<String>,
+) -> anyhow::Result<()> {
     use smithay::backend::session::{Event as SessionEvent, Session as _, libseat::LibSeatSession};
 
     let path = default_drm_path();
@@ -977,6 +982,9 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     let _ = renderer.poll_shader_preparation();
     state.ensure_dmabuf_global(&mut renderer);
     state.start_xwayland(event_loop);
+    if let Some(command) = command {
+        crate::spawn(command);
+    }
     loop {
         state.poll_shm_commands();
         state.flush_window_sizes(false);

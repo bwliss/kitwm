@@ -36,14 +36,11 @@ impl Overlay {
         let width = (output.w as f32 * 0.78).round() as i32;
         let width = width.clamp(460, 980).min(output.w.max(1));
         let body_font = load_font("Google Sans Code", 400)
-            .or_else(|| load_font("Roboto Mono", 400))
             .or_else(|| load_font("DejaVu Sans Mono", 400))
             .or_else(|| load_font("sans-serif", 400));
-        let title_font = load_font("Google Sans Flex", 850)
-            .or_else(|| load_font("Plus Jakarta Sans", 800))
+        let title_font = load_font("Allo Variable", 850)
             .or_else(|| load_font("sans-serif", 700));
-        let sans_font = load_font("Plus Jakarta Sans", 700)
-            .or_else(|| load_font("Roboto Flex", 500))
+        let sans_font = load_font("Allo Variable", 700)
             .or_else(|| load_font("sans-serif", 500));
         let lines = wrap(
             &message,

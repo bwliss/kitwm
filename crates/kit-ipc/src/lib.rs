@@ -1,7 +1,6 @@
 //! Kit's IPC socket and command grammar.
 
 #![deny(unsafe_op_in_unsafe_fn)]
-#![warn(missing_docs)]
 
 mod protocol;
 mod server;

@@ -193,7 +193,7 @@ impl Default for Style {
             shadow_size: 18,
             shadow_blur: 16.0,
             shadow_color: [0.0, 0.0, 0.0, 0.4],
-            font: "Google Sans Flex".into(),
+            font: "Allo Variable".into(),
             font_size: 15.0,
             font_weight: 700,
             font_letter_spacing: 0.0,
@@ -352,7 +352,7 @@ impl Style {
 
         self.font = self.font.trim().to_owned();
         if self.font.is_empty() {
-            self.font = "Google Sans Flex".into();
+            self.font = "Allo Variable".into();
         }
         self.fallback_font = self.fallback_font.trim().to_owned();
         for name in [&mut self.font, &mut self.fallback_font] {
@@ -575,9 +575,9 @@ pub(crate) fn load_font(family: &str, weight: u16) -> Option<Arc<Font>> {
             tracing::warn!(
                 family,
                 weight,
-                "system font drops glyphs in fontdue; falling back to bundled Google Sans Flex"
+                "system font drops glyphs in fontdue; falling back to bundled Allo Variable"
             );
-            crate::fonts::face("Google Sans Flex", weight)
+            crate::fonts::face("Allo Variable", weight)
                 .and_then(|bytes| Font::from_bytes(bytes, FontSettings::default()).ok())
                 .map(Arc::new)
                 .or(Some(font))
@@ -2935,7 +2935,7 @@ mod tests {
 
     #[test]
     fn letter_spacing_adds_between_glyphs_only() {
-        let font = load_font("Google Sans Flex", 600).expect("bundled font");
+        let font = load_font("Allo Variable", 600).expect("bundled font");
         let plain = layout_text(&font, "abc", 15.0);
         let spaced = layout_text_spaced(&font, "abc", 15.0, 2.0);
         assert!((spaced.width - plain.width - 4.0).abs() < 0.01);
@@ -2975,15 +2975,13 @@ mod tests {
     fn sanitize_trims_font_family_and_defaults_empty() {
         let mut style = Style::default();
         style.font = "  Inter  ".into();
-        style.fallback_font = "  Roboto Flex ".into();
+        style.fallback_font = "  Allo Variable ".into();
         style.sanitize();
         assert_eq!(style.font, "Inter");
-        assert_eq!(style.fallback_font, "Roboto Flex");
-
+        assert_eq!(style.fallback_font, "Allo Variable");
         style.font = "   ".into();
         style.sanitize();
-        assert_eq!(style.font, "Google Sans Flex");
-
+        assert_eq!(style.font, "Allo Variable");
         style.font = "é".repeat(200);
         style.sanitize();
         assert!(style.font.len() <= 256);
@@ -3095,7 +3093,7 @@ mod tests {
 
     #[test]
     fn long_title_ellipsizes_by_measured_advance() {
-        let font = load_font("Google Sans Flex", 700).expect("bundled font");
+        let font = load_font("Allo Variable", 700).expect("bundled font");
         let title = "A Very Long Window Title That Should Overflow";
         let full = cached_layout(&font, title, 15.0);
         assert!(full.width > 80.0, "fixture title must overflow: {}", full.width);

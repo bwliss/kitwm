@@ -228,8 +228,7 @@ impl FallbackLock {
 }
 
 fn font() -> Option<std::sync::Arc<Font>> {
-    load_font("Roboto Flex", 400)
-        .or_else(|| load_font("Google Sans Flex", 400))
+    load_font("Allo Variable", 400)
         .or_else(|| load_font("DejaVu Sans", 400))
         .or_else(|| load_font("sans-serif", 400))
 }
@@ -370,8 +369,7 @@ fn paint(
     let Some(font) = font else {
         return pixels;
     };
-    let title_font = load_font("Plus Jakarta Sans", 800)
-        .or_else(|| load_font("Google Sans Flex", 850))
+    let title_font = load_font("Allo Variable", 800)
         .or_else(|| load_font("sans-serif", 800));
     let title_font = title_font.as_deref().unwrap_or(font);
     let title = layout_text(title_font, TITLE, 36.0);
@@ -605,7 +603,7 @@ fn paint(
             ],
         );
     }
-    let hint_font = load_font("Roboto Flex", 500);
+    let hint_font = load_font("Allo Variable", 500);
     let hint_font = hint_font.as_deref().unwrap_or(font);
     let hint = layout_text(hint_font, "Press Enter to unlock", 11.5);
     let hint_alpha = ((elapsed.as_secs_f32() - 0.3) / 0.3).clamp(0.0, 1.0) * 0.66;
