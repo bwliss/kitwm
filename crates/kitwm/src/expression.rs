@@ -1,20 +1,14 @@
 //! Window event expressions.
-//!
-//! Hyprland-style rules need a small, safe expression language: configuration
-//! supplies strings, and the compositor evaluates them against a snapshot of a
-//! window. There is no code execution here, no regex engine and no allocation
-//! proportional to the input beyond the expression itself.
 
 use std::fmt;
 
-/// A value produced by an expression.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
-    /// Text.
+
     Text(String),
-    /// Number.
+
     Number(f64),
-    /// Boolean.
+
     Bool(bool),
 }
 
@@ -44,46 +38,45 @@ impl Value {
     }
 }
 
-/// Properties of a window visible to expressions.
 #[derive(Clone, Debug, Default)]
 pub struct WindowData {
-    /// Stable Kit client id.
+
     pub id: u64,
-    /// Current title.
+
     pub title: String,
-    /// App id for Wayland clients or class for X11 clients.
+
     pub class: String,
-    /// App id / class at map time.
+
     pub initial_title: String,
-    /// Title at map time.
+
     pub initial_class: String,
-    /// Whether the window is XWayland.
+
     pub xwayland: bool,
-    /// Content x position.
+
     pub x: i32,
-    /// Content y position.
+
     pub y: i32,
-    /// Content width.
+
     pub width: i32,
-    /// Content height.
+
     pub height: i32,
-    /// Active workspace number (1-based).
+
     pub workspace: u32,
-    /// Output name.
+
     pub monitor: String,
-    /// Keyboard focus.
+
     pub focused: bool,
-    /// Floating state.
+
     pub floating: bool,
-    /// Fullscreen state.
+
     pub fullscreen: bool,
-    /// Maximized state.
+
     pub maximized: bool,
-    /// Minimized state.
+
     pub minimized: bool,
-    /// Whether a compositor titlebar is shown.
+
     pub titlebar: bool,
-    /// Event that triggered the evaluation.
+
     pub event: String,
 }
 
@@ -117,7 +110,6 @@ impl WindowData {
     }
 }
 
-/// Expression error with a stable message for the configuration overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     message: String,
@@ -139,12 +131,10 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Parses and validates an expression without a window.
 pub fn validate(source: &str) -> Result<(), Error> {
     Parser::new(source)?.parse_all().map(|_| ())
 }
 
-/// Evaluates an expression against a window snapshot.
 pub fn evaluate(source: &str, window: &WindowData) -> Result<bool, Error> {
     let expression = Parser::new(source)?.parse_all()?;
     Ok(expression.eval(window)?.truthy())
@@ -505,7 +495,6 @@ fn call(name: &str, arguments: &[Value]) -> Result<Value, Error> {
     }
 }
 
-/// Glob matching with `*` and `?`. No regex backtracking or allocation.
 fn glob_match(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();

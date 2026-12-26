@@ -63,8 +63,6 @@ use smithay::wayland::{
     xdg_activation::XdgActivationState,
 };
 
-/// An SHM capture batch whose GPU readback was submitted on an
-/// earlier present and has not landed yet.
 pub struct PendingShmReadback {
     pub readback: glint::vulkan::PendingNativeReadback,
     pub ext: Vec<crate::handlers::screencopy::PendingCapture>,
@@ -74,19 +72,14 @@ pub struct PendingShmReadback {
     pub height: i32,
 }
 
-/// Workspace ownership of an unmanaged X11 override-redirect window
-/// (Wine splash/menus/tooltips). Assigned when the window maps so it stays
-/// on its app's workspace instead of following workspace switches.
 #[derive(Clone, Debug)]
 pub struct X11OrWorkspace {
-    /// Tag bitmask where this OR window belongs.
+
     pub tags: u32,
-    /// Special workspace name it belongs to, if any.
+
     pub special: Option<String>,
 }
 
-/// Maximize/unmaximize waiting for its old-appearance snapshot
-/// (mirrors the workspace-switch deferral pattern).
 #[derive(Clone, Debug)]
 pub struct PendingMaximize {
     pub window: smithay::desktop::Window,
@@ -95,12 +88,6 @@ pub struct PendingMaximize {
     pub old_outer: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
 }
 
-
-/// Writes an Xauth file with one wild-family MIT-MAGIC-COOKIE-1
-/// entry for `display`, so XWayland can run with `-auth` and
-/// clients (plus flatpak fallback-x11) present the cookie via
-/// XAUTHORITY. The wild family matches any address; the display
-/// number still has to match.
 fn write_xwayland_auth(path: &std::path::Path, display: u32) -> std::io::Result<()> {
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -133,223 +120,185 @@ pub struct Kitwm {
     pub space: Space<Window>,
     pub loop_signal: LoopSignal,
 
-    // Smithay State
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
     pub xdg_decoration_state: XdgDecorationState,
-    /// KDE legacy server-decoration global. GTK4/GTK3 ignore
-    /// xdg-decoration and pick CSD vs SSD from this global's presence.
-    /// Advertised only while titlebars are enabled; toggled live.
+
     pub kde_decoration_state: KdeDecorationState,
     kde_decoration_enabled: bool,
-    /// xdg-toplevel-icon manager (protocol-supplied window icons).
+
     pub toplevel_icon_manager:
         smithay::wayland::xdg_toplevel_icon::XdgToplevelIconManager,
-    /// Protocol icon buffers per toplevel surface id.
+
     pub protocol_icons: std::collections::HashMap<
         smithay::reexports::wayland_server::backend::ObjectId,
         Vec<(smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer, i32)>,
     >,
-    /// Desktop-file icon resolution cache by app id.
+
     pub icon_cache: std::collections::HashMap<
         String,
         Option<std::sync::Arc<crate::appicon::DecodedIcon>>,
     >,
-    /// XWayland shell protocol state.
+
     pub xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState,
-    /// XWayland keyboard grab protocol state.
+
     pub xwayland_keyboard_grab_state:
         smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrabState,
-    /// Running X11 window manager, once XWayland is ready.
+
     pub xwm: Option<smithay::xwayland::X11Wm>,
-    /// A static handle to the compositor loop, for XWayland.
+
     pub loop_handle: Option<smithay::reexports::calloop::LoopHandle<'static, Kitwm>>,
-    /// X11 display number assigned by XWayland.
+
     pub xdisplay: Option<u32>,
-    /// XWayland auth cookie file, exported as XAUTHORITY.
+
     pub xauthority: Option<std::path::PathBuf>,
-    /// Autostart burst deferred until XWayland is ready, and when
-    /// it was armed (timeout fallback lives in maybe_run_autostart).
+
     autostart_pending_since: Option<std::time::Instant>,
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
     pub seat_state: SeatState<Kitwm>,
     pub data_device_state: DataDeviceState,
-    /// Drag-and-drop icon surface published by the source client.
+
     pub dnd_icon: Option<WlSurface>,
     pub layer_shell_state: WlrLayerShellState,
     pub popups: PopupManager,
-    /// wp-fractional-scale-v1 manager.
+
     pub fractional_scale_state: FractionalScaleManagerState,
-    /// wp-viewporter state.
+
     pub viewporter_state: ViewporterState,
-    /// wp-single-pixel-buffer-v1 state.
+
     pub single_pixel_state: SinglePixelBufferState,
-    /// wp-alpha-modifier-v1 state.
+
     pub alpha_modifier_state: AlphaModifierState,
-    /// wp-presentation-time state.
+
     pub presentation_state: PresentationState,
-    /// wp-cursor-shape-v1 state.
+
     pub cursor_shape_state: CursorShapeManagerState,
-    /// Pointer constraints state.
+
     pub pointer_constraints_state: PointerConstraintsState,
-    /// Relative pointer manager state.
+
     pub relative_pointer_state: RelativePointerManagerState,
-    /// Pointer gestures manager state.
+
     pub pointer_gestures_state: PointerGesturesState,
-    /// Keyboard shortcuts inhibit manager state.
+
     pub shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
-    /// zwp-primary-selection-v1 state.
+
     pub primary_selection_state: PrimarySelectionState,
-    /// ext-data-control-v1 state.
+
     pub ext_data_control_state: ExtDataControlState,
-    /// wlr-data-control-unstable-v1 state.
+
     pub wlr_data_control_state: WlrDataControlState,
-    /// ext-idle-notify-v1 state, driven from input activity.
+
     pub idle_notifier_state: IdleNotifierState<Self>,
-    /// ext-idle-inhibit-v1 manager state.
+
     pub idle_inhibit_state: IdleInhibitManagerState,
-    /// Surfaces currently inhibiting idle.
+
     pub idle_inhibited_surfaces: Vec<WlSurface>,
-    /// Active keyboard-shortcut inhibitors.
+
     pub shortcuts_inhibitors: Vec<KeyboardShortcutsInhibitor>,
-    /// xdg-activation-v1 state.
+
     pub activation_state: XdgActivationState,
-    /// ext-foreign-toplevel-list-v1 state.
+
     pub foreign_toplevel_state: ForeignToplevelListState,
-    /// linux-dmabuf-v1 state; global created lazily by backends with the
-    /// renderer's real formats.
+
     pub dmabuf_state: DmabufState,
-    /// Whether the dmabuf global has been created.
+
     pub dmabuf_global_created: bool,
-    /// Dmabuf imports waiting for a renderer to import them.
+
     pub pending_dmabuf_imports: Vec<(smithay::backend::allocator::dmabuf::Dmabuf, ImportNotifier)>,
-    /// text-input-v3 manager state.
+
     pub text_input_state: TextInputManagerState,
-    /// input-method-unstable-v2 manager state.
+
     pub input_method_state: InputMethodManagerState,
-    /// Live input-method popup surfaces.
+
     pub im_popups: Vec<PopupSurface>,
-    /// wp-security-context-v1 state.
+
     pub security_context_state: SecurityContextState,
-    /// Monotonic presentation sequence counter.
+
     pub presentation_seq: u64,
-    /// ext-image-capture-source core state (no global of its own).
+
     pub image_capture_source_state: smithay::wayland::image_capture_source::ImageCaptureSourceState,
-    /// ext-output-image-capture-source-v1 state.
+
     pub output_capture_source_state:
         smithay::wayland::image_capture_source::OutputCaptureSourceState,
-    /// ext-foreign-toplevel-image-capture-source-v1 state.
+
     pub toplevel_capture_source_state:
         smithay::wayland::image_capture_source::ToplevelCaptureSourceState,
-    /// ext-image-copy-capture-v1 state.
+
     pub image_copy_capture_state: smithay::wayland::image_copy_capture::ImageCopyCaptureState,
-    /// Live capture sessions; dropping one stops it.
+
     pub capture_sessions: Vec<smithay::wayland::image_copy_capture::Session>,
-    /// DMA-BUF capture constraints (render node + the renderer's
-    /// sampleable formats), cached when the dmabuf global is created.
-    /// `None` until then: ext capture sessions advertise SHM only and
-    /// are updated in place once this is known.
+
     pub capture_dmabuf: Option<smithay::wayland::image_copy_capture::DmabufConstraints>,
-    /// Capture frames queued for the next presented frame.
+
     pub pending_captures: Vec<crate::handlers::screencopy::PendingCapture>,
-    /// wlr-screencopy manager state.
+
     pub screencopy_state: crate::handlers::screencopy::ScreencopyState,
-    /// Queued wlr-screencopy copies.
+
     pub pending_wlr_captures: Vec<crate::handlers::screencopy::PendingWlrCapture>,
-    /// SHM capture readback submitted on an earlier present and
-    /// still awaiting its fence; fulfilled by polling, never by
-    /// blocking the present path.
+
     pub pending_shm: Option<PendingShmReadback>,
-    /// Reused CPU readback buffer for SHM screencast captures. Keeping
-    /// its capacity across frames avoids faulting in a fresh multi-MB
-    /// mapping every capture.
+
     pub capture_scratch: Vec<u8>,
-    /// 1x1 opaque black buffer stretched under the unfocused-window
-    /// dim veil (lazy-initialized on first dim draw).
+
     pub dim_overlay_buffer:
         Option<smithay::backend::renderer::element::memory::MemoryRenderBuffer>,
-    /// Last successful present; capture pacing clocks from here.
+
     pub last_present_at: std::time::Instant,
-    /// Last loop-side SHM capture readback enqueue (pacing).
+
     pub last_capture_readback_at: Option<std::time::Instant>,
-    /// Skip guest client elements until this instant after a stalled
-    /// frame (chrome stays live; one slow client cannot freeze us).
+
     pub guest_content_skip_until: Option<std::time::Instant>,
-    /// Capture-only presents are paced to this interval (the
-    /// output refresh): an idle desktop with a screencast attached
-    /// must not full-render back-to-back between client requests.
+
     pub present_interval: std::time::Duration,
 
     pub seat: Seat<Self>,
 
-    /// Per-output tag/layout state.
     pub views: Vec<crate::view::View>,
-    /// Keyboard-focused window.
+
     pub focused: Option<Window>,
-    /// Last pointer position in logical output coordinates.
+
     pub pointer_location: Point<f64, Logical>,
-    /// True while an active locked-pointer constraint owns pointer input.
+
     pub pointer_locked: bool,
-    /// Surface that activated the current locked-pointer constraint.
+
     pub locked_pointer_surface: Option<WlSurface>,
-    /// Virtual pointer position accumulated while locked, used for
-    /// compositor-side chrome hover (fullscreen titlebar reveal).
+
     pub locked_pointer_probe: Option<Point<f64, Logical>>,
-    /// Cursor image saved at lock activation, restored on unlock when the
-    /// client hid the cursor only for the lock and never re-published one.
+
     pub cursor_before_lock: Option<CursorImageStatus>,
-    /// What the pointer should look like right now.
+
     pub cursor_status: CursorImageStatus,
-    /// Built-in arrow texture, imported on first use.
+
     pub default_cursor: Option<VulkanTexture>,
-    /// Loaded XCursor theme, if one matches the configuration.
+
     pub cursor_theme: Option<crate::xcursor::Theme>,
-    /// Theme name and size the loaded theme belongs to.
+
     pub cursor_theme_key: (String, u32),
-    /// Imported theme cursor textures, keyed by icon name.
+
     pub cursor_textures: std::collections::HashMap<String, VulkanTexture>,
-    /// Last cursor image published by a client, with the surface it belongs to.
+
     pub client_cursor: Option<(
         smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
         CursorImageStatus,
     )>,
-    /// Surface last computed as pointer focus by the input handler.
-    ///
-    /// `SeatHandler::cursor_image` runs with Smithay's pointer-internal
-    /// mutex held (reached from `PointerInternal::motion` via `set_grab`),
-    /// so it must never call `PointerHandle::current_focus` — that re-locks
-    /// the same mutex and self-deadlocks. This field is updated lock-free
-    /// by the input handler before dispatching each motion.
+
     pub pointer_focus_surface: Option<
         smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
     >,
-    /// Cursor position hint from an active locked-pointer constraint, applied
-    /// when the constraint is removed.
+
     pub cursor_position_hint: Option<(
         smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
         Point<f64, Logical>,
     )>,
-    /// Set whenever input, commits or state changes may alter pixels;
-    /// cleared after a successful present. Frames are skipped while
-    /// false and no animation/capture is pending (see `frame_needed`).
+
     pub needs_redraw: bool,
-    /// Bumped whenever a surface drawn BELOW the windows phase commits
-    /// (Background/Bottom layer surface, or any window): the backdrop
-    /// captured for window blur is only valid for one version.
+
     pub backdrop_version: u64,
-    /// Lower-band layer content epochs for the shared xray blur
-    /// sources: `bg` covers Background commits, `full` covers
-    /// Background+Bottom. Bumped unconditionally per lower-band
-    /// commit so the shared blurred wallpaper refreshes exactly when
-    /// its source changed (animated wallpapers stay live; static ones
-    /// cost nothing).
+
     pub xray_epoch_bg: u64,
     pub xray_epoch_full: u64,
-    /// Shared xray blur sources per cut: `(epoch, blur options,
-    /// blurred full-frame texture, sharp snapshot)`. One blur per
-    /// lower-band content change serves every consumer — windows
-    /// and layer glass sample it at their own rects.
+
     pub xray_blur_bg: Option<
         (
             u64,
@@ -366,15 +315,9 @@ pub struct Kitwm {
             glint::vulkan::VulkanTexture,
         ),
     >,
-    /// Last time the shared xray wallpaper blur was rebuilt. Xray is a
-    /// static frost refreshed on a 10s cadence, never per frame.
+
     pub xray_refreshed_at: Option<std::time::Instant>,
-    /// Per-window blurred-backdrop cache for `draw_windows_local_blur`:
-    /// client id -> (version, clamped rect, blur options, texture).
-    /// Capturing + blurring per window on every present cost
-    /// 50-280ms in debug builds and strobed shell animations; the
-    /// backdrop under a window usually does not change between
-    /// presents (only the shell above/below it animates).
+
     pub backdrop_cache: std::collections::HashMap<
         u64,
         (
@@ -385,36 +328,21 @@ pub struct Kitwm {
             std::time::Instant,
         ),
     >,
-    /// When a window backdrop capture failed and should be retried:
-    /// `frame_needed` wakes an otherwise static desktop at this
-    /// deadline so the frost/titlebar blur cannot stay missing until
-    /// unrelated damage arrives.
+
     pub backdrop_retry_at: Option<std::time::Instant>,
-    /// Bumped (intersect-gated, see `note_backdrop_commit`) whenever a
-    /// surface drawn below a layer surface commits with geometry
-    /// intersecting that layer surface. Separate from
-    /// `backdrop_version`: Top/Overlay commits must not invalidate
-    /// window backdrops, and window commits below a glass panel must
-    /// invalidate the panel even when no other window overlaps.
+
     pub layer_backdrop_version: u64,
-    /// First-presented instants for layer surfaces (fadeLayersIn).
+
     pub layer_seen_at: std::collections::HashMap<
         smithay::reexports::wayland_server::backend::ObjectId,
         std::time::Instant,
     >,
-    /// Client-requested decoration mode per toplevel surface
-    /// (`true` = wants server-side), for live re-negotiation when
-    /// the titlebar enable switch flips.
+
     pub decoration_requested: std::collections::HashMap<
         smithay::reexports::wayland_server::backend::ObjectId,
         bool,
     >,
-    /// Per-surface blurred-backdrop cache for `draw_layers` (Glass):
-    /// wl_surface object id -> (layer version, expanded capture rect,
-    /// blur options, blurred texture, sharp capture, band). Captures
-    /// are per entry (taken after earlier same-band entries drew, so
-    /// glass stacks correctly); the cache makes steady-state presents
-    /// capture-free. A version bump recaptures on the next present.
+
     pub layer_blur_cache: std::collections::HashMap<
         ObjectId,
         (
@@ -426,10 +354,7 @@ pub struct Kitwm {
             Layer,
         ),
     >,
-    /// Per-surface alpha-mask textures for layer Glass: wl_surface
-    /// object id -> (element commit key, geometry, scale bits, band,
-    /// offscreen render of the surface elements at the origin). The
-    /// mask is re-rendered only when the surface commits or moves.
+
     pub layer_mask_cache: std::collections::HashMap<
         ObjectId,
         (
@@ -438,238 +363,197 @@ pub struct Kitwm {
             u64,
             Layer,
             glint::vulkan::VulkanTexture,
-            // Alpha-content bbox in surface-local physical coords
-            // (from a quarter-res mask render); None = whole surface.
+
             Option<Rectangle<i32, smithay::utils::Physical>>,
-            // Maximum mask alpha measured in that render.
+
             f32,
         ),
     >,
-    /// Hash of visible window geometry/state at the last
-    /// `draw_layers`; a change bumps `layer_backdrop_version` so
-    /// compositor-side moves (drags, layout, animations) invalidate
-    /// glass backdrops on the very next present.
+
     pub layer_scene_hash: u64,
-    /// An edge-resize grab is active; backdrop blur is deferred meanwhile.
+
     pub edge_resize_active: bool,
-    /// Wakes the nested backend loop to request a redraw when dirty
-    /// (nested-only; None on the DRM path, which polls).
+
     pub redraw_ping: Option<smithay::reexports::calloop::ping::Ping>,
-    /// Last per-band draw-order signature logged by the z-order hunt
-    /// instrumentation (`KIT_ZDEBUG`), keyed by band name.
+
     pub zdebug_draw_sigs: std::collections::HashMap<String, String>,
-    /// Last toplevel geometry seen per client in
-    /// `update_floating_geometry`. The floating frame is only synced
-    /// from it when it actually changed in this commit; ack/damage-only
-    /// commits carry the previous geometry and would otherwise shrink
-    /// the frame back under a configure the client has not committed
-    /// yet. Subsurface-only commits must not count as a change.
+
     pub seen_window_geometry: std::collections::HashMap<u64, Rectangle<i32, Logical>>,
-    /// libseat session handle (DRM path only) for VT switching.
+
     pub drm_session: Option<smithay::backend::session::libseat::LibSeatSession>,
-    /// Set by quit dispatchers; the manual DRM loop polls this after
-    /// each dispatch (calloop 0.13 `LoopSignal::stop` only affects
-    /// `EventLoop::run`, which the DRM loop does not use).
+
     pub quit_requested: bool,
-    /// Persisted floating sizes keyed by (app_id, title), loaded from
-    /// `window-sizes.json` at startup and recorded on resize/close.
+
     pub saved_sizes: std::collections::HashMap<(String, String), (i32, i32)>,
-    /// `saved_sizes` has unflushed changes.
+
     pub sizes_dirty: bool,
-    /// Last successful flush of `saved_sizes` (throttles writes during
-    /// interactive resizes; close always flushes).
+
     pub last_sizes_write: Option<std::time::Instant>,
-    /// While set and unexpired, frames keep being produced even though
-    /// nothing is dirty. Set whenever Kit has configured a size the
-    /// client has not committed yet (`geometry().size` lags the frame):
-    /// clients only redraw at the new size on frame callbacks, so going
-    /// idle here would leave the previous (differently sized) buffer
-    /// on screen indefinitely. Bounded — cleared on the next arrange
-    /// whose sizes all match, and expires on its own regardless.
+
     pub geometry_settle_until: Option<std::time::Instant>,
-    /// The current settle episode already expired without the client
-    /// matching the configured size. Prevents re-arming forever (which
-    /// pinned the compositor in full-speed rendering) until a new configure
-    /// target is sent.
+
     pub geometry_settle_spent: bool,
-    /// Frame content size kit last configured for a floating client that the
-    /// client has not committed yet (client id -> (target size, deadline)).
-    /// The expected client geometry is `target + client.geometry_bias`. Client
-    /// commits acking an earlier configure (intermediate sizes) must not
-    /// overwrite kit's current size until the client geometry catches up to it
-    /// or the deadline passes.
+
     pub geometry_configure_guard:
         std::collections::HashMap<u64, (Size<i32, Logical>, std::time::Instant)>,
-    /// X11 override-redirect stacking constraints: window id -> sibling
-    /// directly below it in the X11 stack (None = bottom of the X11 stack).
-    /// Recorded from ConfigureNotify before/after MapNotify so the OR window
-    /// band can mirror X11 order above managed clients.
+
     pub x11_or_above: std::collections::HashMap<u32, Option<u32>>,
-    /// X11 override-redirect workspace ownership: window id -> workspace.
+
     pub x11_or_workspaces: std::collections::HashMap<u32, X11OrWorkspace>,
-    /// Recently configured frame content sizes per floating client (client id
-    /// -> (size, sent at)). Recognizes delayed client commits acking superseded
-    /// drag/restore configures even after `geometry_configure_guard` expires.
+
     pub geometry_configure_history:
         std::collections::HashMap<u64, Vec<(Size<i32, Logical>, std::time::Instant)>>,
-    /// Window currently under the pointer, for hover events.
+
     pub hovered_window: Option<Window>,
-    /// Python-supplied runtime settings.
+
     pub settings: crate::settings::Settings,
-    /// Parsed titlebar options.
+
     pub titlebar_style: crate::titlebar::Style,
-    /// Incremented whenever the titlebar style is reloaded.
+
     pub titlebar_revision: u64,
-    /// Cached settings fingerprint (see scene::settings_fingerprint).
+
     pub settings_fp: u64,
-    /// Configuration file this session loaded, for hot reloads.
+
     pub config_path: Option<std::path::PathBuf>,
-    /// Last observed configuration mtime.
+
     config_mtime: Option<std::time::SystemTime>,
-    /// Last time the file was polled.
+
     last_config_poll: std::time::Instant,
-    /// Whether autostart commands have run.
+
     autostart_ran: bool,
-    /// In-flight workspace slide/fade.
+
     pub workspace_transition: Option<crate::workspace::Transition>,
-    /// Hyprland-style workspace objects (Phase 2 layer over tag masks).
+
     pub workspaces: crate::workspaces::WorkspaceManager,
-    /// Hyprland animation tree (Phase 1; bespoke paths migrate onto it).
+
     pub anim: crate::anim_tree::AnimationManager,
-    /// Visible configuration error card.
+
     pub config_error: Option<crate::error_overlay::Overlay>,
-    /// Workspace switch waiting for the old scene capture.
+
     pub pending_workspace_switch: Option<crate::workspace::PendingSwitch>,
-    /// Window waiting to minimize with genie once an off-workspace switch settles.
+
     pub pending_minimize: Option<Window>,
-    /// Captured old scene used by fade / slide-fade transitions.
+
     pub workspace_fade: Option<VulkanTexture>,
-    /// Whether the active backend can capture the old scene for fade.
+
     pub fade_capture_available: bool,
-    /// Maximize/unmaximize waiting for its old-appearance snapshot.
+
     pub pending_maximize: Option<PendingMaximize>,
-    /// Whether the active backend can snapshot windows for the
-    /// maximize animation (Vulkan backends only).
+
     pub maximize_capture_available: bool,
-    /// True when the DRM output actually came up with a 10-bit target
-    /// and PQ colour encoding is meaningful.
+
     pub hdr_active: bool,
-    /// Last layer frame-callback send (paces unpresented sends to the
-    /// output refresh so shell animations don't strobe).
+
     last_layer_frame_sent: std::sync::Mutex<std::time::Instant>,
-    /// Running Python configuration process.
+
     python_config: Option<std::process::Child>,
-    /// Active titlebar drag.
+
     pub titlebar_drag: Option<crate::titlebar::Drag>,
-    /// Last titlebar press, for double-click maximize.
+
     pub titlebar_last_click: Option<(std::time::Instant, Window)>,
-    /// Whether the Vulkan renderer can draw the shader genie.
+
     pub genie_enabled: bool,
-    /// Dock targets reported over IPC, keyed by app id.
+
     pub genie_targets: Vec<(String, smithay::utils::Rectangle<i32, Logical>)>,
-    /// In-flight genie animation.
+
     pub genie: Option<crate::genie::Animation>,
-    /// Snapshots of minimized windows, for unfolding.
+
     pub genie_minimized: Vec<MinimizedGenie>,
-    /// Whole-frame close snapshots (windowsOut texture), captured once.
+
     pub closing_snapshots: Vec<(Window, glint::vulkan::VulkanTexture)>,
-    /// Compiled keyboard bindings.
+
     pub keymap: crate::bindings::Keymap,
-    /// Running IPC server.
+
     pub ipc: Option<kit_ipc::Server>,
-    /// ext-session-lock manager.
+
     pub session_lock_state: SessionLockManagerState,
-    /// Active lock surfaces.
+
     pub lock_surfaces: Vec<crate::lock_screen::LockEntry>,
-    /// Whether the session is currently locked.
+
     pub session_locked: bool,
-    /// When the lock became active.
+
     pub lock_started: std::time::Instant,
-    /// Compositor-drawn fallback when the lock client died.
+
     pub fallback_lock: Option<crate::lock_screen::FallbackLock>,
-    /// PAM request in flight.
+
     pub lock_auth: Option<crate::lock_screen::AuthResult>,
-    /// Lock confirmation waiting for the black frame to be presented.
+
     pub pending_lock: Option<smithay::wayland::session_lock::SessionLocker>,
     next_client_id: u64,
-    /// Previously focused window, for focuslast/togglejump.
+
     pub previous_focused: Option<Window>,
-    /// Active key mode for mode-scoped bindings.
+
     pub key_mode: String,
-    /// Keyboard layout index into the advertised layout list.
+
     pub kb_layout_index: usize,
-    /// Last XKB RMLVO settings applied to the seat keyboard.
+
     applied_xkb: (String, String, String),
-    /// Cross-process lock-free state segment published for Bwliss-Shell.
+
     pub atomical: Option<std::sync::Arc<std::sync::Mutex<atomical::SharedStateWriter>>>,
-    /// Cross-process lock-free control ring watched for shell commands & keybind reloads.
+
     pub control_channel: Option<atomical::ControlChannel>,
-    /// Last applied `control_channel.keybinds_version()`.
+
     pub keybinds_last_rev: u64,
-    /// Effective release bindings (`settings.bindrs` + `keybinds.json` overrides).
+
     pub effective_bindrs: Vec<crate::settings::BindingConfig>,
-    /// Shared bounded worker pool for off-thread compositor tasks (e.g. PAM).
+
     pub workers: atomical::WorkerPool,
-    /// Caps lock state from the last keyboard event.
+
     pub caps_lock: bool,
-    /// Group id counter for groupjoin.
+
     pub next_group_id: u64,
-    /// Keyboard move/resize grab (moveresize).
+
     pub kb_grab: Option<crate::state::KbGrab>,
-    /// Currently pressed key codes (repeat detection in input.rs).
+
     pub keys_down: std::collections::HashSet<u32>,
-    /// Last seen keyboard modifiers (logo, ctrl, alt, shift) for gesture binds.
+
     pub kb_modifiers: (bool, bool, bool, bool),
-    /// Super-tap tracking for bindr: (pressed_at, other_key_pressed).
+
     pub super_tap: Option<(std::time::Instant, bool)>,
-    /// Last dirty was a pure pointer-position change (cursor-only
-    /// present eligible in the DRM backend).
+
     pub motion_pure_cursor: bool,
-    /// Monotonic counter backing ClientEntry.z_order.
+
     pub next_z_order: u64,
-    /// In-flight touchpad gesture state.
+
     pub gesture: Option<GestureState>,
-    /// Last pinch scale/fingers for pinch-end bind matching.
+
     pub pinch_scale: f64,
     pub pinch_fingers: u32,
-    /// Last IPC watch ping publish time (throttle).
+
     pub last_ipc_publish: std::time::Instant,
-    /// Whether tab/group bars are drawn (togglegroupbar).
+
     pub group_bar_visible: bool,
-    /// Overview grid state while open.
+
     pub overview: Option<OverviewState>,
-    /// Alt-tab style switcher state while open.
+
     pub switcher: Option<SwitcherState>,
-    /// Captured textures for closing-animation ghosts, by window.
-    /// hyprland-focus-grab-v1 manager state.
+
     pub focus_grab_state: crate::handlers::hyprland::FocusGrabManagerState,
-    /// Live focus grabs.
+
     pub focus_grabs:
         Vec<std::sync::Arc<std::sync::Mutex<crate::handlers::hyprland::FocusGrabInner>>>,
-    /// hyprland-toplevel-export-v1 manager state.
+
     pub export_manager_state: crate::handlers::hyprland::ExportManagerState,
-    /// Queued toplevel-export copies.
+
     pub pending_exports: Vec<crate::handlers::hyprland::PendingExport>,
-    /// kit-window-export-v1 manager state.
+
     pub window_export_manager_state: crate::handlers::window_export::WindowExportManagerState,
-    /// Queued framed window exports.
+
     pub pending_window_exports: Vec<crate::handlers::window_export::PendingWindowExport>,
-    /// Recent export captures: (client id, at, pixels, width, height).
+
     pub export_cache: Vec<(u64, std::time::Instant, Vec<u8>, i32, i32)>,
-    /// wlr-foreign-toplevel-management state.
+
     pub wlr_foreign_state: crate::handlers::hyprland::WlrForeignState,
-    /// ext-workspace + tearing-control state.
+
     pub ext_workspace_state: crate::handlers::ext_workspace::ExtWorkspaceState,
 }
 
-/// Keyboard move/resize grab entered via `moveresize`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KbGrab {
     Move,
     Resize,
 }
 
-/// In-flight touchpad gesture.
 #[derive(Debug)]
 pub struct GestureState {
     pub fingers: u32,
@@ -677,44 +561,40 @@ pub struct GestureState {
     pub mode: GestureMode,
 }
 
-/// What the current gesture is doing.
 #[derive(Debug)]
 pub enum GestureMode {
     Undecided,
-    /// Protocol forwarding only, with an optional bind to fire on release.
+
     ForwardOnly(Option<crate::settings::GestureBindConfig>),
-    /// Scrubbing a workspace transition.
+
     Workspace {
         forward: bool,
         old_tags: u32,
         horizontal: bool,
         extent: f64,
     },
-    /// Dragging a floating window with the fingers.
+
     DragWindow {
         window: Window,
         remainder: (f64, f64),
     },
-    /// Resizing a floating window with the fingers.
+
     ResizeWindow {
         window: Window,
         remainder: (f64, f64),
     },
 }
 
-/// Overview grid state.
 #[derive(Debug)]
 pub struct OverviewState {
     pub started: std::time::Instant,
     pub cell_rects: Vec<Rectangle<i32, Physical>>,
     pub windows: Vec<Window>,
     pub snapshots: Vec<glint::vulkan::VulkanTexture>,
-    /// Which thumbnails have been captured. One is filled per present
-    /// so opening the grid never blocks on rendering every window.
+
     pub captured: Vec<bool>,
 }
 
-/// Window switcher state.
 #[derive(Debug)]
 pub struct SwitcherState {
     pub index: usize,
@@ -732,11 +612,6 @@ impl Kitwm {
 
         let dh = display.handle();
 
-        // Here we initialize implementations of some wayland protocols
-        // Some of them require us to implement traits on the Kitwm state,
-        // you can find those implementations in the `crate::handlers` module
-
-        // Initialize protocols needed for displaying windows
         let compositor_state = CompositorState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
@@ -773,7 +648,6 @@ impl Kitwm {
 
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
 
-        // Data device is responsible for clipboard and drag-and-drop
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
         let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
@@ -806,9 +680,7 @@ impl Kitwm {
             smithay::wayland::image_capture_source::OutputCaptureSourceState::new::<Self>(&dh);
         let toplevel_capture_source_state =
             smithay::wayland::image_capture_source::ToplevelCaptureSourceState::new::<Self>(&dh);
-        // KIT_NO_EXT_CAPTURE hides the ext manager global (clients
-        // fall back to wlr-screencopy); workaround hatch while
-        // portal-wlr's ext SHM path is diagnosed.
+
         let image_copy_capture_state =
             if std::env::var_os("KIT_NO_EXT_CAPTURE").is_some() {
                 smithay::wayland::image_copy_capture::ImageCopyCaptureState::new_with_filter::<
@@ -827,31 +699,19 @@ impl Kitwm {
         let ext_workspace_state =
             crate::handlers::ext_workspace::ExtWorkspaceState::new::<Self>(&dh);
 
-        // A seat is a group of keyboards, pointer and touch devices.
-        // A seat typically has a pointer and maintains a keyboard focus and a pointer focus.
         let mut seat_state = SeatState::new();
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "sdl3");
 
-        // Notify clients that we have a keyboard, for the sake of the example we assume that keyboard is always present.
-        // You may want to track keyboard hot-plug in real compositor.
         let xkb = xkb_config(&settings.input);
         seat.add_keyboard(xkb, 200, 25).unwrap();
 
-        // Notify clients that we have a pointer (mouse)
-        // Here we assume that there is always pointer plugged in
         seat.add_pointer();
 
-        // A space represents a two-dimensional plane. Windows and Outputs can be mapped onto it.
-        //
-        // Windows get a position and stacking order through mapping.
-        // Outputs become views of a part of the Space and can be rendered via Space::render_output.
         let space = Space::default();
 
-        // Setup a wayland socket that will be used to accept clients
         let socket_name = Self::init_wayland_listener(display, event_loop, socket_name);
         let ipc = Self::init_ipc(event_loop);
 
-        // Get the loop signal, used to stop the event loop
         let loop_signal = event_loop.get_signal();
         let applied_xkb = (
             settings.input.xkb_layout.clone(),
@@ -1100,13 +960,11 @@ impl Kitwm {
         }
     }
 
-    /// The IPC socket path, when the server is running.
     #[must_use]
     pub fn ipc_path(&self) -> Option<&std::path::Path> {
         self.ipc.as_ref().map(kit_ipc::Server::path)
     }
 
-    /// Handles one IPC request and returns the JSON response.
     pub fn handle_ipc_request(&mut self, request: Request) -> String {
         let response = match request {
             Request::Get { sub, args } => self.ipc_get(&sub, &args),
@@ -1226,7 +1084,7 @@ impl Kitwm {
                 "y": self.pointer_location.y,
                 "error": self.config_error.is_some(),
             }),
-            // Z-order hunt probe: which surface wins hit-testing at (x, y)?
+
             "surface-under" => {
                 let x: f64 = args.first().and_then(|arg| arg.parse().ok()).unwrap_or(0.0);
                 let y: f64 = args.get(1).and_then(|arg| arg.parse().ok()).unwrap_or(0.0);
@@ -1368,7 +1226,6 @@ impl Kitwm {
         json!({ "error": "usage: genie targets <appid> <x> <y> <w> <h>;... | genie restore <id> [x y w h]" })
     }
 
-    /// Finds a tracked window by its stable client id.
     #[must_use]
     pub fn window_by_id(&self, id: u64) -> Option<Window> {
         self.views
@@ -1461,17 +1318,13 @@ impl Kitwm {
         }
         .expect("failed to bind the Wayland socket");
 
-        // Get the name of the listening socket.
-        // Clients will connect to this socket.
         let socket_name = listening_socket.socket_name().to_os_string();
 
         let loop_handle = event_loop.handle();
 
         loop_handle
             .insert_source(listening_socket, move |client_stream, _, state| {
-                // Inside the callback, you should insert the client into the display.
-                //
-                // You may also associate some data with the client when inserting the client.
+
                 tracing::info!("wayland client connected");
                 state
                     .display_handle
@@ -1480,22 +1333,14 @@ impl Kitwm {
             })
             .expect("Failed to init the wayland event source.");
 
-        // You also need to add the display itself to the event loop, so that client events will be processed by wayland-server.
         loop_handle
             .insert_source(
                 Generic::new(display, Interest::READ, Mode::Level),
                 |_, display, state| {
-                    // Safety: we don't drop the display
+
                     unsafe {
                         display.get_mut().dispatch_clients(state).unwrap();
-                        // Flush replies, configures and frame callbacks
-                        // generated by this dispatch batch now.
-                        // wayland-server does not flush on dispatch, and
-                        // the only other flushes happen after a present:
-                        // on an idle-skipped desktop (no presents) a new
-                        // client's handshake — and any layer configure a
-                        // shell surface is waiting on — would stall until
-                        // unrelated input dirtying a frame arrives.
+
                         let _ = display.get_mut().flush_clients();
                     }
                     Ok(PostAction::Continue)
@@ -1517,16 +1362,11 @@ impl Kitwm {
             .cloned()
     }
 
-    /// Z-order hunt instrumentation, enabled with `KIT_ZDEBUG=1`.
     pub fn zdebug() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("KIT_ZDEBUG").is_some())
     }
 
-    /// Compact dump of one output's layer map: per band (in
-    /// `layers_on` insertion order) `namespace@geo`. Takes the map by
-    /// reference so callers already holding the `layer_map_for_output`
-    /// guard can dump without re-locking it (that deadlocks).
     pub fn dump_layer_map(output_name: &str, map: &smithay::desktop::LayerMap) -> String {
         let mut out = format!("[{} zone={:?}]", output_name, map.non_exclusive_zone());
         for band in [Layer::Background, Layer::Bottom, Layer::Top, Layer::Overlay] {
@@ -1541,7 +1381,6 @@ impl Kitwm {
         out
     }
 
-    /// `dump_layer_map` for every output (locks each map in turn).
     pub fn layer_dump(&self) -> String {
         self.space
             .outputs()
@@ -1553,8 +1392,6 @@ impl Kitwm {
             .join(" ")
     }
 
-    /// Namespace of the layer surface owning `surface` (toplevel,
-    /// subsurface or popup), for z-order debug logs.
     pub fn layer_namespace_of(&self, surface: &WlSurface) -> Option<String> {
         for output in self.space.outputs() {
             let map = layer_map_for_output(output);
@@ -1583,28 +1420,12 @@ impl Kitwm {
                 tracing::debug!(zorder = %msg, "surface_under");
             }
         };
-        // Hit-testing must mirror draw order (winit_vk.rs / drm.rs):
-        // Background/Bottom layers are drawn BELOW windows, Top/Overlay
-        // above them, and a window's popups travel with the window.
-        // Checking every layer band before windows (the old order) let a
-        // Bottom-band surface hidden under a window steal pointer input
-        // from the window visibly on top of it.
-        //
-        // Within a band, every layer must be tried topmost-first until
-        // one actually hit-tests at the point. Trying only smithay's
-        // `layer_under` bbox winner (the previous behaviour) lets a
-        // later-mapped surface whose bounding box covers the point but
-        // whose input region does not (a fullscreen shell panel with a
-        // small mask, over the dock) shadow every surface beneath it in
-        // the band: the click then fell through to windows and
-        // lower-band surfaces drawn UNDER the surface that should have
-        // won. Draw order (later-mapped drawn last/on top) matches this
-        // scan order exactly.
+
         if let Some(output) = self.output_at(pos) {
             let output_geo = self.space.output_geometry(&output)?;
             let map = layer_map_for_output(&output);
             let local = pos - output_geo.loc.to_f64();
-            // Overlay layers are topmost.
+
             {
                 let band = Layer::Overlay;
                 for layer in map.layers_on(band).rev() {
@@ -1624,14 +1445,14 @@ impl Kitwm {
                     }
                 }
             }
-            // Fullscreen windows and OR X11 menus draw above Top layers.
+
             if let Some(hit) = self.window_surface_under_pass(pos, true) {
                 if debug {
                     debug_log(format!("pos=({:.0},{:.0}) WINDOW-UPPER hit", pos.x, pos.y));
                 }
                 return Some(hit);
             }
-            // Top layers (shell bar/dock) sit above normal windows.
+
             {
                 let band = Layer::Top;
                 for layer in map.layers_on(band).rev() {
@@ -1651,8 +1472,7 @@ impl Kitwm {
                     }
                 }
             }
-            // Normal windows sit above Bottom/Background layers: test them
-            // now, before falling through to the lower bands below.
+
             if let Some(hit) = self.window_surface_under_pass(pos, false) {
                 if debug {
                     debug_log(format!(
@@ -1662,12 +1482,7 @@ impl Kitwm {
                 }
                 return Some(hit);
             }
-            // Titlebar territory: inside a window's outer rect (incl.
-            // the kit-drawn bar) but outside its surface tree. Report
-            // the root surface so the bar belongs to the window instead
-            // of falling through to desktop icons beneath. Motion
-            // handlers convert this to a leave (clients never see
-            // above-surface coordinates).
+
             if let Some((window, _outer)) = self.window_at(pos)
                 && let Some(root) = window_root_surface(&window)
             {
@@ -1699,8 +1514,7 @@ impl Kitwm {
                 }
             }
             if debug {
-                // `map` guard is still held here: dump through it, never
-                // via layer_dump() (re-locking the same mutex deadlocks).
+
                 debug_log(format!(
                     "pos=({:.0},{:.0}) -> NONE layers={}",
                     pos.x, pos.y,
@@ -1713,9 +1527,6 @@ impl Kitwm {
         self.window_surface_under(pos)
     }
 
-    /// Topmost window whose outer rect (incl. kit titlebar) contains
-    /// the point, with its outer rect. Mirrors window_surface_under's
-    /// visibility/noinput/closing skips.
     pub fn window_at(
         &self,
         pos: Point<f64, Logical>,
@@ -1751,9 +1562,6 @@ impl Kitwm {
         None
     }
 
-    /// Topmost window surface under a point in the upper window band
-    /// (`upper=true`: fullscreen managed windows + visible OR X11 windows)
-    /// or the normal band (`upper=false`: non-fullscreen managed windows).
     fn window_surface_under_pass(
         &self,
         pos: Point<f64, Logical>,
@@ -1805,9 +1613,7 @@ impl Kitwm {
                 continue;
             };
             let element_point = pos - location.to_f64();
-            // A smaller origin-anchored buffer is drawn stretched onto
-            // the frame content rect; hit-test and report pointer
-            // coordinates in that same inverse-scaled surface space.
+
             let stretched = managed
                 .and_then(|client| client.frame.as_ref().map(|frame| (client, frame)))
                 .and_then(|(client, frame)| {
@@ -1819,8 +1625,7 @@ impl Kitwm {
                         pos,
                     )
                 });
-            // Popups are drawn at the unscaled surface offset from the
-            // window element, so keep the existing popup mapping.
+
             if let Some((s, p)) = window.surface_under(
                 element_point,
                 WindowSurfaceType::POPUP | WindowSurfaceType::SUBSURFACE,
@@ -1842,7 +1647,6 @@ impl Kitwm {
         None
     }
 
-    /// Topmost window surface under a point, skipping noinput windows.
     fn window_surface_under(
         &self,
         pos: Point<f64, Logical>,
@@ -1851,7 +1655,6 @@ impl Kitwm {
             .or_else(|| self.window_surface_under_pass(pos, false))
     }
 
-    /// Whether any layer surface has a frame callback outstanding.
     #[must_use]
     pub fn layer_callbacks_pending(&self) -> bool {
         self.space.outputs().any(|output| {
@@ -1869,8 +1672,6 @@ impl Kitwm {
         })
     }
 
-    /// Refresh interval of the first output, used to pace frame
-    /// callbacks. Falls back to 16ms when no mode is known.
     fn layer_frame_interval(&self) -> std::time::Duration {
         self.space
             .outputs()
@@ -1886,30 +1687,10 @@ impl Kitwm {
             .unwrap_or(std::time::Duration::from_millis(16))
     }
 
-    /// Sends layer frame callbacks at most once per output refresh.
-    /// Returns whether any callback was pending and fired.
-    ///
-    /// `force` (a frame was just presented) no longer bypasses the
-    /// gate: presents can queue faster than the refresh (nested
-    /// cursor-only presents, queued-present retries in one redraw,
-    /// a 120Hz host behind a 60Hz nested mode), and every send wakes
-    /// callback-driven shell animations whose next commit drives a
-    /// full-scene render. Gating all sends — presented or idle — to
-    /// the refresh caps that loop at display rate; a skipped send
-    /// leaves the callbacks queued for the next present or the
-    /// idle unstall tick (both backends re-drive paced sends), so
-    /// nothing stalls. The pacer timestamp only advances when
-    /// callbacks actually fired: an empty send (no pending
-    /// callbacks) must not suppress the next real one.
     pub fn send_layer_frames_paced(&self, _force: bool) -> bool {
         self.send_layer_frames_paced_covered(_force, false)
     }
 
-    /// Like [`Self::send_layer_frames_paced`], but when an opaque
-    /// fullscreen client covers the output, only Overlay-band layers
-    /// (which draw above fullscreen windows) receive callbacks. Hidden
-    /// shell animations then stop requesting redraws and stop competing
-    /// with the game for CPU/GPU.
     pub fn send_layer_frames_paced_covered(&self, _force: bool, fullscreen_cover: bool) -> bool {
         let interval = self.layer_frame_interval();
         {
@@ -1925,13 +1706,10 @@ impl Kitwm {
         pending > 0
     }
 
-    /// Sends frame callbacks to every mapped layer surface.
     pub fn send_layer_frames(&self) {
         self.send_layer_frames_reason("unspecified");
     }
 
-    /// `send_layer_frames` with a caller tag for zdebug cadence logs.
-    /// Returns how many root-surface frame callbacks were pending.
     pub fn send_layer_frames_reason(&self, reason: &'static str) -> usize {
         self.send_layer_frames_reason_filtered(reason, false)
     }
@@ -1952,9 +1730,7 @@ impl Kitwm {
                 }
                 for layer in map.layers_on(band) {
                     surfaces += 1;
-                    // Root-surface pending callbacks only (subsurface
-                    // callbacks are drained by smithay too but not
-                    // counted here); enough to spot bunching/starvation.
+
                     pending_callbacks += smithay::wayland::compositor::with_states(
                         layer.wl_surface(),
                         |states| {
@@ -1978,7 +1754,6 @@ impl Kitwm {
         pending_callbacks
     }
 
-    /// Preferred fractional scale for a surface: its output's scale.
     pub fn refresh_fractional_scale(&self, surface: &WlSurface) {
         let scale = self
             .space
@@ -1992,26 +1767,11 @@ impl Kitwm {
         });
     }
 
-    /// Applies the configured output scale to every output and refreshes
-    /// fractional-scale preferences on mapped surfaces.
     pub fn refresh_output_scale(&self) -> bool {
-        // Only touch outputs/surfaces when the scale actually
-        // changed: re-setting state + poking every surface on
-        // EVERY reload (even for unrelated toggles like xray)
-        // made clients reconfigure and the desktop flicker.
+
         let mut changed = false;
         for output in self.space.outputs() {
-            // Snap the requested scale to a *clean* one for this
-            // mode (Hyprland `cleanScale`): logical * scale must be
-            // integral on both axes. A non-clean scale makes every
-            // fractional-aware client's buffer land a pixel or two
-            // off the destination rect the compositor computes from
-            // the exact float, so the whole desktop resamples (and
-            // screenshots of it soften further). Smithay already
-            // quantizes the advertised preferred scale to 1/120
-            // steps; snapping the output scale to the same grid and
-            // to clean logical sizes keeps buffer == destination
-            // exactly, texel for texel.
+
             let scale = match self.settings.appearance.scale {
                 Some(requested) if requested.is_finite() && requested > 0.0 => {
                     let clean = output.current_mode().map_or(requested, |mode| {
@@ -2077,7 +1837,6 @@ impl Kitwm {
         true
     }
 
-    /// Resets idle timers after input activity.
     pub fn notify_idle_activity(&mut self) {
         self.idle_notifier_state.notify_activity(&self.seat);
         if let Some(atomical) = &self.atomical {
@@ -2108,7 +1867,6 @@ impl Kitwm {
         }
     }
 
-    /// Whether the focused surface currently inhibits compositor shortcuts.
     #[must_use]
     pub fn shortcuts_inhibited(&self) -> bool {
         if self.shortcuts_inhibitors.is_empty() {
@@ -2126,28 +1884,14 @@ impl Kitwm {
         })
     }
 
-    /// Creates the linux-dmabuf global once, with the renderer's formats.
-    ///
-    /// Uses the default-feedback global (protocol v6) when a render node
-    /// is present: the plain global advertises v3, which Qt (>= 4 needed)
-    /// rejects, breaking Qt clients (e.g. Lucid shell) completely.
     pub fn ensure_dmabuf_global(&mut self, renderer: &mut glint::vulkan::NativeRenderer) {
         use smithay::backend::renderer::ImportDma as _;
         if self.dmabuf_global_created {
             return;
         }
-        // Client buffers keep the renderer's full format/modifier set:
-        // forcing linear broke Serein's tiled swapchain into corrupted
-        // rows. Capture constraints below are filtered to linear
-        // separately, because the portal consumer imports those.
+
         let formats: Vec<_> = renderer.dmabuf_formats().into_iter().collect();
-        // Prefer the render node of the GPU the renderer actually
-        // selected. Scanning /dev/dri for the first renderD* picks the
-        // wrong GPU on multi-GPU systems (e.g. Intel iGPU renderD128
-        // vs the NVIDIA dGPU the Vulkan renderer presents on): portal
-        // backends then allocate dmabuf buffers on a device whose
-        // memory this renderer cannot import, and every dmabuf capture
-        // frame fails (black stream in OBS).
+
         let render_node_dev = renderer
             .render_node_dev_id()
             .map(|dev| dev as u64)
@@ -2177,12 +1921,6 @@ impl Kitwm {
         }
         self.dmabuf_global_created = true;
 
-        // Capture defaults to SHM. The dmabuf copy/fence path renders
-        // OBS's program canvas black while its SHM preview works even
-        // with linear-only constraints, so the reliable mode is CPU
-        // readback. KIT_CAPTURE_DMABUF=1 opts back into zero-copy for
-        // experiments; everything else still sees the full dmabuf
-        // global for normal client buffers.
         let capture_dmabuf_opt_in = std::env::var_os("KIT_CAPTURE_DMABUF").is_some();
         self.capture_dmabuf = if !capture_dmabuf_opt_in {
             None
@@ -2208,10 +1946,7 @@ impl Kitwm {
                         grouped.len() - 1
                     }
                 };
-                // Linear only. Consumers (OBS, the portal's GL) import
-                // these buffers directly; a tiled NVIDIA modifier
-                // negotiates fine but renders black in OBS's program
-                // canvas while its linear preview works.
+
                 if format.modifier != smithay::backend::allocator::Modifier::Linear {
                     continue;
                 }
@@ -2228,9 +1963,7 @@ impl Kitwm {
             )
         })
         };
-        // Sessions created before the first render advertised SHM
-        // only; update them in place so a portal that already latched
-        // onto SHM-only constraints can renegotiate to dmabuf.
+
         if self.capture_dmabuf.is_some() {
             let sessions: Vec<_> = self
                 .capture_sessions
@@ -2252,7 +1985,6 @@ impl Kitwm {
         }
     }
 
-    /// Imports dmabuf buffers deferred by the protocol handler.
     pub fn poll_dmabuf_imports(&mut self, renderer: &mut glint::vulkan::NativeRenderer) {
         use smithay::backend::renderer::ImportDma as _;
         if self.pending_dmabuf_imports.is_empty() {
@@ -2272,7 +2004,6 @@ impl Kitwm {
         }
     }
 
-    /// Reports presentation feedback for every window just presented.
     pub fn present_feedback(&mut self, output: &Output) {
         use smithay::wayland::presentation::{PresentationFeedbackCachedState, Refresh};
         self.presentation_seq += 1;
@@ -2298,8 +2029,6 @@ impl Kitwm {
         }
     }
 
-    /// Arranges the layer map of every output and notifies clients of the
-    /// resulting configure sizes.
     pub fn arrange_layers(&mut self) {
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
             let mut map = layer_map_for_output(&output);
@@ -2307,20 +2036,11 @@ impl Kitwm {
         }
     }
 
-    /// Invalidates all cached backdrops (window and layer). Used for
-    /// whole-scene changes such as a wallpaper swap, where every
-    /// captured patch is stale regardless of intersection. Commit
-    /// driven invalidation goes through `note_backdrop_commit`, which
-    /// bumps only the counter(s) the commit can actually affect.
     pub fn bump_backdrop_version(&mut self) {
         self.backdrop_version = self.backdrop_version.wrapping_add(1);
         self.layer_backdrop_version = self.layer_backdrop_version.wrapping_add(1);
     }
 
-    /// Stack rank of a layer band for backdrop invalidation:
-    /// Background < Bottom < windows < Top < Overlay. A commit can
-    /// only be part of the backdrop of surfaces with a higher rank
-    /// (or the same band, for a different surface stacked above it).
     fn layer_band_rank(layer: Layer) -> i32 {
         match layer {
             Layer::Background => 0,
@@ -2330,40 +2050,18 @@ impl Kitwm {
         }
     }
 
-    /// A commit invalidates window backdrops when the committing
-    /// surface is drawn below the windows phase: a Background/Bottom
-    /// layer surface (or its popup/subsurface), or any window (its
-    /// pixels can be part of a window above it). Top/Overlay commits
-    /// are drawn after the windows phase and cannot affect window
-    /// backdrops.
-    ///
-    /// Layer glass backdrops are invalidated per affected surface:
-    /// any commit below a glass layer target whose damage intersects
-    /// that target's frosted bbox removes just that target's cached
-    /// backdrop (the next present recaptures it). This keeps an
-    /// animating desktop visualiser realtime under the dock without
-    /// forcing the top bar or unrelated glass panels to recapture,
-    /// and keeps window animations from invalidating layer glass they
-    /// never overlap.
-    ///
-    /// Both bumps are damage/intersection gated so localized widget
-    /// commits (clock, visualizer) invalidate only what they cover.
-    /// Same-band targets only count when stacked *above* the committer:
-    /// captures are sequential in draw order.
     pub fn note_backdrop_commit(&mut self, surface: &WlSurface) {
         use smithay::reexports::wayland_server::Resource as _;
 
         let root = Self::surface_root_surface(surface);
-        // Some(true): below-windows layer owning this surface.
-        // Some(false): Top/Overlay layer owning it.
-        // None: no layer owns it; treat as a window commit.
+
         let mut layer_owned: Option<bool> = None;
         let mut layer_geo: Option<Rectangle<i32, smithay::utils::Logical>> = None;
-        // Rank of the committing surface (2 = window phase).
+
         let mut commit_rank: i32 = 2;
-        // Object id of the owning layer root, to exclude self below.
+
         let mut commit_layer_root: Option<ObjectId> = None;
-        // Band position of the committer for same-band stacking gate.
+
         let mut commit_output_name: Option<String> = None;
         let mut commit_band_index: Option<usize> = None;
         for output in self.space.outputs() {
@@ -2403,17 +2101,14 @@ impl Kitwm {
                 break;
             }
         }
-        // Does this commit intersect any window surface below?
+
         let commit_geo = match layer_geo {
             Some(geo) => Some(geo),
             None => self
                 .window_for_surface(surface)
                 .and_then(|window| self.window_frame(&window).map(|frame| frame.outer())),
         };
-        // This commit's damaged rects in output logical coords,
-        // when usable: the surface must be a root with a known
-        // origin and the buffer unscaled/unrotated with no offset.
-        // `None` falls back to whole commit geometry below.
+
         let commit_rects: Option<Vec<Rectangle<i32, Logical>>> = {
             let origin = if commit_layer_root == Some(surface.id()) {
                 layer_geo.map(|geo| geo.loc)
@@ -2444,11 +2139,7 @@ impl Kitwm {
                                 (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
                             }
                         };
-                        // Saturating throughout: clients can send
-                        // extreme damage rects (panic = compositor
-                        // abort in debug). Clamp to the commit
-                        // geometry — damage outside the surface
-                        // cannot change any backdrop pixel.
+
                         let rect: Rectangle<i32, Logical> = Rectangle::from_extremities(
                             Point::from((
                                 origin.x.saturating_add(x).saturating_sub(2),
@@ -2472,10 +2163,7 @@ impl Kitwm {
                 usable.then_some(rects).filter(|rects| !rects.is_empty())
             })
         };
-        // Blur support margin: changed pixels just outside a glass
-        // patch still smear into its edge texels, so glass targets
-        // are expanded by the same bound the renderer captures
-        // with (see `layer_blur_margin` in scene.rs).
+
         let blur_margin = {
             let mut margin = 0i32;
             for level in 0..i32::from(self.settings.effects.blur_passes.clamp(1, 8)) {
@@ -2491,9 +2179,7 @@ impl Kitwm {
                 (rect.size.w + 2 * margin, rect.size.h + 2 * margin).into(),
             )
         };
-        // Glass content rect of a layer target from its mask cache:
-        // outer `None` = unknown (use whole geometry), `Some(None)`
-        // = the surface draws no patch (never a target).
+
         let glass_inner = |id: ObjectId,
                            geo: Rectangle<i32, Logical>,
                            scale: f64|
@@ -2530,10 +2216,7 @@ impl Kitwm {
                 },
             }
         };
-        // Which layer-glass targets sit above this commit and overlap
-        // its damage? Only those caches are dropped; unaffected glass
-        // (e.g. the top bar during a bottom visualiser tick) stays
-        // cached.
+
         let mut hit_layer_glass: Vec<ObjectId> = Vec::new();
         for output in self.space.outputs() {
             let scale = output.current_scale().fractional_scale();
@@ -2548,9 +2231,7 @@ impl Kitwm {
                 if commit_layer_root == Some(id.clone()) {
                     continue;
                 }
-                // Same band: only surfaces stacked above the committer
-                // (later in draw order) can contain its pixels in a
-                // sequential capture.
+
                 if rank == commit_rank
                     && commit_output_name.as_deref() == Some(output.name().as_str())
                     && let (Some(commit_index), Some(index)) = (
@@ -2581,9 +2262,7 @@ impl Kitwm {
             }
         }
         for id in hit_layer_glass {
-            // Keep the cached textures alive (marked stale) so the next
-            // present can reuse them in place instead of allocating a
-            // fresh capture/blur pair every animation frame.
+
             if let Some(entry) = self.layer_blur_cache.get_mut(&id)
                 && entry.0 != u64::MAX
             {
@@ -2595,8 +2274,7 @@ impl Kitwm {
         }
         match layer_owned {
             Some(true) => {
-                // Layer content below the windows phase can also be
-                // part of a blurred window's backdrop.
+
                 let hits_window = match &commit_rects {
                     Some(rects) => self
                         .views
@@ -2625,7 +2303,6 @@ impl Kitwm {
         }
     }
 
-    /// Whether a surface belongs to a layer surface.
     #[must_use]
     pub fn is_layer_surface(&self, surface: &WlSurface) -> bool {
         self.space
@@ -2633,7 +2310,6 @@ impl Kitwm {
             .is_some()
     }
 
-    /// Keyboard interactivity of the layer surface owning a surface.
     pub fn layer_keyboard_interactivity(
         &self,
         surface: &WlSurface,
@@ -2649,7 +2325,6 @@ impl Kitwm {
         .into()
     }
 
-    /// Root (topmost parent) of a surface tree.
     fn surface_root_surface(surface: &WlSurface) -> WlSurface {
         let mut root = surface.clone();
         while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
@@ -2658,10 +2333,6 @@ impl Kitwm {
         root
     }
 
-    /// Whether a hit surface is owned by a layer surface: the layer
-    /// toplevel itself, a subsurface of it, or one of its popups.
-    /// `is_layer_surface` only matches the toplevel, so clicking a shell
-    /// menu popup used to be treated as clicking the window beneath it.
     #[must_use]
     pub fn is_layer_owned_surface(&self, surface: &WlSurface) -> bool {
         let root = Self::surface_root_surface(surface);
@@ -2682,13 +2353,10 @@ impl Kitwm {
         false
     }
 
-    /// The tracked window owning a hit surface (toplevel, subsurface or
-    /// popup), if any.
     #[must_use]
     pub fn window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
         let root = Self::surface_root_surface(surface);
-        // Fast path for the per-motion callers: a hit on the focused
-        // window's own tree needs no scan.
+
         if let Some(focused) = self.focused.as_ref()
             && window_root_surface(focused).is_some_and(|window_root| {
                 window_root == *surface || window_root == root
@@ -2712,9 +2380,6 @@ impl Kitwm {
         None
     }
 
-    /// Whether a commit on `surface` belongs only to a managed window that is
-    /// currently hidden (inactive tag/special or minimized). Such commits
-    /// still update surface state and geometry but do not dirty the scene.
     #[must_use]
     pub fn surface_commit_is_hidden_window(&self, surface: &WlSurface) -> bool {
         if self.workspace_transition.is_some()
@@ -2744,7 +2409,6 @@ impl Kitwm {
         found
     }
 
-    /// Registers an output with the space and creates its view.
     pub fn add_output(&mut self, output: Output) {
         if self.views.iter().any(|view| view.output == output) {
             return;
@@ -2766,13 +2430,8 @@ impl Kitwm {
         self.apply_config();
     }
 
-    /// Sets traditional maximize state on one window.
-    /// Sets maximized state, deferring to the backend for a
-    /// mutter-style size-change animation when snapshot capture is
-    /// available (renderer-less contexts apply instantly).
     pub fn set_window_maximized(&mut self, window: &Window, maximized: bool) {
-        // Mutter disables maximize for fixed-size windows (min==max); our
-        // fixed-buffer apps cannot grow past their content either.
+
         if window_uses_buffer_content_size(window) {
             return;
         }
@@ -2797,8 +2456,7 @@ impl Kitwm {
                 });
             if eligible {
                 if let Some(frame) = self.window_frame(window) {
-                    // Interrupt from the current visual rect, not the
-                    // settled frame, so reversing mid-flight is smooth.
+
                     let (old_content, old_outer) = self
                         .views
                         .iter()
@@ -2815,10 +2473,7 @@ impl Kitwm {
                                 ),
                             )
                         });
-                    // Defer the apply+arm to the next present: arming at
-                    // keypress let the animation clock expire unseen
-                    // when the first present was delayed (heavy scene),
-                    // which snapped the window with stretched chrome.
+
                     self.pending_maximize = Some(PendingMaximize {
                         window: window.clone(),
                         maximized,
@@ -2833,19 +2488,13 @@ impl Kitwm {
         self.apply_set_maximized(window, maximized);
     }
 
-    /// Applies a pending maximize and arms the morph flight.
-    /// Returns false when none pending.
     pub fn consume_pending_maximize(
         &mut self,
         _renderer: &mut glint::vulkan::NativeRenderer,
         _target: &glint::vulkan::VulkanTexture,
         _scale: f64,
     ) -> bool {
-        // Clone, do not take: the pending must stay installed through
-        // the apply so arrange's windowsMove suppression sees it.
-        // Taking it first let arrange restore the pre-animation
-        // frame, degenerating the flight goal to the old rect
-        // (constant visual rect, then a snap at expiry).
+
         let Some(pending) = self.pending_maximize.clone() else {
             return false;
         };
@@ -2863,8 +2512,7 @@ impl Kitwm {
                             old_content: pending.old_content,
                             new_content: new_frame.content,
                         });
-                        // One driver per flight: the maximize clock
-                        // owns the frame; drop any windowsMove var.
+
                         self.anim.cancel(crate::anim_tree::AnimKey::new(
                             client.id,
                             crate::anim_tree::Leaf::WindowsMove,
@@ -2919,7 +2567,6 @@ impl Kitwm {
         }
     }
 
-    /// Toggles maximize on the focused window.
     pub fn toggle_maximize(&mut self) {
         let Some(window) = self.focused.clone() else {
             return;
@@ -2933,10 +2580,8 @@ impl Kitwm {
         self.set_window_maximized(&window, !maximized);
     }
 
-    /// Sets fullscreen state on one window.
     pub fn set_window_fullscreen(&mut self, window: &Window, fullscreen: bool) {
-        // Fixed-buffer apps are not resizable/fullscreenable (like Mutter's
-        // has_resize_func = FALSE disabling fullscreen).
+
         if window_uses_buffer_content_size(window) {
             return;
         }
@@ -2975,7 +2620,6 @@ impl Kitwm {
         }
     }
 
-    /// Starts XWayland and attaches the X11 window manager.
     pub fn start_xwayland(&mut self, event_loop: &mut EventLoop<'static, Self>) {
         use std::process::Stdio;
 
@@ -2983,11 +2627,7 @@ impl Kitwm {
         let requested_display = std::env::var("KIT_XWAYLAND_DISPLAY")
             .ok()
             .and_then(|value| value.parse::<u32>().ok());
-        // Pick the display ourselves so the auth file can name it
-        // (smithay would otherwise choose one we cannot predict),
-        // and run XWayland with a cookie: clients and flatpak
-        // fallback-x11 present it via XAUTHORITY instead of failing
-        // with "Authorization required".
+
         let mut auth_path: Option<std::path::PathBuf> = None;
         let mut display_arg = requested_display;
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
@@ -3059,19 +2699,14 @@ impl Kitwm {
                         Ok(wm) => {
                             state.xwm = Some(wm);
                             state.xdisplay = Some(display_number);
-                            // X11 clients spawned later need the display.
+
                             unsafe {
                                 std::env::set_var("DISPLAY", format!(":{display_number}"));
                                 if let Some(auth) = &state.xauthority {
                                     std::env::set_var("XAUTHORITY", auth);
                                 }
                             }
-                            // Merge ~/.Xresources right when the display is
-                            // up (mangowm ran this from startup.conf):
-                            // Wine/Xft apps (After Effects) read Xft DPI and
-                            // hinting from the X server resource database.
-                            // Done here too so nested/test instances with
-                            // autostart disabled still get the settings.
+
                             if let Some(home) = std::env::var_os("HOME") {
                                 let xresources =
                                     std::path::PathBuf::from(home).join(".Xresources");
@@ -3100,7 +2735,6 @@ impl Kitwm {
         }
     }
 
-    /// Shows a dismissable configuration error card on the output.
     pub fn set_config_error(&mut self, message: String) {
         let mut message = message;
         const MAX_ERROR_BYTES: usize = 64 * 1024;
@@ -3121,12 +2755,10 @@ impl Kitwm {
         self.config_error = Some(crate::error_overlay::Overlay::new(message, output, palette));
     }
 
-    /// Dismisses the error card; returns true when one was visible.
     pub fn dismiss_config_error(&mut self) -> bool {
         self.config_error.take().is_some()
     }
 
-    /// Builds the property snapshot used by window event expressions.
     #[must_use]
     pub fn window_data(
         &self,
@@ -3184,11 +2816,6 @@ impl Kitwm {
         })
     }
 
-    /// Evaluates every configured handler for `event` against one window.
-    ///
-    /// Hover and focus styles are transient so that leaving the window or
-    /// moving focus restores the persistent style. Every other event merges
-    /// into the window's persistent style.
     pub fn emit_window_event(&mut self, event: &str, window: &Window) {
         let Some(data) = self.window_data(window, event) else {
             return;
@@ -3259,16 +2886,12 @@ impl Kitwm {
         }
     }
 
-    /// Emits `hover` / `unhover` when the window under the pointer changes.
     pub fn update_hover_with(
         &mut self,
         hit: Option<&(WlSurface, Point<f64, Logical>)>,
         on_layer: bool,
     ) {
-        // Hover follows the topmost hit, not the topmost window: a
-        // Top/Overlay layer surface over a window means the pointer is
-        // over the shell, and the window beneath must not strobe its
-        // hover style as the pointer crosses it under the shell.
+
         let hovered = if on_layer {
             None
         } else {
@@ -3294,9 +2917,6 @@ impl Kitwm {
         self.update_hover_with(hit.as_ref(), on_layer);
     }
 
-    /// Emits `title` events when a client changes its title.
-    /// Title sync on commit (replaces per-frame polling): title
-    /// changes only arrive with commits.
     pub fn note_window_title(&mut self, window: &Window) {
         let (title, app_id) = window_title(window);
         let buffer_sized = uses_buffer_content_size(&app_id);
@@ -3318,8 +2938,7 @@ impl Kitwm {
                     }
                     client.last_title = title.clone();
                     changed = true;
-                    // Title-matched titlebar rules re-evaluate live
-                    // (per-app title show/hide by title or class).
+
                     let settings = self.settings.clone();
                     if let Some(tb) = settings
                         .rule_for(&app_id, &title)
@@ -3330,8 +2949,7 @@ impl Kitwm {
                         titlebar_changed = true;
                     }
                 }
-                // `add_window` runs before Wayland clients publish app_id,
-                // so enforce buffer-sized app policy again on commit.
+
                 if buffer_sized {
                     if client.titlebar_visible {
                         client.titlebar_visible = false;
@@ -3357,14 +2975,12 @@ impl Kitwm {
         }
     }
 
-    /// Confirms a pending session lock after the screen was cleared.
     pub fn confirm_lock(&mut self) {
         if let Some(locker) = self.pending_lock.take() {
             locker.lock();
         }
     }
 
-    /// Pointer focus for a lock surface while the session is locked.
     #[must_use]
     pub fn lock_pointer_focus(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
         if self.fallback_lock.is_some() {
@@ -3382,7 +2998,6 @@ impl Kitwm {
             })
     }
 
-    /// Starts PAM authentication for the fallback lock screen.
     pub fn submit_lock_password(&mut self) {
         let Some(fallback) = self.fallback_lock.as_mut() else {
             return;
@@ -3400,7 +3015,6 @@ impl Kitwm {
         self.lock_auth = Some(receiver);
     }
 
-    /// Polls lock surfaces and the PAM result.
     pub fn poll_lock(&mut self) {
         if let Some(receiver) = self.lock_auth.as_ref() {
             match receiver.try_recv() {
@@ -3435,8 +3049,7 @@ impl Kitwm {
                 }
             }
         }
-        // Fallback animation: repaint while time-based effects run and
-        // ride the error shake on the rect itself.
+
         if let Some(fallback) = self.fallback_lock.as_mut() {
             let now = std::time::Instant::now();
             fallback.apply_shake(now);
@@ -3449,9 +3062,7 @@ impl Kitwm {
             return;
         }
         let alive = self.lock_surfaces.iter().any(|entry| entry.surface.alive());
-        // Grace must exceed a slow shell's first-surface latency
-        // (debug builds compiling shaders can take seconds); a spurious
-        // fallback over a live lock client is worse than a delayed one.
+
         if !alive && self.lock_started.elapsed() > std::time::Duration::from_secs(5) {
             tracing::warn!("the session lock client died; showing the emergency prompt");
             let output = self
@@ -3466,7 +3077,6 @@ impl Kitwm {
         }
     }
 
-    /// Drains lock-free shell -> compositor commands from `bwliss-atomical.ctl`.
     pub fn poll_shm_commands(&mut self) {
         let mut cmds = Vec::new();
         let mut keybinds_changed = None;
@@ -3612,7 +3222,6 @@ impl Kitwm {
         }
     }
 
-    /// Checks the configuration tree for changes and reloads it.
     pub fn poll_config(&mut self) {
         self.poll_shm_commands();
         if let Some(child) = self.python_config.as_mut() {
@@ -3646,20 +3255,14 @@ impl Kitwm {
         }
     }
 
-    /// Reloads the Python configuration.
     pub fn reload_config(&mut self) {
         self.start_python_config();
     }
 
-    /// Runs the Python configuration in a child interpreter.
-    ///
-    /// The interpreter talks back through the normal IPC socket, so the
-    /// configuration path is identical for startup, reload and a user running
-    /// `python3 ~/.config/kit/config.py` by hand.
     pub fn stop_python_config(&mut self) {
         if let Some(mut child) = self.python_config.take() {
             let _ = child.kill();
-            // Bounded reap so a hung child cannot stall compositor logout.
+
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
             loop {
                 match child.try_wait() {
@@ -3720,7 +3323,7 @@ impl Kitwm {
             .arg(&path)
             .env("PYTHONPATH", &runtime)
             .env("PYTHONUNBUFFERED", "1")
-            // CPython 3.13+ builds with the experimental JIT honour this.
+
             .env("PYTHON_JIT", "1")
             .env("KIT_INSTANCE_SIGNATURE", &socket)
             .stdout(std::process::Stdio::null())
@@ -3740,11 +3343,6 @@ impl Kitwm {
         }
     }
 
-    /// Applies a complete settings document.    /// Applies a complete settings document.
-    ///
-    /// A malformed or hostile configuration may change nothing, log an error
-    /// and leave the previous working settings in place. It must never take the
-    /// compositor down.
     pub fn apply_settings(&mut self, mut settings: crate::settings::Settings) {
         settings.sanitize();
         let previous = self.settings.clone();
@@ -3813,16 +3411,11 @@ impl Kitwm {
             if self.xdisplay.is_some() || std::env::var_os("KIT_NO_AUTOSTART").is_some() {
                 self.run_autostart();
             } else if self.autostart_pending_since.is_none() {
-                // Defer until XWayland is ready so autostarted apps
-                // inherit DISPLAY/XAUTHORITY (the first-apply burst
-                // raced XWayland and left apps display-less, which
-                // made X11-first clients such as gsr-ui fall back to
-                // the greeter's :0 and die on auth). The tick runs
-                // the burst, with a timeout fallback.
+
                 self.autostart_pending_since = Some(std::time::Instant::now());
             }
         }
-        // Existing windows follow the new rules where they match.
+
         let settings = self.settings.clone();
         let desired_tb: std::collections::HashMap<u64, bool> = self
             .views
@@ -3840,8 +3433,7 @@ impl Kitwm {
             for client in &mut view.clients {
                 let (title, app_id) = window_title(&client.window);
                 let rule = settings.rule_for(&app_id, &title);
-                // Recompute from defaults so removing a rule clears
-                // its effects instead of leaving them stuck on.
+
                 let buffer_sized = uses_buffer_content_size(&app_id);
                 client.floating = rule
                     .as_ref()
@@ -3861,13 +3453,7 @@ impl Kitwm {
                 client.game_mode = rule.as_ref().and_then(|r| r.game_mode).unwrap_or(false);
                 client.overlay = rule.as_ref().and_then(|r| r.overlay).unwrap_or(false);
                 client.global = rule.as_ref().and_then(|r| r.global).unwrap_or(false);
-                // Titlebar visibility recomputes from defaults so
-                // removing a rule restores the decoration-mode
-                // decision instead of leaving the bar stuck. The
-                // decision is the same helper refresh uses; reading
-                // pending decoration state here lost bars whenever
-                // a client had destroyed its decoration object
-                // (pending mode None) before a reload.
+
                 let default_tb = desired_tb.get(&client.id).copied().unwrap_or(true);
                 client.titlebar_visible = if buffer_sized {
                     false
@@ -3887,8 +3473,6 @@ impl Kitwm {
         self.arrange_views();
     }
 
-    /// Shows/hides the KDE server-decoration global to match the
-    /// titlebars setting, live. GTK picks CSD vs SSD from it.
     pub fn sync_kde_decoration(&mut self) {
         let want = self.settings.titlebar.enabled;
         if want == self.kde_decoration_enabled {
@@ -3908,7 +3492,6 @@ impl Kitwm {
         tracing::info!(enabled = want, "KDE server decoration global toggled");
     }
 
-    /// Recompiles press and release keymaps from `settings` + `~/.config/bwliss/keybinds.json`.
     pub fn rebuild_keymap(&mut self) {
         let user_binds_path = crate::keybinds_sync::user_keybinds_path();
         let (press, release) = crate::keybinds_sync::merge_user_keybinds(
@@ -3920,7 +3503,6 @@ impl Kitwm {
         self.effective_bindrs = release;
     }
 
-    /// Re-applies the current settings to live state.
     pub fn apply_config(&mut self) {
         self.settings_fp = crate::scene::settings_fingerprint(&self.settings);
         self.rebuild_keymap();
@@ -3987,12 +3569,10 @@ impl Kitwm {
         );
         for view in &mut self.views {
             view.tag_count = tag_count;
-            // (1 << 31) - 1, not u32::MAX: bit 31 is workspace 32,
-            // which does not exist at tag_count == 31.
+
             let valid = (1_u32 << tag_count) - 1;
             view.active_tags &= valid;
-            // Shrinking workspace_count must not strand clients on
-            // unreachable tags: migrate them to workspace 1.
+
             for client in &mut view.clients {
                 if client.special.is_none()
                     && client.tags != 0
@@ -4029,8 +3609,7 @@ impl Kitwm {
                 _ => kit_layout::LayoutKind::Horizontal,
             };
         }
-        // Seed/resync the workspace-object layer from the tag masks
-        // (single view today; per-output managers come with output 2).
+
         if let Some(view) = self.views.first() {
             for n in 1..=tag_count {
                 self.workspaces.ensure_numbered(n);
@@ -4052,7 +3631,7 @@ impl Kitwm {
                 }
             }
         }
-        // Mirror scripted Effects onto the animation-tree leaves.
+
         {
             use crate::anim_tree::{AnimStyle, Leaf, LeafConfig};
             let fx = &self.settings.effects;
@@ -4073,16 +3652,7 @@ impl Kitwm {
             set(Leaf::FadeDim, fx.dim_in_ms.max(fx.dim_out_ms) as u32, fx.dim_in_curve.to_curve_kind(), "", fx.dim_amount > 0.0);
             set(Leaf::Workspaces, self.settings.workspaces.duration as u32, self.settings.workspaces.curve.to_curve_kind(), &self.settings.workspaces.transition.clone(), self.settings.workspaces.duration > 0);
         }
-        // Backdrop caches are bumped only when blur or scale actually change
-        // (see apply_settings_inner) to avoid flicker on unrelated reloads.
-        // Icon cache is cleared only when icon_theme_priority changes
-        // (see apply_settings_inner) to avoid titlebar icon flashes.
-        // Publish live titlebar state for the GTK no-CSD shim: it
-        // rechecks this flag per hook call, so toggling titlebars
-        // here enables/disables stripping in already-running GTK
-        // apps (no restart). Written to the shared default path
-        // (shell-launched apps) and an instance-specific path
-        // (apps spawned by this instance carry it via env).
+
         {
             let content = if self.settings.titlebar.enabled { "1\n" } else { "0\n" };
             if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
@@ -4094,10 +3664,7 @@ impl Kitwm {
                 );
             }
         }
-        // Publish preload rules for the GTK no-CSD shim. Descendants
-        // inherit the instance path through KIT_PRELOAD_RULES; the
-        // shared path covers processes started from the session
-        // environment without that variable.
+
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
             let dir = std::path::PathBuf::from(&runtime);
             let rules = self.settings.preload_rules_text();
@@ -4111,7 +3678,6 @@ impl Kitwm {
         self.arrange_views();
     }
 
-    /// Adds a newly created toplevel to the focused view.
     pub fn add_window(&mut self, window: Window) {
         let (debug_title, debug_app_id) = window_title(&window);
         tracing::info!(title = %debug_title, app_id = %debug_app_id, "add_window");
@@ -4156,10 +3722,7 @@ impl Kitwm {
                 tags = 1 << (workspace - 1);
             }
         }
-        // Windows apps (*.exe, e.g. After Effects under Wine) that open a
-        // new window from the background should stay on the workspace of
-        // their existing window instead of appearing on whatever workspace
-        // the user switched to, and must not steal focus there.
+
         let is_exe = is_exe_class(&app_id);
         let existing_exe = if is_exe {
             let managed = self
@@ -4172,10 +3735,7 @@ impl Kitwm {
                 })
                 .map(|client| (client.tags, client.special.clone(), true));
             managed.or_else(|| {
-                // App still starting: follow its override-redirect splash's
-                // workspace so the main window appears where the app was
-                // launched instead of on whichever workspace the user
-                // switched to while it loaded.
+
                 self.x11_or_workspaces.iter().find_map(|(id, owner)| {
                     let window = self.x11_window_for_id(*id)?;
                     let surface = window.x11_surface()?;
@@ -4274,7 +3834,7 @@ impl Kitwm {
             dim_to: 0.0,
             dim_started: None,
         });
-        // Register membership in the workspace-object layer.
+
         if tags != 0 {
             if let Some(ws_id) =
                 crate::workspaces::WorkspaceId::numbered(tags.trailing_zeros() + 1)
@@ -4282,8 +3842,7 @@ impl Kitwm {
                 self.workspaces.add_window(&ws_id, id);
             }
         }
-        // Traditional floating placement: centre with a small cascade so new
-        // windows do not stack invisibly on top of each other.
+
         let location: Point<i32, Logical> = if floating && !fullscreen {
             let geometry = toplevel_geometry(&window).size;
             let output = self
@@ -4319,8 +3878,7 @@ impl Kitwm {
             }
         }
         self.wlr_create_handles(&window);
-        // Bug fix: never steal keyboard focus to a window that landed
-        // on a hidden tag or under a showing special.
+
         let visible_now = self.views.first().is_some_and(|view| {
             view.clients
                 .iter()
@@ -4332,9 +3890,7 @@ impl Kitwm {
                 let (_, class) = window_title(focused);
                 class.eq_ignore_ascii_case(&app_id)
             });
-        // First window of an exe app behaves like a normal launch. Later
-        // windows/dialogs/helpers never steal focus from another app or
-        // workspace (focus_on_activate disabled for *.exe).
+
         let allow_focus = !is_exe
             || !had_existing_exe
             || focused_same_exe
@@ -4344,7 +3900,6 @@ impl Kitwm {
         }
     }
 
-    /// Applies a floating client's first committed buffer size.
     pub fn update_floating_geometry(
         &mut self,
         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
@@ -4377,26 +3932,18 @@ impl Kitwm {
         if size.w <= 0 || size.h <= 0 {
             return;
         }
-        // SDL3/winit Vulkan apps commit a 1x1 swapchain before the
-        // first real configure; wait for a real size before placing.
+
         if initial && (size.w < 8 || size.h < 8) {
             return;
         }
-        // Only a commit that brought a new surface size/geometry can
-        // carry a fresh client size. Ack/damage-only commits repeat the
-        // previous geometry; syncing from those would shrink the frame
-        // back under a configure the client has not committed yet (and
-        // the next arrange would re-configure the stale size).
+
         let seen_now = toplevel_geometry(&window);
         let surface_changed = self
             .seen_window_geometry
             .insert(client_id, seen_now)
             .is_none_or(|previous| previous != seen_now);
         if initial {
-            // Restore the remembered size for this (app, title):
-            // configure the client to it and adopt it as the frame
-            // size so the arrange below keeps it. Buffer-sized apps
-            // always use their committed buffer geometry instead.
+
             if !window_uses_buffer_content_size(&window)
                 && let Some(saved) = self.saved_size_for(&window)
             {
@@ -4456,25 +4003,7 @@ impl Kitwm {
                 }
             }
         }
-        // Sync kit's floating frame from client-committed sizes so
-        // client-initiated resizes persist (and unmaximize restores the
-        // last floating size). Skipped mid edge-drag: commits there lag
-        // the drag rect and would fight it. Also skipped while kit has
-        // a configured size the client has not committed yet
-        // (`geometry_configure_guard`): a commit acking an earlier
-        // configure (intermediate size) would otherwise shrink the
-        // frame back and re-configure the stale size, losing the
-        // resize. Skipped when this commit brought no new
-        // surface/geometry (see `surface_changed` above); an
-        // expired guard alone never adopts, or ack-only commits
-        // resurrect intermediate sizes and the frame creeps.
-        //
-        // Clients like Chromium publish xdg geometry one logical pixel
-        // larger than the configured content size. Track that stable
-        // bias per client so configure acks match their guard, delayed
-        // commits after the guard expires are recognized as the current
-        // frame rather than a new size, and genuine client resizes map
-        // back to the frame's content size.
+
         let mut bias = self
             .views
             .iter()
@@ -4529,14 +4058,7 @@ impl Kitwm {
                 .is_some_and(|history| {
                     reported_matches_configure_history(history, reported, bias, now)
                 });
-            // Throttle size adoption to one per refresh: a client that
-            // re-commits a different size in response to each configure
-            // must not spin kit in a configure loop that starves input.
-            // Also cap consecutive client-driven adoptions: a client that
-            // keeps answering every configure with yet another size (some
-            // GTK/X11/Wine windows report their own constrained geometry)
-            // must not creep or oscillate the frame forever. A real user
-            // resize resets the streak below.
+
             let adopt_state = self
                 .views
                 .iter()
@@ -4564,8 +4086,7 @@ impl Kitwm {
                         expected_current,
                         GEOMETRY_ROUNDING_TOLERANCE,
                     ) {
-                        // Ack of the current frame (or <=1px rounding
-                        // jitter): learn the bias, never resize.
+
                         let candidate = size_difference(reported, current);
                         if plausible_geometry_bias(candidate) {
                             new_bias = candidate;
@@ -4627,8 +4148,7 @@ impl Kitwm {
                         }
                     }
                     if applied {
-                        // Re-arm so the client's next ack of an
-                        // intermediate size cannot bounce the frame.
+
                         self.geometry_configure_guard.insert(
                             client_id,
                             (
@@ -4652,8 +4172,6 @@ impl Kitwm {
         self.arrange_views();
     }
 
-    /// Drops per-client maps and protocol handles for a window that is
-    /// leaving. Safe to call more than once.
     fn cleanup_window_state(&mut self, window: &Window) {
         for view in &mut self.views {
             for client in &mut view.clients {
@@ -4673,8 +4191,6 @@ impl Kitwm {
         }
     }
 
-    /// Removes a window from views, space, workspaces, genie state and
-    /// focus without any closing animation. Safe to call for dead windows.
     fn detach_window(&mut self, window: &Window) {
         self.cleanup_window_state(window);
         for view in &mut self.views {
@@ -4714,16 +4230,12 @@ impl Kitwm {
         }
     }
 
-    /// Finishes a closing animation: drops the ghost client for real.
     pub fn finish_closing(&mut self, window: &Window) {
         self.closing_snapshots.retain(|(w, _)| w != window);
         self.detach_window(window);
         self.arrange_views();
     }
 
-    /// Drops any managed client or unmanaged X11 surface whose underlying
-    /// Wayland/X11 window is already dead. Backstop for missed destroy
-    /// notifications (killed apps must never leave ghost entries behind).
     pub fn prune_dead_windows(&mut self) {
         use smithay::utils::IsAlive as _;
         let dead_managed: Vec<Window> = self
@@ -4759,9 +4271,6 @@ impl Kitwm {
         }
     }
 
-    /// Whether an unmanaged X11 override-redirect window belongs to the
-    /// currently active tag/special. Managed windows use their client
-    /// entries; OR windows have their own recorded workspace ownership.
     #[must_use]
     pub fn or_window_visible(&self, window: &Window) -> bool {
         let Some(surface) = window.x11_surface() else {
@@ -4782,26 +4291,18 @@ impl Kitwm {
         }
     }
 
-    /// Removes a destroyed toplevel.
-    /// Memory key for size persistence: (app_id, title), with the
-    /// title falling back to the app id when unset (mirrors the
-    /// titlebar's display fallback).
     fn size_memory_key(window: &Window) -> (String, String) {
         let (title, app) = window_title(window);
         let title = if title.is_empty() { app.clone() } else { title };
         (app, title)
     }
 
-    /// Look up the remembered floating size for this window, if any.
     pub fn saved_size_for(&self, window: &Window) -> Option<Size<i32, Logical>> {
         self.saved_sizes
             .get(&Self::size_memory_key(window))
             .and_then(|&(w, h)| (w >= 8 && h >= 8).then_some(Size::from((w, h))))
     }
 
-    /// Records the window's current floating size under its
-    /// (app_id, title) key. Maximized/fullscreen/tiled sizes are
-    /// layout-owned and never recorded.
     pub fn remember_window_size(&mut self, window: &Window) {
         let size = self
             .views
@@ -4832,8 +4333,6 @@ impl Kitwm {
         }
     }
 
-    /// Flushes remembered sizes to `window-sizes.json` (atomic
-    /// tmp+rename). Non-force flushes are throttled to one per 2s.
     pub fn flush_window_sizes(&mut self, force: bool) {
         if !self.sizes_dirty {
             return;
@@ -4891,7 +4390,7 @@ impl Kitwm {
                 )
             });
         let Some((animation_allowed, game_mode, has_frame, already_closing)) = found else {
-            // Unmanaged X11 element or already-detached ghost.
+
             if let Some(x11) = window.x11_surface() {
                 let id = x11.window_id();
                 self.x11_or_above.remove(&id);
@@ -4904,10 +4403,7 @@ impl Kitwm {
         self.flush_window_sizes(true);
         self.cleanup_window_state(window);
         self.emit_window_event("close", window);
-        // Animated close: keep the client as a ghost until the curve ends.
-        // Dead clients with no frame have nothing to animate (and used to
-        // become permanent ghosts because draw_closing skipped frame-less
-        // entries and the render loop stopped).
+
         let animate_close = self.settings.effects.close_ms > 0
             && animation_allowed
             && !game_mode
@@ -4928,9 +4424,6 @@ impl Kitwm {
         self.arrange_views();
     }
 
-    /// Publishes the full compositor workspace, client, focus, layout, and blur
-    /// state in one atomic `libatomical` seqlock transaction so Bwliss-Shell sees
-    /// workspace tags, focused window, and dock clients in exact lockstep.
     pub fn publish_shm_state(&self) {
         let Some(atomical) = &self.atomical else {
             return;
@@ -5106,7 +4599,6 @@ impl Kitwm {
         });
     }
 
-    /// Pings IPC watch subscribers and updates shared memory immediately.
     pub fn publish_ipc(&self) {
         self.publish_shm_state();
         if let Some(ipc) = &self.ipc {
@@ -5124,7 +4616,6 @@ impl Kitwm {
         }
     }
 
-    /// Marks the frame stale and wakes the nested backend to redraw.
     pub fn mark_dirty(&mut self) {
         self.motion_pure_cursor = false;
         self.needs_redraw = true;
@@ -5133,10 +4624,6 @@ impl Kitwm {
         }
     }
 
-    /// Whether a new frame could change any pixels. Static frames are
-    /// skipped entirely: the previous present stays on screen, which
-    /// avoids full-scene redraws (blur captures, mask rebuilds, submits)
-    /// at display rate while nothing is happening.
     #[must_use]
     pub fn frame_needed(&self) -> bool {
         let now = std::time::Instant::now();
@@ -5146,14 +4633,7 @@ impl Kitwm {
         {
             return true;
         }
-        // Dmabuf captures need a present (GPU-to-GPU copy into the
-        // freshly rendered target), paced to the present interval.
-        // SHM captures are serviced from the retained target, but
-        // servicing only runs inside a render iteration: on a static
-        // desktop (notably the nested backend, whose redraws are
-        // gated on this predicate) a pending SHM capture or an
-        // in-flight SHM readback must also force frames or grim-style
-        // clients hang forever waiting for `ready`.
+
         let (capture_due, shm_capture_pending) = {
             use smithay::backend::renderer::{BufferType, buffer_type};
             let dmabuf_pending = self
@@ -5210,8 +4690,7 @@ impl Kitwm {
             return true;
         }
         let open_ms = self.settings.effects.open_ms;
-        // Springs ignore the nominal duration: keep presenting until
-        // the spring's own settle estimate has passed.
+
         let open_window_ms = self
             .settings
             .effects
@@ -5248,11 +4727,10 @@ impl Kitwm {
             })
     }
 
-    /// Recomputes and applies every view's layout.
     pub fn arrange_views(&mut self) {
         self.mark_dirty();
         let transition = self.workspace_transition.clone();
-        // Pre-arrange frames for move-animation arming below.
+
         let pre_frames: Vec<(Window, crate::view::WindowFrame)> =
             if self.settings.effects.move_ms > 0
                 && transition.is_none()
@@ -5287,10 +4765,7 @@ impl Kitwm {
             );
             let sets: Vec<(u32, (i32, i32))> = if view_index == 0 {
                 match transition.as_ref() {
-                    // Snapshot fades replay the outgoing windows from
-                    // the capture (draw_fade); arranging them live as
-                    // well would resurrect them under the snapshot at
-                    // the wrong (progress) alpha and pop at the end.
+
                     Some(transition) if transition.fade_snapshot => {
                         vec![(transition.new_tags, transition.new_offset())]
                     }
@@ -5358,8 +4833,7 @@ impl Kitwm {
                         continue;
                     }
                     if client.maximized && !client.fullscreen {
-                        // Maximized windows float `maximized_padding`
-                        // (default 8) inside every work-area edge.
+
                         let pad =
                             f64::from(self.settings.appearance.maximized_padding.clamp(0, 256));
                         let size = clamp_window_size(
@@ -5408,10 +4882,7 @@ impl Kitwm {
                             frame: crate::view::WindowFrame { bar, content },
                         });
                     } else if client.fullscreen || client.fake_fullscreen {
-                        // Fullscreen covers the whole output: exclusive
-                        // zones (shell bar) must not shrink it, matching
-                        // Hyprland/mango. Fake-fullscreen keeps the work
-                        // area so the bar stays visible.
+
                         let fs_area = if client.fullscreen {
                             kit_layout::Rect::new(
                                 f64::from(output_geo.loc.x),
@@ -5468,11 +4939,7 @@ impl Kitwm {
                             (dx, dy)
                         };
                         let location: Point<i32, Logical> = (base.x + dx, base.y + dy).into();
-                        // Kit's floating frame is authoritative for size
-                        // (persisted across maximize/unmaximize like
-                        // mutter); the client's buffer size only seeds it
-                        // before the first arrange. Client-initiated
-                        // resizes sync back in update_floating_geometry.
+
                         let size = clamp_window_size(
                             &client.window,
                             client.float_size.unwrap_or_else(|| {
@@ -5522,10 +4989,7 @@ impl Kitwm {
                         wanted.push(Wanted {
                             window: client.window.clone(),
                             location: content.loc,
-                            // Degenerate seed (SDL/Vulkan 1x1 first
-                            // buffer): configure no size so the client
-                            // keeps its requested size instead of
-                            // obeying a 1x1 configure forever.
+
                             size: (content.size.w >= 8 && content.size.h >= 8)
                                 .then_some(content.size),
                             fullscreen: false,
@@ -5536,8 +5000,6 @@ impl Kitwm {
             }
         }
 
-        // Hide windows that are not on an active or animating workspace.
-        // Closing ghosts stay mapped so the render loop can snapshot them.
         for view in &self.views {
             for client in &view.clients {
                 if client.closing_since.is_none()
@@ -5560,11 +5022,7 @@ impl Kitwm {
                 self.record_configured_geometry(&target.window, size);
             }
         }
-        // Keep presenting while any configured size is still uncommitted
-        // by its client: clients redraw at the new size on frame
-        // callbacks, and idling here would strand the previous buffer
-        // (wrong size) on screen past the new border. See
-        // `geometry_settle_until`.
+
         let unsettled = wanted.iter().any(|target| {
             let Some(size) = target.size else {
                 return false;
@@ -5589,10 +5047,7 @@ impl Kitwm {
             match self.geometry_settle_until {
                 Some(deadline) if deadline > now => {}
                 Some(_) => {
-                    // The episode expired while the client geometry still
-                    // differs. Stop presenting for it; don't re-arm for the
-                    // same configure target (a client that can never match
-                    // used to pin full-speed rendering forever).
+
                     self.geometry_settle_until = None;
                     self.geometry_settle_spent = true;
                 }
@@ -5610,11 +5065,7 @@ impl Kitwm {
                     .map(|target| target.frame.clone());
             }
         }
-        // Layout-driven move/resize animation (Hyprland windowsMove):
-        // when arrange changed a frame, restore the pre-arrange rect
-        // as the visual starting point and ease toward the target.
-        // Skipped during workspace transitions (offsets own frames),
-        // interactive drags, maximize/genie/close flights.
+
         if self.settings.effects.move_ms > 0
             && self.workspace_transition.is_none()
             && !self.edge_resize_active
@@ -5669,21 +5120,13 @@ impl Kitwm {
                 for view in &mut self.views {
                     for client in &mut view.clients {
                         if client.window == window {
-                            // Compare the new goal against the
-                            // in-flight manager goal, not against the
-                            // last ticked visual frame. Mid-flight,
-                            // goal != visual on every arrange;
-                            // restarting the clock each time made
-                            // windows crawl under commit storms.
+
                             let goal_unchanged = self
                                 .anim
                                 .get(key)
                                 .is_some_and(|var| var.goal() == goal_geom);
                             if !goal_unchanged {
-                                // Retarget from the current value
-                                // (manager materializes it at `now`,
-                                // preserving spring velocity); begin
-                                // when no variable is tracked.
+
                                 if !self.anim.retarget(key, goal_geom, now) {
                                     self.anim.begin(key, rect_to_geom(from), goal_geom, now);
                                 }
@@ -5694,9 +5137,7 @@ impl Kitwm {
                 }
             }
         }
-        // Restore raise order: arrange remaps returning windows in
-        // placement order, which would reset stacking on every
-        // workspace switch. Re-raise in z_order when it drifted.
+
         {
             let mut desired: Vec<Window> = self
                 .views
@@ -5730,7 +5171,6 @@ impl Kitwm {
         self.ext_workspace_refresh();
     }
 
-    /// Returns the current frame (bar and content) for a window.
     #[must_use]
     pub fn window_frame(&self, window: &Window) -> Option<crate::view::WindowFrame> {
         self.views
@@ -5740,10 +5180,6 @@ impl Kitwm {
             .and_then(|client| client.frame.clone())
     }
 
-    /// Finds the visible titlebar under a pointer position.
-    ///
-    /// The returned button index is relative to [`crate::titlebar::CLOSE`],
-    /// [`crate::titlebar::MINIMIZE`] and [`crate::titlebar::MAXIMIZE`].
     #[must_use]
     pub fn titlebar_at(
         &self,
@@ -5753,9 +5189,7 @@ impl Kitwm {
         smithay::utils::Rectangle<i32, Logical>,
         Option<usize>,
     )> {
-        // Topmost-first, matching draw order: the topmost window
-        // containing the point decides; a background bar must never
-        // win input over a foreground window covering it.
+
         for window in self.space.elements().rev() {
             let found = self
                 .views
@@ -5781,11 +5215,7 @@ impl Kitwm {
             }
             let bar = match frame.bar {
                 Some(bar) => bar,
-                // Fullscreen windows have no frame bar; the revealed
-                // titlebar is drawn from `fs_bar_slide` (see scene.rs),
-                // so hit-test against that sliding rect instead —
-                // otherwise hover and clicks on the traffic lights
-                // fall through to the client surface beneath.
+
                 None if client.fullscreen && client.titlebar_visible => {
                     let bar_h = self.titlebar_style.height.max(1);
                     if self.titlebar_style.position.is_bottom() {
@@ -5833,7 +5263,6 @@ impl Kitwm {
         None
     }
 
-    /// Sets a floating window's content rectangle and updates its chrome.
     pub fn set_window_geometry(&mut self, window: &Window, mut content: Rectangle<i32, Logical>) {
         self.mark_dirty();
         content.size = clamp_window_size(window, content.size);
@@ -5845,9 +5274,7 @@ impl Kitwm {
                 }
                 client.home = Some(content.loc);
                 if client.floating && !client.maximized && !client.fullscreen {
-                    // `float_size` is what arrange restores floating
-                    // windows to; leaving it stale makes the next
-                    // arrange snap the window back to the pre-drag size.
+
                     client.float_size = Some(content.size);
                     client.last_float_adopt = None;
                     client.float_adopt_streak = 0;
@@ -5896,9 +5323,6 @@ impl Kitwm {
         }
     }
 
-    /// Remembers a frame content size recently configured for a floating
-    /// client so delayed commits acking superseded configures are not adopted
-    /// as client-initiated resizes.
     fn record_configured_geometry(&mut self, window: &Window, size: Size<i32, Logical>) {
         if size.w <= 0 || size.h <= 0 {
             return;
@@ -5946,8 +5370,7 @@ impl Kitwm {
             }
         }
         if changed {
-            // A new configure target starts a fresh settle episode even if
-            // the previous one exhausted without the client matching.
+
             self.geometry_settle_spent = false;
             if self
                 .geometry_settle_until
@@ -5958,8 +5381,6 @@ impl Kitwm {
         }
     }
 
-    /// Records an edge-drag's final configured size so lagging client
-    /// commits cannot overwrite it (see `geometry_configure_guard`).
     pub fn note_edge_drag_released(&mut self, window: &Window) {
         let found = self
             .views
@@ -5991,7 +5412,6 @@ impl Kitwm {
         }
     }
 
-    /// Finds the enabled resize zone under the pointer.
     #[must_use]
     pub fn resize_zone_at(
         &self,
@@ -5999,9 +5419,7 @@ impl Kitwm {
     ) -> Option<(Window, crate::grabs::ResizeSpec)> {
         let mask = crate::grabs::ZoneMask::from_input(&self.settings.input);
         let margin = self.settings.input.resize_margin;
-        // Topmost-first with containment: the topmost window whose
-        // margin-expanded outer rect contains the point owns the hit;
-        // lower windows' edges must not trigger through it.
+
         for window in self.space.elements().rev() {
             let found = self
                 .views
@@ -6022,9 +5440,7 @@ impl Kitwm {
             let Some(frame) = client.frame.as_ref() else {
                 continue;
             };
-            // Buffer-sized apps are fixed to their committed content size
-            // (Mutter never adds compositor resize borders to their CSD
-            // surface); no edge zone may capture the pointer.
+
             if window_uses_buffer_content_size(&client.window) {
                 let outer = frame.outer();
                 let expanded: smithay::utils::Rectangle<i32, Logical> =
@@ -6054,11 +5470,7 @@ impl Kitwm {
                 continue;
             }
             let zone = mask.zone_at(outer, position, margin);
-            // The titlebar owns its interior (traffic-light clicks and
-            // drags), but its outer edges are frame edges: a point in
-            // the bar within `margin` of the top/left/right outer edge
-            // resizes the whole frame, bar included, unless it sits on
-            // a traffic-light button.
+
             if let Some(bar) = frame.bar {
                 let in_bar = f64::from(bar.loc.x) <= position.x
                     && position.x < f64::from(bar.loc.x + bar.size.w)
@@ -6083,7 +5495,6 @@ impl Kitwm {
         None
     }
 
-    /// Ensures a window is floating before an interactive move or resize.
     pub fn float_window(&mut self, window: &Window) {
         let mut changed = false;
         for view in &mut self.views {
@@ -6099,7 +5510,7 @@ impl Kitwm {
             }
         }
         if changed {
-            // Floating via drag/keybind: restore remembered size.
+
             if let Some(saved) = self.saved_size_for(window) {
                 let clamped = clamp_window_size(window, saved);
                 let x11_loc = self.window_frame(window).map_or_else(
@@ -6132,7 +5543,6 @@ impl Kitwm {
         }
     }
 
-    /// Starts an edge resize grab for one window.
     pub fn start_edge_resize(
         &mut self,
         window: &Window,
@@ -6142,9 +5552,7 @@ impl Kitwm {
         if !edges.any() || window_uses_buffer_content_size(window) {
             return;
         }
-        // Dragging an edge unmaximizes first: without this the layout
-        // restores the maximized rect on the next arrange and the drag
-        // appears to do nothing.
+
         let maximized = self
             .views
             .iter()
@@ -6157,8 +5565,7 @@ impl Kitwm {
         let Some(frame) = self.window_frame(window) else {
             return;
         };
-        // Capture the settled geometry bias before frame sizes diverge
-        // during the drag, so the release guard and delayed acks match.
+
         let diff = size_difference(toplevel_geometry(&window).size, frame.content.size);
         if plausible_geometry_bias(diff) {
             for view in &mut self.views {
@@ -6184,15 +5591,11 @@ impl Kitwm {
             smithay::utils::SERIAL_COUNTER.next_serial(),
             smithay::input::pointer::Focus::Clear,
         );
-        // Set after set_grab: installing a grab unsets the previous one,
-        // whose unset clears its own target and the global flag.
+
         self.edge_resize_active = true;
         self.set_window_resizing(window, true);
     }
 
-    /// Marks whether an interactive resize grab currently targets `window`.
-    /// Per-window so another client's resize cannot alter this window's
-    /// content transform.
     pub fn set_window_resizing(&mut self, window: &Window, resizing: bool) {
         for view in &mut self.views {
             for client in &mut view.clients {
@@ -6204,7 +5607,6 @@ impl Kitwm {
         self.mark_dirty();
     }
 
-    /// Moves a window and its titlebar to a new content position.
     pub fn move_window_frame(&mut self, window: &Window, content: Point<i32, Logical>) {
         self.mark_dirty();
         self.space
@@ -6252,7 +5654,6 @@ impl Kitwm {
         self.emit_window_event("move", window);
     }
 
-    /// Updates which traffic light is hovered for the bar under the pointer.
     pub fn update_titlebar_hover_with(
         &mut self,
         hit: Option<&(Window, smithay::utils::Rectangle<i32, Logical>, Option<usize>)>,
@@ -6276,8 +5677,7 @@ impl Kitwm {
     }
 
     pub fn update_titlebar_hover(&mut self, position: Point<f64, Logical>) -> bool {
-        // A layer surface above the bar owns the pointer there; the
-        // traffic lights under a shell surface must not light up.
+
         let on_layer = self
             .surface_under(position)
             .is_some_and(|(surface, _)| self.is_layer_owned_surface(&surface));
@@ -6289,7 +5689,6 @@ impl Kitwm {
         self.update_titlebar_hover_with(hit.as_ref(), on_layer)
     }
 
-    /// Runs a traffic-light action on one window.
     pub fn titlebar_action(&mut self, window: &Window, button: usize) {
         match button {
             crate::titlebar::CLOSE => {
@@ -6304,7 +5703,6 @@ impl Kitwm {
         }
     }
 
-    /// Sets a window's minimized state and re-arranges.
     pub fn set_minimized(&mut self, window: &Window, minimized: bool) {
         let mut changed = false;
         for view in &mut self.views {
@@ -6336,16 +5734,13 @@ impl Kitwm {
         }
     }
 
-    /// Focuses a window and updates the seat and activation state.
     pub fn focus_window(&mut self, window: Option<Window>) {
         self.focus_window_inner(window, true);
     }
 
-    /// Focuses a window; `raise` controls stacking (hover focus must
-    /// not bring the window to front).
     pub fn focus_window_inner(&mut self, window: Option<Window>, raise: bool) {
         self.mark_dirty();
-        // Focus grabs clear (and lose) when focus leaves their whitelist.
+
         if let Some(candidate) = window.as_ref() {
             if !self.focus_grabs.is_empty() {
                 let root = window_root_surface(candidate);
@@ -6428,11 +5823,6 @@ impl Kitwm {
         }
     }
 
-    /// Whether an opaque fullscreen client covers the whole output and is
-    /// currently presenting with no opening/transition fade. The renderer may
-    /// skip all bands and windows below the fullscreen pass in that state:
-    /// they would be painted over immediately and only burn GPU that belongs
-    /// to the game.
     pub fn fullscreen_opaque_cover(
         &self,
         output: &smithay::output::Output,
@@ -6526,10 +5916,6 @@ impl Kitwm {
         false
     }
 
-    /// Whether a window can be visible above an opaque fullscreen cover:
-    /// fullscreen/overlay managed clients on active tags and XWayland
-    /// override-redirect surfaces (menus, tooltips). Only these need
-    /// frame callbacks while the rest of the scene is being skipped.
     pub fn window_visible_under_fullscreen_cover(&self, window: &Window) -> bool {
         if window
             .x11_surface()
@@ -6547,7 +5933,6 @@ impl Kitwm {
         })
     }
 
-    /// Every tracked window.
     #[must_use]
     pub fn windows(&self) -> Vec<Window> {
         self.views
@@ -6556,8 +5941,6 @@ impl Kitwm {
             .collect()
     }
 
-    /// Whether a space element is a managed client (not an unmanaged
-    /// XWayland override-redirect popup/splash window).
     #[must_use]
     pub fn window_is_managed(&self, window: &Window) -> bool {
         self.views
@@ -6566,8 +5949,6 @@ impl Kitwm {
             .any(|client| &client.window == window)
     }
 
-    /// Focuses the remembered last-focused window of the active
-    /// regular workspace, falling back to the last visible window.
     fn focus_visible_restore(&mut self) {
         let restore_id = self
             .workspaces
@@ -6600,7 +5981,6 @@ impl Kitwm {
             .map(|client| client.window.clone())
     }
 
-    /// Activates one tag on the first view and refocuses a visible window.
     pub fn switch_tag(&mut self, index: u32) {
         let Some(view) = self.views.first() else {
             return;
@@ -6610,14 +5990,7 @@ impl Kitwm {
         }
         let old_tags = view.active_tags;
         let new_tags = 1 << index;
-        // Coalesce rapid switches (tag-bar double-clicks, repeated
-        // dispatch): at most one pending switch and one capture ever
-        // exist, and the latest click always wins. A pending switch
-        // has not changed `active_tags` yet, so clicking back to the
-        // still-active workspace cancels it before any capture; a
-        // click during an in-flight transition back to its origin
-        // cancels the transition instead of capturing a mid-slide
-        // frame as the next outgoing scene.
+
         if let Some(pending) = &self.pending_workspace_switch {
             if pending.new_tags == new_tags {
                 self.mark_dirty();
@@ -6642,11 +6015,7 @@ impl Kitwm {
                 return;
             }
         }
-        // Retarget immediately (Hyprland-style): a switch requested
-        // mid-transition cancels the in-flight one and starts now;
-        // the pending capture snapshots the current mid-flight frame
-        // as the outgoing scene, so spamming workspace keys chains
-        // smoothly instead of queueing dead until completion.
+
         let heading_there = self
             .workspace_transition
             .as_ref()
@@ -6683,8 +6052,7 @@ impl Kitwm {
             }
             return;
         }
-        // Direction origin from the manager's authoritative current
-        // workspace when known (active_tags may be multi-bit).
+
         let old_index = self
             .workspaces
             .active_regular()
@@ -6720,11 +6088,7 @@ impl Kitwm {
         };
         let fade = fade && self.fade_capture_available;
         if fade && !immediate {
-            // Capture the old scene from the render loop, then switch.
-            // Any existing snapshot belongs to a superseded switch:
-            // clear it so a failed capture cannot resurrect it, and
-            // wake the backend — pending alone produces no redraw
-            // ping on the IPC dispatch path.
+
             self.workspace_fade = None;
             self.pending_workspace_switch = Some(crate::workspace::PendingSwitch {
                 old_tags,
@@ -6754,30 +6118,25 @@ impl Kitwm {
         );
     }
 
-    /// Applies a workspace switch after any old-scene capture.
     pub fn begin_workspace_switch(
         &mut self,
         pending: crate::workspace::PendingSwitch,
         immediate: bool,
     ) {
-        // Workspace switches cancel in-flight maximize animations
-        // (mutter completes the old effect before a new one).
+
         self.pending_maximize = None;
         for view in &mut self.views {
             for client in &mut view.clients {
                 client.maximize_anim = None;
             }
         }
-        // This switch supersedes any queued one; backends take the
-        // pending they captured for before calling, so clearing here
-        // only drops switches the latest click already replaced.
+
         self.pending_workspace_switch = None;
         let mut transition = pending.into_transition();
         if immediate {
             transition.duration = std::time::Duration::ZERO;
         }
-        // Measure outgoing windows before the rearrange below moves
-        // frames to their slide offsets (snapshot fades only).
+
         let snapshot_fade = transition.fade_snapshot
             && !immediate
             && self.workspace_fade.is_some();
@@ -6787,16 +6146,14 @@ impl Kitwm {
             if complete {
                 transition.old_rects = rects;
             } else {
-                // An outgoing window has no measurable frame; replaying
-                // the snapshot would lose it. Degrade to a live slide.
+
                 transition.fade = false;
                 transition.fade_snapshot = false;
             }
         }
-        // Live transitions only: outgoing windows render live with
-        // mirrored alpha, never a captured snapshot.
+
         if !transition.fade_snapshot {
-            // Stale snapshots must never back a later switch.
+
             self.workspace_fade = None;
         }
         let Some(view) = self.views.first_mut() else {
@@ -6819,8 +6176,7 @@ impl Kitwm {
         for window in windows {
             self.emit_window_event("workspace", &window);
         }
-        // Mirror the commit in the workspace-object layer and focus
-        // the target workspace's remembered window when it has one.
+
         let restore_id = {
             let new_idx = committed_new_tags.trailing_zeros() + 1;
             match crate::workspaces::WorkspaceId::numbered(new_idx) {
@@ -6843,11 +6199,8 @@ impl Kitwm {
         self.focus_window_inner(next, false);
     }
 
-    /// Advances an in-flight workspace transition.
     pub fn tick_workspace_transition(&mut self) {
-        // Freeze this frame's progress first so arrange offsets, the
-        // incoming alpha in scene.rs and the outgoing alpha in
-        // draw_fade all sample the same value for one present.
+
         let expired = match self.workspace_transition.as_mut() {
             Some(transition) => {
                 transition.freeze_progress();
@@ -6876,26 +6229,6 @@ impl Kitwm {
         }
     }
 
-    /// Begins the manager `windowsIn` variable at first present.
-    ///
-    /// The `None -> Some` transition itself lives in `scene.rs`
-    /// (first buffer drawn sets `first_presented_at`); this hook runs
-    /// on the next presented frame from `tick_move_animations`, the
-    /// per-frame `&mut self` entry both backends call before draw,
-    /// and backdates the segment to `open_start` so the manager
-    /// clock matches the `open_animation_*` helper clocks exactly.
-    /// Called unconditionally (including `noanimation`/game-mode
-    /// clients): a disabled leaf warps instantly in the manager, and
-    /// the helpers still gate those clients to settled values.
-    ///
-    /// Termination: once begun, `anim.get(key)` is `Some` until
-    /// `tick_all` removes the completed variable. By then the
-    /// segment origin is at least one leaf duration in the past, so
-    /// the elapsed guard below stops re-beginning. (Instant leaves
-    /// keep a settled entry forever, so they never re-begin either.)
-    /// `windowsIn` is a bezier leaf under both the seeded defaults
-    /// and the `Effects` mirror in `apply_config`, so its nominal
-    /// duration is its true completion time.
     fn begin_windows_in_for_newly_presented(&mut self) {
         let now = std::time::Instant::now();
         use crate::anim_tree::{AnimKey, Leaf};
@@ -6927,20 +6260,8 @@ impl Kitwm {
         }
     }
 
-    /// Advances layout move/resize animations toward their goals
-    /// (Hyprland GEOMETRIC_CURRENT). The manager `WindowsMove`
-    /// variable is the sole move state: arrange arms/retargets it,
-    /// this tick samples it once per present and writes the visual
-    /// frame rects (clients were already configured at the goal
-    /// size by arrange/grabs, so the committed buffer stretches to
-    /// the animated rect when drawn). Settled variables are
-    /// cancelled here; backends tick in an order where this runs
-    /// before `anim.tick_all` for moves (drm) or after (winit_vk,
-    /// where tick_all completion of a settled var is harmless:
-    /// the frame was already written at the goal by this tick).
     fn run_autostart(&mut self) {
-        // Nested/test instances must not inherit the session's
-        // autostart burst (shell, portals, VPN).
+
         if std::env::var_os("KIT_NO_AUTOSTART").is_some() {
             self.autostart_ran = true;
             self.autostart_pending_since = None;
@@ -6958,9 +6279,6 @@ impl Kitwm {
         }
     }
 
-    /// Runs a deferred autostart burst once XWayland is ready (so
-    /// spawned apps inherit DISPLAY/XAUTHORITY), or after a 5s
-    /// fallback if XWayland never comes up.
     fn maybe_run_autostart(&mut self) {
         let due = self.autostart_pending_since.is_some_and(|since| {
             self.xdisplay.is_some() || since.elapsed() > std::time::Duration::from_secs(5)
@@ -6970,15 +6288,6 @@ impl Kitwm {
         }
     }
 
-    /// Retargets per-window dim transitions on focus changes.
-    /// Called from `tick_move_animations` (the per-frame `&mut self`
-    /// entry both backends call before draw, including when move
-    /// animations are disabled): a window that gained/lost focus
-    /// starts a new transition from its current eased value, so
-    /// rapid focus flips never snap. Focused windows and game-mode
-    /// windows are never dimmed; `dim_amount = 0` disables dimming
-    /// (any in-flight transition still settles through its easing,
-    /// but the overlay alpha it feeds is zero).
     pub fn tick_dim_animations(&mut self) {
         let now = std::time::Instant::now();
         let focused = self.focused.clone();
@@ -7011,8 +6320,7 @@ impl Kitwm {
         let now = std::time::Instant::now();
         let leaf = self.anim.config_for(Leaf::WindowsMove);
         if self.settings.effects.move_ms == 0 || leaf.is_instant() {
-            // Runtime-disable must not strand stale vars that a
-            // later arrange would resurrect with the old goal.
+
             for view in &mut self.views {
                 for client in &mut view.clients {
                     self.anim.cancel(AnimKey::new(client.id, Leaf::WindowsMove));
@@ -7024,10 +6332,7 @@ impl Kitwm {
         let mut any = false;
         for view in &mut self.views {
             for client in &mut view.clients {
-                // Maximize flights drive the frame from
-                // `maximize_progress` in scene; ticking the mirror
-                // var here would write a second, differently-clocked
-                // rect into the frame every present.
+
                 if client.maximize_anim.is_some() {
                     continue;
                 }
@@ -7051,9 +6356,7 @@ impl Kitwm {
                     self.anim.cancel(key);
                 }
                 if let Some(frame) = &mut client.frame {
-                    // Bar offset derives from the pre-write frame
-                    // (bar sits bar_dy above content, maintained by
-                    // arrange and every tick here).
+
                     let bar_dy = frame
                         .bar
                         .map_or(0, |bar| frame.content.loc.y - bar.loc.y);
@@ -7078,7 +6381,6 @@ impl Kitwm {
         }
     }
 
-    /// Moves the focused window to a workspace, optionally following it.
     pub fn move_to_workspace(&mut self, index: u32, follow: bool) {
         let Some(window) = self.focused.clone() else {
             return;
@@ -7095,8 +6397,7 @@ impl Kitwm {
                 .find(|client| client.window == window)
             {
                 client.tags = 1 << index;
-                // A numbered tag assignment ends scratchpad membership;
-                // leaving `special` set strands the window invisibly.
+
                 client.special = None;
                 moved_id = Some(client.id);
             }
@@ -7113,7 +6414,6 @@ impl Kitwm {
         }
     }
 
-    /// Cycles the first view through the supported layouts.
     pub fn cycle_layout(&mut self) {
         let Some(view) = self.views.first_mut() else {
             return;
@@ -7137,7 +6437,6 @@ impl Kitwm {
         self.arrange_views();
     }
 
-    /// Toggles floating state on the focused window.
     pub fn toggle_floating(&mut self) {
         let Some(focused) = self.focused.clone() else {
             return;
@@ -7155,14 +6454,12 @@ impl Kitwm {
         self.arrange_views();
     }
 
-    /// Sends a close request to the focused window.
     pub fn close_focused(&mut self) {
         if let Some(window) = self.focused.clone() {
             self.close_window(&window);
         }
     }
 
-    /// Toggles fullscreen state on the focused window.
     pub fn toggle_fullscreen(&mut self) {
         let Some(focused) = self.focused.clone() else {
             return;
@@ -7176,11 +6473,6 @@ impl Kitwm {
         self.set_window_fullscreen(&focused, !fullscreen);
     }
 
-    /// Keeps Kit's floating frame in sync while a client-side-decorated
-    /// Wayland client drives an interactive resize (xdg_toplevel.resize).
-    /// Without this, each client commit ran arrange_views with the old
-    /// frame size and configured the client back to it, producing a
-    /// configure ping-pong / resize storm.
     pub fn sync_pointer_resize(
         &mut self,
         window: &Window,
@@ -7266,7 +6558,6 @@ impl Kitwm {
         self.mark_dirty();
     }
 
-    /// Cycles keyboard focus within the first view's active tag.
     pub fn focus_stack(&mut self, next: bool) {
         let Some(view) = self.views.first() else {
             return;
@@ -7293,7 +6584,6 @@ impl Kitwm {
         self.focus_window(Some(clients[index].clone()));
     }
 
-    /// Overview dispatchers (toggleoverview/enteroverview/leaveoverview).
     fn toggle_overview(&mut self, action: &str, arg: &str) {
         match action {
             "enteroverview" => {
@@ -7334,7 +6624,6 @@ impl Kitwm {
         }
     }
 
-    /// Switcher dispatcher: cycles focus with a live overlay preview.
     fn cycle_switcher(&mut self, next: bool, all: bool) {
         let windows: Vec<Window> = if all {
             self.views
@@ -7387,7 +6676,6 @@ impl Kitwm {
         self.reveal_and_focus(window);
     }
 
-    /// Target window for a dispatcher: `client,<id>` arg wins, else focused.
     fn dispatch_window(&self, args: &[String]) -> Option<Window> {
         if let Some(pos) = args.iter().position(|arg| arg == "client") {
             if let Some(id) = args.get(pos + 1).and_then(|arg| arg.parse::<u64>().ok()) {
@@ -7443,18 +6731,9 @@ impl Kitwm {
         candidates.into_iter().find(|p| p.is_file())
     }
 
-    /// Injects the GTK no-CSD preload into spawned children, but
-    /// only while titlebars are enabled (the shim self-gates on
-    /// `KIT_GTK_NOCSD`). Already-running apps are handled by the
-    /// protocol-level forcing in `refresh_decoration_modes`.
     fn kit_spawn_env(cmd: &mut std::process::Command, _titlebars_on: bool) {
         reset_child_signal_mask(cmd);
-        // Always inject: the shim self-gates on the live flag file
-        // (written on every config apply), so spawned apps follow
-        // titlebar toggles without restarting either way.
-        // Gecko reserves a titlebar strip inside its surface unless
-        // told the server provides decorations. Set this regardless of
-        // the GTK shim's presence.
+
         cmd.env("MOZ_GTK_TITLEBAR_DECORATION", "server");
         let Some(lib_path) = Self::resolve_gtk_nocsd_lib() else {
             return;
@@ -7479,7 +6758,6 @@ impl Kitwm {
         cmd.env("LD_PRELOAD", combined);
     }
 
-    /// Focuses a client, revealing its tag/special first if hidden.
     pub fn reveal_and_focus(&mut self, window: Window) {
         let (special, tags) = self
             .views
@@ -7516,7 +6794,6 @@ impl Kitwm {
         }
     }
 
-    /// Toggles a named special workspace on the first view.
     fn toggle_special(&mut self, name: &str) {
         self.register_special(name);
         let outcome = self.workspaces.toggle_special_by_name(name);
@@ -7551,7 +6828,6 @@ impl Kitwm {
         self.focus_window_inner(next, false);
     }
 
-    /// Sets tags/special for one client (mask 0 means the scratchpad).
     fn set_client_tags(&mut self, window: &Window, mask: u32, special: Option<String>) {
         let mut moved_id = None;
         for view in &mut self.views {
@@ -7578,7 +6854,6 @@ impl Kitwm {
         self.arrange_views();
     }
 
-    /// Nearest visible window from `from` in a cardinal direction.
     fn directional_window(&self, from: &Window, dir: &str) -> Option<Window> {
         let from_rect = self
             .views
@@ -7625,7 +6900,6 @@ impl Kitwm {
         best.map(|(_, window)| window)
     }
 
-    /// Applies a `setoption,<key>,<value>` runtime option.
     fn set_option(&mut self, key: &str, value: &str) {
         let (path, _): (Vec<String>, ()) = match key {
             "blur" => (vec!["effects".into(), "blur_enabled".into()], ()),
@@ -7671,7 +6945,6 @@ impl Kitwm {
         }
     }
 
-    /// Executes a mango binding dispatcher.
     pub fn dispatch_binding(&mut self, action: &str, args: &[String]) {
         self.mark_dirty();
         if action == "__bwliss_disabled" || action == "__lucid_disabled" {
@@ -7680,7 +6953,7 @@ impl Kitwm {
         if crate::keybinds_sync::try_dispatch_media_key(self, action, args) {
             return;
         }
-        // `client,<id>` may appear anywhere in the argument list.
+
         let client_pos = args.iter().position(|arg| arg == "client");
         let target_id: Option<u64> = client_pos
             .and_then(|pos| args.get(pos + 1))
@@ -7804,8 +7077,7 @@ impl Kitwm {
                             if client.tags != 0 {
                                 client.special = None;
                             } else {
-                                // Empty mask would strand the window
-                                // invisibly; park it in the scratchpad.
+
                                 client.special = Some("scratchpad".to_string());
                             }
                         }
@@ -7856,7 +7128,7 @@ impl Kitwm {
                 self.switch_adjacent_tag(forward, need_clients);
             }
             "viewcrossmon" | "tagcrossmon" => {
-                // Single output: degrade to view/tag on this monitor.
+
                 if action == "viewcrossmon" {
                     let mask = parse_mask(arg0);
                     if mask != 0 && mask.count_ones() == 1 {
@@ -7961,7 +7233,7 @@ impl Kitwm {
                 }
             }
             "focusmon" => {
-                // Single output: any spec names this monitor.
+
                 let _ = arg0;
                 if let Some(window) = self
                     .views
@@ -8211,8 +7483,7 @@ impl Kitwm {
             "movewin" | "smartmovewin" => {
                 if let Some(window) = self.dispatch_window(args) {
                     let (dx, dy) = if action == "movewin" {
-                        // Mango num-type semantics: plain = absolute,
-                        // `+n`/`-n` = delta (see binding_parse.c).
+
                         let current = self
                             .window_frame(&window)
                             .map(|frame| frame.content)
@@ -8255,9 +7526,7 @@ impl Kitwm {
             "resizewin" | "smartresizewin" => {
                 if let Some(window) = self.dispatch_window(args) {
                     let (dx, dy) = if action == "resizewin" {
-                        // Mango num-type semantics: plain = absolute size,
-                        // `+n`/`-n` = delta. Tiled clients treat plain
-                        // numbers as positive deltas (mango resize_tile_client).
+
                         let (current, tiled) = {
                             let frame_size = self
                                 .window_frame(&window)
@@ -8693,9 +7962,6 @@ impl Kitwm {
         }
     }
 
-    /// Marks a close-initiated ghost so the closing snapshot is
-    /// captured while the client buffer still exists. Capturing only
-    /// at destroy time often finds no buffer left (invisible ghost).
     fn begin_close_ghost(&mut self, window: &Window) {
         if self.settings.effects.close_ms == 0 {
             return;
@@ -8715,9 +7981,7 @@ impl Kitwm {
 
     fn close_window(&mut self, window: &Window) {
         self.begin_close_ghost(window);
-        // Move focus off a window that is already leaving: keeping it
-        // focused made a second Alt+F4 re-target the dying ghost and do
-        // nothing until the animation ended.
+
         if self.focused.as_ref() == Some(window) {
             let next = self
                 .views
@@ -8803,7 +8067,7 @@ impl Kitwm {
                 )
             })
             .unwrap_or((1, 9));
-        let current = tags.trailing_zeros() as i32; // 0-based
+        let current = tags.trailing_zeros() as i32;
         let count = count.max(1) as i32;
         let next = (current + delta).rem_euclid(count);
         self.set_client_tags(window, 1 << next.max(0), None);
@@ -8841,12 +8105,7 @@ impl Kitwm {
         for view in &mut self.views {
             for client in &mut view.clients {
                 if client.window == *window {
-                    // Base every move on the position on screen: a
-                    // stale `home` (set once at first placement, then
-                    // diverged by arranges and restores) made
-                    // absolute targets land wrong and deltas drift —
-                    // the y axis visibly desynced after the first
-                    // move.
+
                     let current = client
                         .frame
                         .as_ref()
@@ -8865,12 +8124,7 @@ impl Kitwm {
         for view in &mut self.views {
             for client in &mut view.clients {
                 if client.window == *window {
-                    // Kit's frame/`float_size` is authoritative: the
-                    // client geometry lags in-flight configures (and
-                    // saved-size restores the client has not committed
-                    // yet), so basing a step on it snaps the window
-                    // back toward the stale size instead of stepping
-                    // from the size on screen.
+
                     let current = client.float_size.unwrap_or_else(|| {
                         client
                             .frame
@@ -8901,7 +8155,6 @@ impl Kitwm {
     }
 }
 
-/// A placement to apply to the space.
 struct Wanted {
     window: Window,
     location: Point<i32, Logical>,
@@ -8910,63 +8163,38 @@ struct Wanted {
     frame: crate::view::WindowFrame,
 }
 
-/// Largest per-axis geometry-to-content offset learned automatically.
-/// Chromium consistently reports one logical pixel more in each axis.
 const GEOMETRY_BIAS_LIMIT: i32 = 1;
-/// How long superseded configure targets remain recognizable as stale acks.
+
 const GEOMETRY_CONFIGURE_HISTORY_TTL: std::time::Duration =
     std::time::Duration::from_secs(10);
-/// Cap on remembered configure targets per client (covers long drags).
+
 const GEOMETRY_CONFIGURE_HISTORY_MAX: usize = 1024;
-/// Difference tolerated between a configured frame size and a committed
-/// client geometry before it is treated as a real client-initiated resize.
+
 const GEOMETRY_ROUNDING_TOLERANCE: i32 = 1;
-/// Maximum time the compositor keeps presenting solely to wait for a client
-/// to commit a configured size. The episode is not re-armed until a new
-/// configure target is sent, so a client that never matches cannot pin the
-/// render loop forever.
+
 const GEOMETRY_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-/// Window in which repeated client-driven size adoptions count as a loop.
+
 const GEOMETRY_ADOPT_STREAK_WINDOW: std::time::Duration =
     std::time::Duration::from_secs(10);
-/// Consecutive client-driven adoptions allowed inside that window before
-/// freezing the frame until the user configures a new size.
+
 const GEOMETRY_MAX_ADOPT_STREAK: u8 = 2;
 
-/// Whether an app id/class matches the `*.exe` Windows-app pattern used by
-/// the desktop's focus rules. These apps must not steal focus when they
-/// request activation.
 #[must_use]
 pub fn is_exe_class(class: &str) -> bool {
     class.trim().to_ascii_lowercase().ends_with(".exe")
 }
 
-/// Apps whose window size must stay at its committed buffer content
-/// instead of being resizable by the compositor.
-///
-/// Windscribe is a frameless Qt window that paints a fixed-size custom UI
-/// (350x240) and handles window dragging itself via xdg_toplevel.move.
-/// Mutter never adds compositor resize borders or a server titlebar to
-/// such CSD/frameless Wayland surfaces; Kit's floating edge zones otherwise
-/// let a drag force the frame larger than the painted content (leaving
-/// transparent space past the UI). Behave like a Mutter non-resizable
-/// window for it: no edge-resize zones/grabs, no maximize/fullscreen, frame
-/// size follows committed buffer geometry, and the compositor titlebar is
-/// not forced (the client keeps its own top drag strip).
 #[must_use]
 pub fn uses_buffer_content_size(app_id: &str) -> bool {
     app_id.eq_ignore_ascii_case("Windscribe")
 }
 
-/// Window-handle variant of [`uses_buffer_content_size`].
 #[must_use]
 pub fn window_uses_buffer_content_size(window: &Window) -> bool {
     let (_, app_id) = window_title(window);
     uses_buffer_content_size(&app_id)
 }
 
-/// Size lock for buffer-sized apps: only a real committed surface geometry
-/// (>= 8px, skipping pre-buffer 0/1px states) is authoritative.
 fn buffer_sized_window_size(content: Size<i32, Logical>) -> Option<Size<i32, Logical>> {
     (content.w >= 8 && content.h >= 8)
         .then_some(Size::from((content.w.min(16384), content.h.min(16384))))
@@ -9015,24 +8243,14 @@ fn reported_matches_configure_history(
     })
 }
 
-/// Offset from the surface origin to the visible window rectangle.
-///
-/// GTK and other CSD clients keep transparent shadow margins inside their
-/// surface and publish the visible bounds through `xdg_surface.set_window_geometry`.
-/// Kit positions and sizes chrome from those bounds, so a compositor titlebar
-/// always matches the window the user sees.
-/// The root wl_surface for a window (toplevel or XWayland surface).
 #[must_use]
 pub fn window_root_surface(window: &Window) -> Option<WlSurface> {
     use smithay::wayland::seat::WaylandFocus as _;
     window.wl_surface().map(|surface| surface.into_owned())
 }
 
-/// Open-animation alpha multiplier for a client (1.0 when settled).
 #[must_use]
-/// Open-animation clock start: map time, unless the first presented
-/// frame came very late (>250ms — slow first frame would expire the
-/// animation unseen), then first-presented time.
+
 fn open_start(client: &crate::view::ClientEntry) -> Option<std::time::Instant> {
     match (client.opened_at, client.first_presented_at) {
         (Some(opened), Some(first)) if first.duration_since(opened) > std::time::Duration::from_millis(250) => {
@@ -9047,22 +8265,11 @@ pub fn open_animation_alpha(
     settings: &crate::settings::Settings,
     now: std::time::Instant,
 ) -> f32 {
-    // Game mode disables animations for the window (gsr-ui overlay
-    // and games must not fade/popin).
+
     if client.noanimation || client.game_mode_active() {
         return 1.0;
     }
-    // Hyprland fadeIn is its own leaf: separate duration/curve when set.
-    // No manager handle here (helpers take client + settings + the
-    // frame's single clock sample), so the manager var begun at
-    // first present cannot be sampled directly.
-    // Instead this evaluates the leaf that `apply_config` mirrors
-    // into the manager (FadeIn when fade_in_ms > 0, else WindowsIn)
-    // with the same closed-form bezier math `AnimatedVar::tick`
-    // uses (`CurveKind::eval_progress`). The leaf style carries no
-    // `fade` token under the mirror, so `fade_in_alpha` on the
-    // default style reduces to the eased progress clamped to
-    // [0, 1] (alpha cannot overshoot; scene also clamps products).
+
     let (ms, easing) = if settings.effects.fade_in_ms > 0 {
         (settings.effects.fade_in_ms, settings.effects.fade_in_curve)
     } else {
@@ -9085,12 +8292,6 @@ pub fn open_animation_alpha(
     (begin + (1.0 - begin) * faded).clamp(0.0, 1.0)
 }
 
-/// Open zoom (mango zoom_initial_ratio 0.85): scale follows the
-/// eased progress unclamped, so overshooting curves overshoot size.
-/// Evaluates the WindowsIn leaf that `apply_config` mirrors into
-/// the manager (`popin <open_zoom>%`, open curve/duration) with
-/// `anim_tree` math, for the same frozen-signature reason as
-/// `open_animation_alpha`.
 #[must_use]
 pub fn open_animation_scale(
     client: &crate::view::ClientEntry,
@@ -9113,17 +8314,6 @@ pub fn open_animation_scale(
     open_scale_at(settings.effects.open_zoom, eased)
 }
 
-// (`close_animation` deleted: repo-wide grep found zero callers --
-// only its own definition. The live close ghost in scene.rs samples
-// its own clock; wiring windowsOut is separate cleanup.)
-//
-// Pure helpers shared by the frozen-signature scene helpers above
-// and testable without a Kitwm instance.
-
-/// Eased progress for a settings bezier at `elapsed` into a nominal
-/// `duration_ms`, via `anim_tree::CurveKind::eval_progress` -- the
-/// identical closed-form evaluation `AnimatedVar::tick` performs
-/// each tick, so helper samples and manager ticks agree.
 fn eased_progress_at(
     curve: crate::anim_tree::CurveKind,
     elapsed: std::time::Duration,
@@ -9132,11 +8322,6 @@ fn eased_progress_at(
     curve.eval_progress(elapsed, std::time::Duration::from_millis(duration_ms))
 }
 
-/// WindowsIn pop-in scale at eased progress `eased` (unclamped, so
-/// overshoot curves scale past full size, matching
-/// `AnimStyle::popin_scale`). Floored at the 0.05 zoom clamp:
-/// scene multiplies sizes by this factor, and a pathological
-/// negative-overshoot curve must not produce a non-positive scale.
 fn open_scale_at(zoom: f32, eased: f32) -> f64 {
     let style = crate::anim_tree::AnimStyle {
         popin: Some(zoom.clamp(0.05, 1.0)),
@@ -9145,7 +8330,6 @@ fn open_scale_at(zoom: f32, eased: f32) -> f64 {
     f64::from(crate::anim_tree::popin_scale(&style, eased)).max(0.05)
 }
 
-/// Converts a logical content rect to a manager geometry (alpha 1).
 fn rect_to_geom(rect: smithay::utils::Rectangle<i32, Logical>) -> crate::anim_tree::WindowGeom {
     crate::anim_tree::WindowGeom::new(
         crate::anim_tree::Vec2::new(rect.loc.x as f32, rect.loc.y as f32),
@@ -9154,11 +8338,6 @@ fn rect_to_geom(rect: smithay::utils::Rectangle<i32, Logical>) -> crate::anim_tr
     )
 }
 
-/// Converts manager geometry back to a logical rect by lerping
-/// edges (not loc+size), preserving the pre-manager edge-lerp
-/// rounding. Size is clamped to >= 1 px per component: spring or
-/// overshoot progress can push edges past each other, and scene
-/// rect math requires positive sizes. Location is left as lerped.
 fn geom_to_rect(geom: crate::anim_tree::WindowGeom) -> smithay::utils::Rectangle<i32, Logical> {
     let x0 = geom.pos.x.round() as i32;
     let x1 = (geom.pos.x + geom.size.x).round() as i32;
@@ -9167,14 +8346,6 @@ fn geom_to_rect(geom: crate::anim_tree::WindowGeom) -> smithay::utils::Rectangle
     smithay::utils::Rectangle::new((x0, y0).into(), ((x1 - x0).max(1), (y1 - y0).max(1)).into())
 }
 
-/// Builds the visual starting frame for a layout move animation.
-///
-/// Leaving fullscreen hands over a fullscreen frame with `bar: None` and a
-/// restored frame carrying the target titlebar. The move animation can only
-/// morph `content` and moves an existing bar with it, so restore the target
-/// bar at the top of the old outer box and shift the starting content below
-/// it: the titlebar is visible from the first unfullscreen frame, and the
-/// animated outer box still begins at the fullscreen rect.
 fn windows_move_start_frame(
     pre: &crate::view::WindowFrame,
     target: &crate::view::WindowFrame,
@@ -9204,10 +8375,6 @@ fn windows_move_start_frame(
     }
 }
 
-/// Maximize visual rect at eased progress `e`: edge lerp old -> new
-/// with `e` unclamped (overshoot travels past the goal, as a real
-/// animated var does), size clamped to >= 1 px per component so
-/// edge-crossing overshoot on a shrinking rect stays drawable.
 fn maximize_rect_at(
     old: smithay::utils::Rectangle<i32, Logical>,
     new: smithay::utils::Rectangle<i32, Logical>,
@@ -9221,18 +8388,6 @@ fn maximize_rect_at(
     smithay::utils::Rectangle::new((x0, y0).into(), ((x1 - x0).max(1), (y1 - y0).max(1)).into())
 }
 
-/// Maximize-animation progress: eased t and the interpolated
-/// visual content rect (old -> new per component). None when
-/// settled. `t` is unclamped: Hyprland animated vars lerp with the
-/// raw bezier value, so overshoot curves travel past the goal
-/// (phase-1 audit B4; `open_animation_scale` already did this).
-/// Safety lives at rect level in `maximize_rect_at` (size >= 1 px)
-/// rather than progress level. Scene ignores the progress value
-/// and only consumes the rect. Sampling still uses the compat
-/// `maximize_anim.started` clock (frozen signature, no manager
-/// handle); curve evaluation is `anim_tree`'s, identical to a
-/// manager tick, and the arm site mirrors the flight onto the
-/// manager for lifecycle tracking (see `consume_pending_maximize`).
 #[must_use]
 pub fn maximize_progress(
     client: &crate::view::ClientEntry,
@@ -9253,14 +8408,6 @@ pub fn maximize_progress(
     Some((e, maximize_rect_at(anim.old_content, anim.new_content, e)))
 }
 
-/// Current dim amount for a client, `0..=1` (1 = fully dimmed),
-/// before multiplying by `effects.dim_amount`. Pure: reads the
-/// stored transition (`dim_from`/`dim_to`/`dim_started`, retargeted
-/// by `tick_dim_animations`) and the live dim easings, so scene
-/// sampling and tick retargeting always agree. Dimming uses the
-/// dim-in easing/duration, undimming the dim-out pair; springs
-/// overshoot is clamped into `[0, 1]` (a black veil cannot go
-/// negative, and alpha above the target would read as a flash).
 #[must_use]
 pub fn dim_progress(
     client: &crate::view::ClientEntry,
@@ -9291,11 +8438,6 @@ pub fn dim_progress(
     (client.dim_from + (client.dim_to - client.dim_from) * eased).clamp(0.0, 1.0)
 }
 
-/// Frame-purpose window geometry: the toplevel surface's own rect,
-/// excluding subsurface extents. smithay's `geometry()` falls back to
-/// the surface-tree bbox when the client set no xdg geometry, so a
-/// moving subsurface (overlay input-capture surfaces) would otherwise
-/// resize the frame and squish the committed buffer into it.
 #[must_use]
 pub fn toplevel_geometry(window: &Window) -> Rectangle<i32, Logical> {
     use smithay::wayland::seat::WaylandFocus as _;
@@ -9325,17 +8467,11 @@ pub fn toplevel_geometry(window: &Window) -> Rectangle<i32, Logical> {
 
 #[must_use]
 pub fn window_inset(window: &Window) -> Point<i32, Logical> {
-    // The visible area's position inside the buffer. The frame is
-    // the visible rect (arrange configures the geometry size), so
-    // the element is placed at content - inset and the clip covers
-    // the frame exactly; applying margins on top of this doubles
-    // the offset (Electron reported geo +16+10 inside a padded
-    // buffer, and content drew shifted by the same amount).
+
     let inset = toplevel_geometry(window).loc;
     Point::from((inset.x.clamp(-256, 256), inset.y.clamp(-256, 256)))
 }
 
-/// Reads a window's size constraints. Zero on an axis means unbounded.
 #[must_use]
 pub fn window_size_limits(window: &Window) -> (Size<i32, Logical>, Size<i32, Logical>) {
     if let Some(toplevel) = window.toplevel() {
@@ -9358,13 +8494,9 @@ pub fn window_size_limits(window: &Window) -> (Size<i32, Logical>, Size<i32, Log
     (Size::from((1, 1)), Size::from((i32::MAX, i32::MAX)))
 }
 
-/// Clamps a requested content size to the client's advertised limits.
 #[must_use]
 pub fn clamp_window_size(window: &Window, size: Size<i32, Logical>) -> Size<i32, Logical> {
-    // Buffer-sized apps (Windscribe) track their committed xdg geometry
-    // exactly: the compositor never forces them larger than the content
-    // the client actually painted, and client-side size changes still flow
-    // through because `window.geometry()` reflects the latest commit.
+
     if window_uses_buffer_content_size(window)
         && let Some(committed) = buffer_sized_window_size(toplevel_geometry(&window).size)
     {
@@ -9392,18 +8524,7 @@ pub(crate) fn configure_window(
 ) {
     if let Some(x11) = window.x11_surface() {
         let _ = x11.set_fullscreen(fullscreen);
-        // X11 rootless coordinates must match the compositor's global
-        // position: Wine/GTK query the X11 root pointer position to place
-        // menus/dialogs, and XWayland adds the configured window origin.
-        //
-        // GTK/CSD X11 windows include invisible shadow margins inside
-        // the X window and advertise them through _GTK_FRAME_EXTENTS.
-        // Smithay's X11 configure takes the full X window rectangle, so
-        // grow by the extents (and shift the origin) to make the client's
-        // visible geometry match Kit's content rect. Without this the
-        // reported geometry stayed smaller by the extents, re-arming the
-        // settle keepalive forever and shrinking the frame after every
-        // guard expiry.
+
         let ext = x11.frame_extents();
         let outer = Rectangle::new(
             (location.x - ext.left, location.y - ext.top).into(),
@@ -9448,7 +8569,6 @@ fn tags_array(tags: u32, count: u32) -> Vec<u32> {
         .collect()
 }
 
-/// Canonical layout order/names/symbols shared by IPC and setlayout.
 const LAYOUTS: [(&str, &str, kit_layout::LayoutKind); 14] = [
     ("horizontal", "T", kit_layout::LayoutKind::Horizontal),
     ("scroller", "S", kit_layout::LayoutKind::Scroller),
@@ -9470,7 +8590,6 @@ const LAYOUTS: [(&str, &str, kit_layout::LayoutKind); 14] = [
     ("vertical-fair", "VF", kit_layout::LayoutKind::VerticalFair),
 ];
 
-/// Splits an XKB layout list into its configured names.
 fn keyboard_layout_names(raw: &str) -> Vec<&str> {
     raw.split(',')
         .map(str::trim)
@@ -9478,7 +8597,6 @@ fn keyboard_layout_names(raw: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The seat keyboard's XKB configuration from input settings.
 fn xkb_config(input: &crate::settings::Input) -> XkbConfig<'_> {
     XkbConfig {
         layout: &input.xkb_layout,
@@ -9636,9 +8754,7 @@ fn load_saved_sizes() -> std::collections::HashMap<(String, String), (i32, i32)>
 
 pub(crate) fn window_title(window: &Window) -> (String, String) {
     if let Some(x11) = window.x11_surface() {
-        // Keep the raw X11 title (empty when unset), matching Wayland
-        // toplevels: rules/events with `title == ""` must match unnamed
-        // windows such as AE's splash. Display sites fall back to app_id.
+
         return (x11.title(), x11.class());
     }
     let Some(toplevel) = window.toplevel() else {
@@ -9659,8 +8775,6 @@ pub(crate) fn window_title(window: &Window) -> (String, String) {
     })
 }
 
-/// Data associated with a wayland client that connects to Kitwm.
-/// One instance of this type per client.
 #[derive(Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
@@ -9671,23 +8785,18 @@ impl ClientData for ClientState {
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
 }
 
-/// A minimized window kept for a later genie unfold.
 pub struct MinimizedGenie {
-    /// Hidden window.
+
     pub window: Window,
-    /// Frame rectangle at minimize time (restore re-measures live).
+
     pub frame: smithay::utils::Rectangle<i32, Logical>,
-    /// Dock target the window folded into.
+
     pub icon: smithay::utils::Rectangle<i32, Logical>,
 }
 
-/// Clears the blocked signal mask inherited from kitwm's calloop signalfd
-/// setup. Without this, children such as gsr-ui and gpu-screen-recorder
-/// inherit SIGINT/SIGTERM blocked and cannot be stopped by hotkey/CLI.
 pub(crate) fn reset_child_signal_mask(cmd: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
-    // SAFETY: pre_exec runs between fork and exec; sigemptyset and
-    // sigprocmask are async-signal-safe and touch no Rust state.
+
     unsafe {
         cmd.pre_exec(|| {
             let mut set: libc::sigset_t = std::mem::zeroed();
@@ -9700,7 +8809,6 @@ pub(crate) fn reset_child_signal_mask(cmd: &mut std::process::Command) {
     }
 }
 
-/// Newest modification time of any Python file in the configuration tree.
 fn latest_python_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
     let mut newest = std::fs::metadata(path)
         .ok()
@@ -9749,15 +8857,6 @@ except BaseException:
 "#;
 
 impl Kitwm {
-    /// Fulfills queued capture frames from the just-rendered target.
-    /// Called after the frame is complete (cursor included) and before
-    /// present, so captures always show a whole presented frame.
-    /// Loop-side SHM capture service: polls any deferred readback,
-    /// then enqueues a fresh one from the retained target texture
-    /// without forcing a present. Screencast clients (portal/OBS)
-    /// then cost one readback per frame instead of a full scene
-    /// render per frame. Dmabuf captures stay on the present-time
-    /// batched path.
 
     pub fn service_shm_captures(
         &mut self,
@@ -9769,9 +8868,7 @@ impl Kitwm {
         if self.pending_shm.is_some() {
             return;
         }
-        // One capture per refresh: portal asks for the next frame as
-        // soon as `ready` lands, and an unpaced 8MiB readback loop
-        // starves present/input under OBS.
+
         if self
             .last_capture_readback_at
             .is_some_and(|at| at.elapsed() < self.present_interval)
@@ -9837,12 +8934,6 @@ impl Kitwm {
         }
     }
 
-    /// Polls a deferred SHM readback without a present: on
-    /// completion the held SHM captures are written and signalled
-    /// immediately, so a capture frame costs one present (the
-    /// enqueue) instead of two. Dmabuf siblings from a mixed batch
-    /// go back to the queues for the present-time path. Returns
-    /// true when a batch was settled (fulfilled or failed).
     pub fn poll_pending_shm(&mut self) -> bool {
         use smithay::backend::renderer::{BufferType, buffer_type};
         let Some(mut pending_shm) = self.pending_shm.take() else {
@@ -9869,12 +8960,7 @@ impl Kitwm {
                                 Rectangle::new((0, 0).into(), (w, h).into()),
                             );
                             if ok {
-                                // No explicit release: for SHM the
-                                // wl_buffer IS the PipeWire pool
-                                // memory, and releasing here lets the
-                                // portal reuse it before the consumer
-                                // reads the queued frame (zeroed
-                                // buffers read as black).
+
                                 capture.frame.success(
                                     capture.output.current_transform(),
                                     Some(vec![Rectangle::new(
@@ -9983,9 +9069,6 @@ impl Kitwm {
             Texture as _, buffer_type,
         };
 
-        // A deferred SHM readback polls here first (the backend
-        // loops also poll it present-free); while it is in flight
-        // new captures wait in their queues.
         if self.pending_shm.is_some() {
             self.poll_pending_shm();
             if self.pending_shm.is_some() {
@@ -10000,9 +9083,6 @@ impl Kitwm {
         let target_w = target.width as i32;
         let target_h = target.height as i32;
 
-        // One CPU readback serves every shm capture this frame,
-        // submitted without a fence wait and polled present-free
-        // by the backend loops. Dmabuf-only frames never reach it.
         let needs_cpu = pending
             .iter()
             .any(|p| matches!(buffer_type(&p.frame.buffer()), Some(BufferType::Shm)))
@@ -10035,16 +9115,6 @@ impl Kitwm {
             }
         }
 
-        // DMA-BUF jobs are collected first, then copied GPU-to-GPU in a
-        // single batched capture submission (one bind/render/finish for
-        // every pending dmabuf capture, ext and wlr alike): no CPU
-        // readback, no intermediate texture, no fence wait, no
-        // sleep-retry. The submission is queued after the scene draws
-        // and before present on the same graphics queue, and the
-        // renderer's completion retains each destination texture until
-        // the copy retires, so sending `ready` right after submission
-        // is safe. A busy renderer defers the jobs to the next present
-        // (attempt-capped) instead of blocking this one.
         const MAX_CAPTURE_ATTEMPTS: u8 = 120;
         let mut ext_dma: Vec<(
             crate::handlers::screencopy::PendingCapture,
@@ -10162,8 +9232,7 @@ impl Kitwm {
                         write_shm_region(&buffer, pixels, target_w, region)
                     });
                     if ok {
-                        // `damage` (since v2) is only sent for
-                        // copy_with_damage requests, right before `ready`.
+
                         {
                             use smithay::reexports::wayland_server::Resource as _;
                             if with_damage && frame.version() >= 2 {
@@ -10252,13 +9321,10 @@ impl Kitwm {
         );
 
         enum Batch {
-            // Per-job results, ext jobs first then wlr jobs.
+
             Submitted(Vec<bool>),
             Busy,
-            // Copy submitted but its fence had not landed within the
-            // bound: signaling now races the consumer against the
-            // copy (black frames), so the jobs defer and re-copy
-            // from the next present's target.
+
             FencePending,
             Failed,
         }
@@ -10294,19 +9360,10 @@ impl Kitwm {
                     Err(err) => tracing::warn!(?err, "wlr dmabuf capture_into failed"),
                 }
             }
-            // The copy is ordered on the graphics queue, but the
-            // consumer (portal/OBS) reads the dmabuf on its own queue
-            // the moment `ready` arrives: signaling before the fence
-            // lands races the copy and yields black pool buffers.
-            // Wait (bounded) for the batch fence before reporting
-            // success; a timeout fails honestly instead of lying.
+
             match frame.finish() {
                 Ok(sync) => {
-                    // Cap the wait at 2ms: the compositor used to
-                    // block up to 100ms per capture batch (OBS's 60fps
-                    // stream stalled every frame). The copy is already
-                    // queued; a late fence yields one late frame, not
-                    // a failed one.
+
                     let deadline =
                         std::time::Instant::now() + std::time::Duration::from_millis(2);
                     let mut reached = false;
@@ -10391,8 +9448,7 @@ impl Kitwm {
                 }
             }
             Batch::Busy | Batch::FencePending => {
-                // No events: the same frame objects retry on the next
-                // present (`frame_needed` stays true while they pend).
+
                 for (mut capture, _) in ext_dma {
                     capture.attempts = capture.attempts.saturating_add(1);
                     if capture.attempts >= MAX_CAPTURE_ATTEMPTS {
@@ -10432,7 +9488,6 @@ impl Kitwm {
     }
 }
 
-/// Copies a region of a full-target Argb8888 readback into an shm buffer.
 fn write_shm_region(
     buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
     pixels: &[u8],
@@ -10443,7 +9498,7 @@ fn write_shm_region(
         if ptr.is_null() || len == 0 {
             return false;
         }
-        // SAFETY: ptr/len describe the shm pool mapping for this call only.
+
         let data = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
         let row = (region.size.w.min(meta.width) as usize) * 4;
         let rows = region.size.h.min(meta.height) as usize;
@@ -10468,12 +9523,8 @@ fn write_shm_region(
     .unwrap_or(false)
 }
 
-// ============================================================================
-// Hyprland focus-grab / toplevel-export / wlr foreign toplevels
-// ============================================================================
-
 impl Kitwm {
-    /// Sends the current wlr foreign-toplevel state bitmask for a client.
+
     fn wlr_send_state(&mut self, client_id: u64) {
         use crate::handlers::hyprland::foreign_gen::server::zwlr_foreign_toplevel_handle_v1::State;
         let (flags, handles): (
@@ -10517,7 +9568,7 @@ impl Kitwm {
         if last == flags && last != u32::MAX {
             return;
         }
-        // The state event carries an array of enum indices.
+
         let mut states: Vec<u8> = Vec::new();
         if flags & 1 != 0 {
             states.push(State::Maximized as u8);
@@ -10537,7 +9588,6 @@ impl Kitwm {
         }
     }
 
-    /// Creates wlr foreign handles for one client on every bound manager.
     fn wlr_create_handles(&mut self, window: &Window) {
         use smithay::reexports::wayland_server::Resource as _;
         let (client_id, title, app_id) = {
@@ -10594,8 +9644,6 @@ impl Kitwm {
         self.wlr_send_state(client_id);
     }
 
-    /// Refreshes wlr state/title for all clients whose values changed.
-    /// Called from arrange_views (throttled by change detection inside).
     fn wlr_refresh_states(&mut self) {
         let ids: Vec<u64> = self
             .views
@@ -10608,7 +9656,6 @@ impl Kitwm {
         }
     }
 
-    /// Focuses the window/layer owning a surface (focus-grab activation).
     fn focus_surface(&mut self, surface: WlSurface) {
         let window = self
             .views
@@ -10629,8 +9676,6 @@ impl Kitwm {
         }
     }
 
-    /// Whether a surface is the root (or inside the tree) of a whitelisted
-    /// surface for grab evaluation.
     fn grab_whitelists(
         &self,
         grab: &crate::handlers::hyprland::FocusGrabInner,
@@ -10639,8 +9684,7 @@ impl Kitwm {
         if grab.whitelists(hit) {
             return true;
         }
-        // Hit surface may be a subsurface/popup of a whitelisted root:
-        // compare against the owning window's root surface.
+
         self.views
             .iter()
             .flat_map(|view| view.clients.iter())
@@ -10650,8 +9694,6 @@ impl Kitwm {
             })
     }
 
-    /// Pointer-press intercept for focus grabs. Returns true when the press
-    /// was outside every active grab (grabs cleared, press consumed).
     pub fn focus_grab_press(&mut self, pos: Point<f64, Logical>) -> bool {
         if self.focus_grabs.is_empty() {
             return false;
@@ -10674,7 +9716,6 @@ impl Kitwm {
         consumed
     }
 
-    /// Fulfills queued toplevel-export copies from the just-rendered scene.
     pub fn fulfill_window_exports(
         &mut self,
         renderer: &mut glint::vulkan::NativeRenderer,
@@ -10846,7 +9887,7 @@ impl Kitwm {
                     }
                 };
                 let full = [Rectangle::from_size(render_size)];
-                // Preserve pure transparent RGBA so Bwliss blurs live content through it.
+
                 rframe.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
                 rframe.set_content_alpha(live_alpha);
                 let content_clip = Rectangle::new(
@@ -10900,9 +9941,7 @@ impl Kitwm {
                 }
                 rframe.set_content_alpha(1.0);
                 let _sync = rframe.finish().ok()?;
-                // Argb8888 matches the wl_shm format advertised in the
-                // buffer event (memory B,G,R,A); Abgr8888 readback is
-                // R,G,B,A and wrote swapped channels into the buffer.
+
                 let mapping = renderer
                     .copy_texture(
                         &texture,
@@ -11018,8 +10057,7 @@ impl Kitwm {
                         let _sync = frame.finish().ok()?;
                         let _deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(5);
-                        // Argb8888: advertised wl_shm format (B,G,R,A
-                        // memory); Abgr8888 bytes swapped R/B on write.
+
                         let mapping = renderer
                             .copy_texture(
                                 &texture,
@@ -11132,9 +10170,7 @@ impl crate::handlers::window_export::WindowExportHandler for Kitwm {
             && !entry.game_mode_active()
             && self.titlebar_style.enabled
             && frame.and_then(|f| f.bar).is_none();
-        // Inactive workspaces clear `entry.frame`, so synthesize the bar rect
-        // from the same planner used by `arrange_views` to keep outer height,
-        // radii and shadow aligned with settled windows.
+
         let synth_bar = needs_synth_bar.then(|| {
             let bar_h = self.titlebar_style.reserved();
             let bar_y = content.loc.y - bar_h;
@@ -11448,10 +10484,6 @@ impl crate::handlers::hyprland::HyprlandHandler for Kitwm {
     }
 }
 
-// ============================================================================
-// ext-workspace + tearing control
-// ============================================================================
-
 impl Kitwm {
     fn ext_workspace_bits(
         &self,
@@ -11483,11 +10515,9 @@ impl Kitwm {
         }
     }
 
-    /// Sends changed workspace states to every bound ext-workspace client.
     pub fn ext_workspace_refresh(&mut self) {
         use crate::handlers::ext_workspace::WorkspaceKey;
 
-        // Snapshot desired bits per (output, key).
         let mut desired: Vec<(String, WorkspaceKey, u32)> = Vec::new();
         for view in &self.views {
             for index in 1..=view.tag_count {
@@ -11691,9 +10721,7 @@ impl crate::handlers::ext_workspace::ExtWorkspaceHandler for Kitwm {
 }
 
 impl Kitwm {
-    /// Finds the gesture bind for a finger count + direction, honouring
-    /// held modifiers. User binds win over the built-in defaults
-    /// (3-finger horizontal = workspace, 3-finger vertical = move).
+
     fn gesture_bind_for(
         &self,
         fingers: u32,
@@ -11855,7 +10883,7 @@ impl Kitwm {
                 let signed_axis = if *horizontal { ax } else { ay };
                 let toward = if *forward { -signed_axis } else { signed_axis };
                 if toward < -24.0 {
-                    // Reversed past the start: cancel and re-decide.
+
                     let old = *old_tags;
                     if let Some(state) = self.gesture.as_mut() {
                         state.mode = GestureMode::Undecided;
@@ -11922,7 +10950,7 @@ impl Kitwm {
                     Some(crate::workspaces::SwipeOutcome::Committed(_))
                 );
                 if !cancelled && (committed || toward >= 150.0) {
-                    // Settle quickly into the target workspace.
+
                     if let Some(transition) = self.workspace_transition.as_mut() {
                         transition.started =
                             std::time::Instant::now() - std::time::Duration::from_millis(850);
@@ -12103,7 +11131,7 @@ mod anim_helper_tests {
 
     #[test]
     fn eased_progress_overshoots_and_alpha_clamps() {
-        // md3_expressive: y2 = 1.12, mid-flight progress exceeds 1.
+
         let curve = crate::anim_tree::CurveKind::Bezier([0.05, 0.9, 0.1, 1.12]);
         let mut max = f32::MIN;
         for step in 0..=200 {
@@ -12111,7 +11139,7 @@ mod anim_helper_tests {
             max = max.max(e);
         }
         assert!(max > 1.01, "expected overshoot, max={max}");
-        // Alpha path clamps overshoot (fade_in_alpha on default style).
+
         let style = crate::anim_tree::AnimStyle::default();
         assert_eq!(crate::anim_tree::fade_in_alpha(&style, max), 1.0);
         assert_eq!(crate::anim_tree::fade_in_alpha(&style, 0.0), 0.0);
@@ -12151,8 +11179,7 @@ mod anim_helper_tests {
         assert!(plausible_geometry_bias(size_difference(reported, frame)));
         assert!(plausible_geometry_bias(crate::view::GeometryBias::ZERO));
         assert!(!plausible_geometry_bias(crate::view::GeometryBias::new(2, 0)));
-        // A smaller client report yields a negative delta without panicking
-        // (Size::from would panic on negative components).
+
         let smaller = size_difference(Size::from((650, 450)), Size::from((700, 500)));
         assert_eq!((smaller.w, smaller.h), (-50, -50));
         assert!(!plausible_geometry_bias(smaller));
@@ -12164,15 +11191,14 @@ mod anim_helper_tests {
         assert!(uses_buffer_content_size("windscribe"));
         assert!(!uses_buffer_content_size("openchamber"));
         assert!(!uses_buffer_content_size(""));
-        // Real committed geometry is authoritative and unchanged.
+
         let content = Size::from((350, 240));
         assert_eq!(buffer_sized_window_size(content), Some(content));
-        // Pre-buffer degenerate commits are ignored so first-map sizing
-        // still flows through the normal floating placement path.
+
         assert_eq!(buffer_sized_window_size(Size::from((0, 0))), None);
         assert_eq!(buffer_sized_window_size(Size::from((1, 1))), None);
         assert_eq!(buffer_sized_window_size(Size::from((7, 240))), None);
-        // Pathological huge content is capped like clamp_window_size.
+
         assert_eq!(
             buffer_sized_window_size(Size::from((20000, 20000))),
             Some(Size::from((16384, 16384)))
@@ -12232,13 +11258,11 @@ mod anim_helper_tests {
             content: rect(100, 82, 800, 600),
         };
         let start = windows_move_start_frame(&fullscreen, &target);
-        // The bar is present from frame zero, at the top of the fullscreen
-        // outer box, and its content begins below it without moving the box.
+
         assert_eq!(start.bar, Some(rect(0, 0, 1920, 32)));
         assert_eq!(start.content, rect(0, 32, 1920, 1048));
         assert_eq!(start.outer(), fullscreen.outer());
-        // The tick offset matches the target's, so the bar lands on the
-        // target bar when the content animation settles.
+
         let start_dy = start.content.loc.y - start.bar.map_or(0, |b| b.loc.y);
         let target_dy = target.content.loc.y - target.bar.map_or(0, |b| b.loc.y);
         assert_eq!(start_dy, target_dy);
@@ -12252,8 +11276,6 @@ mod anim_helper_tests {
             target.bar.unwrap()
         );
 
-        // Existing framed moves keep their pre-arrange frame unchanged; a
-        // target without a bar has no titlebar to restore.
         assert_eq!(windows_move_start_frame(&target, &target), target);
         assert_eq!(windows_move_start_frame(&target, &fullscreen), target);
     }
@@ -12267,8 +11289,7 @@ mod anim_helper_tests {
         assert_eq!((r.size.w, r.size.h), (320, 320));
         assert_eq!(maximize_rect_at(old, new, 0.0), old);
         assert_eq!(maximize_rect_at(old, new, 1.0), new);
-        // Shrinking rect with wild overshoot: edges cross, size
-        // clamps to 1px instead of going negative.
+
         let shrunk = maximize_rect_at(new, old, 2.0);
         assert_eq!((shrunk.size.w, shrunk.size.h), (1, 1));
     }

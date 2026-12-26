@@ -1,19 +1,4 @@
 //! Dwindle layout.
-//!
-//! The first tiled client takes `ratio` of the current region, the remaining
-//! clients recurse into the other side. Each recursion chooses the split axis
-//! from the remaining region's aspect (`w >= h` means side-by-side), which
-//! mirrors mango's unlocked `dwindle_assign` decision.
-//!
-//! Unlike mango, no persistent tree is stored here. The order is the layout
-//! input order (newest first when `new_is_master` is set), so the result is
-//! deterministic and independent of focus history. See the crate docs for the
-//! parity rationale.
-//!
-//! The gap is removed from a region before the ratio is applied, so the two
-//! children are `(length - gap) * ratio` and `(length - gap) * (1 - ratio)`.
-//! Mango uses `length * ratio - gap / 2` for the first child, which is the same
-//! at `ratio = 0.5` and differs by at most half a gap otherwise.
 
 use crate::util::{split_pair, tiled_area};
 use crate::{ClientSpec, Gaps, LayoutOptions, Rect};
@@ -38,7 +23,6 @@ pub(crate) fn arrange(area: Rect, clients: &[ClientSpec], options: &LayoutOption
     rects
 }
 
-/// Splits one region into the ratio-sized first part and the remainder.
 fn split(area: Rect, ratio: f64, gaps: &Gaps, force_horizontal: Option<bool>) -> (Rect, Rect) {
     if force_horizontal.unwrap_or(area.w >= area.h) {
         let (first_length, gap, second_length) = split_pair(area.w, gaps.inner_horizontal, ratio);

@@ -1,7 +1,4 @@
-//! Resize grab is the state of a composer during which the client window is being resized.
-//!
-//! eg. Usually whenever a user clicks on the app's border and starts dragging, the compositors
-//! enters a ResizeSurfaceGrab state.
+//! Resize grab is the state of a composer during which the client.
 
 use crate::Kitwm;
 use smithay::{
@@ -52,9 +49,9 @@ pub struct ResizeSurfaceGrab {
 
     initial_rect: Rectangle<i32, Logical>,
     last_window_size: Size<i32, Logical>,
-    /// Throttles configure sends to ~frame rate during CSD border drags.
+
     last_applied: std::time::Instant,
-    /// Latest requested size while throttled; applied on release.
+
     pending: Option<Size<i32, Logical>>,
 }
 
@@ -110,7 +107,7 @@ impl PointerGrab<Kitwm> for ResizeSurfaceGrab {
         _focus: Option<(WlSurface, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
-        // While the grab is active, no client has pointer focus
+
         handle.motion(data, None, event);
 
         let mut delta = event.location - self.start_data.location;
@@ -194,7 +191,7 @@ impl PointerGrab<Kitwm> for ResizeSurfaceGrab {
                 self.last_window_size = target;
                 data.sync_pointer_resize(&self.window, self.edges, target);
             }
-            // No more buttons are pressed, release the grab.
+
             handle.unset_grab(self, data, event.serial, event.time, true);
 
             if let Some(xdg) = self.window.toplevel() {
@@ -335,23 +332,19 @@ impl PointerGrab<Kitwm> for ResizeSurfaceGrab {
     }
 }
 
-/// State of the resize operation.
-///
-/// It is stored inside of WlSurface,
-/// and can be accessed using [`ResizeSurfaceState::with`]
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
 enum ResizeSurfaceState {
     #[default]
     Idle,
     Resizing {
         edges: ResizeEdge,
-        /// The initial window size and location.
+
         initial_rect: Rectangle<i32, Logical>,
     },
-    /// Resize is done, we are now waiting for last commit, to do the final move
+
     WaitingForLastCommit {
         edges: ResizeEdge,
-        /// The initial window size and location.
+
         initial_rect: Rectangle<i32, Logical>,
     },
 }
@@ -379,7 +372,7 @@ impl ResizeSurfaceState {
                 edges,
                 initial_rect,
             } => {
-                // The resize is done, let's go back to idle
+
                 *self = Self::Idle;
 
                 Some((edges, initial_rect))
@@ -389,7 +382,6 @@ impl ResizeSurfaceState {
     }
 }
 
-/// Should be called on `WlSurface::commit`
 pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<()> {
     use smithay::wayland::seat::WaylandFocus as _;
     let window = space
@@ -409,8 +401,7 @@ pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<(
         state
             .commit()
             .and_then(|(edges, initial_rect)| {
-                // If the window is being resized by top or left, its location must be adjusted
-                // accordingly.
+
                 edges.intersects(ResizeEdge::TOP_LEFT).then(|| {
                     let new_x = edges
                         .intersects(ResizeEdge::LEFT)
@@ -434,7 +425,7 @@ pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<(
     }
 
     if new_loc.x.is_some() || new_loc.y.is_some() {
-        // If TOP or LEFT side of the window got resized, we have to move it
+
         space.map_element(window, window_loc, false);
     }
 

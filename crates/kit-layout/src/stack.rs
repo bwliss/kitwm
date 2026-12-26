@@ -1,8 +1,4 @@
-//! Master-stack layouts (mango's `tile`, `right_tile`, `vertical_tile`).
-//!
-//! Masters occupy one side of the gapped area and the stack the other side.
-//! Each region is filled independently, so the inner gap appears once between
-//! the two regions and once between neighbours inside a region.
+//! Master-stack layouts (mango's `tile`, `right_tile`.
 
 use crate::util::{linear_slices, split_pair, tiled_area};
 use crate::{ClientSpec, Gaps, LayoutOptions, Rect};
@@ -49,11 +45,6 @@ pub(crate) fn arrange(
     rects
 }
 
-/// Partitions client indices into master slots and the stack.
-///
-/// The first `master_count` master-eligible clients (in layout order) become
-/// masters; every other client goes to the stack. Shared by the master-stack,
-/// deck and center layouts so eligibility behaves identically in each.
 pub(crate) fn partition_masters(
     clients: &[ClientSpec],
     options: &LayoutOptions,
@@ -71,7 +62,6 @@ pub(crate) fn partition_masters(
     (masters, stack)
 }
 
-/// Splits the gapped area into the master region and the stack region.
 fn split_regions(
     area: Rect,
     horizontal: bool,
@@ -104,7 +94,6 @@ fn split_regions(
     }
 }
 
-/// Lays out one region's clients along its stacking axis.
 pub(crate) fn fill(
     out: &mut [Rect],
     indices: &[usize],

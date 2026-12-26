@@ -1,7 +1,4 @@
-//! Move grab is the state of a composer during which the client window is being dragged around.
-//!
-//! eg. Usually whenever a user clicks on the app's titlebar and starts dragging, the compositors
-//! enters a MoveSurfaceGrab state.
+//! Move grab is the state of a composer during which the client.
 
 use crate::Kitwm;
 use smithay::{
@@ -30,7 +27,7 @@ impl PointerGrab<Kitwm> for MoveSurfaceGrab {
         _focus: Option<(WlSurface, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
-        // While the grab is active, no client has pointer focus
+
         handle.motion(data, None, event);
 
         let delta = event.location - self.start_data.location;
@@ -59,7 +56,7 @@ impl PointerGrab<Kitwm> for MoveSurfaceGrab {
         handle.button(data, event);
 
         if !handle.current_pressed().contains(&self.start_data.button) {
-            // No more buttons are pressed, release the grab.
+
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }

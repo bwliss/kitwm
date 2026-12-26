@@ -1,8 +1,4 @@
 //! `ext-workspace-v1` and `wp-tearing-control-v1`.
-//!
-//! Smithay has no states for either, so both are hand-rolled globals here
-//! (same pattern as wlr-screencopy). Workspaces map 1:1 onto Kit tags plus
-//! one workspace per registered special; state events are diffed per client.
 
 use std::collections::HashMap;
 
@@ -29,7 +25,6 @@ use smithay::{
     wayland::{Dispatch2, GlobalDispatch2},
 };
 
-/// Handler implemented by the compositor state.
 pub trait ExtWorkspaceHandler {
     fn ext_workspace_state(&mut self) -> &mut ExtWorkspaceState;
     fn ext_workspace_activate(&mut self, key: &WorkspaceKey);
@@ -43,14 +38,12 @@ pub trait ExtWorkspaceHandler {
     );
 }
 
-/// One workspace identity: a regular tag or a named special.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum WorkspaceKey {
     Tag(u32),
     Special(String),
 }
 
-/// Per-client workspace resources and last-sent state bits.
 #[derive(Debug)]
 pub struct ClientWorkspaces {
     pub manager: smithay::reexports::wayland_server::Weak<ExtWorkspaceManagerV1>,
@@ -71,13 +64,12 @@ pub struct WsRes {
     pub sent_bits: u32,
 }
 
-/// Delegate state for ext-workspace + tearing control.
 #[derive(Debug, Default)]
 pub struct ExtWorkspaceState {
     pub manager_global: Option<GlobalId>,
     pub tearing_global: Option<GlobalId>,
     pub clients: Vec<ClientWorkspaces>,
-    /// Tearing hints by surface id.
+
     pub tearing_hints: HashMap<smithay::reexports::wayland_server::backend::ObjectId, bool>,
 }
 
@@ -179,8 +171,7 @@ where
         _data_init: &mut DataInit<'_, D>,
     ) {
         match request {
-            // Client-created workspaces are not supported (fixed tag set);
-            // ignore rather than erroring the connection.
+
             ext_workspace_group_handle_v1::Request::CreateWorkspace { .. } => {}
             ext_workspace_group_handle_v1::Request::Destroy => {}
             _ => unreachable!(),
@@ -289,9 +280,8 @@ pub use smithay::reexports::wayland_protocols::ext::workspace::v1::server::ext_w
     State as WsState, WorkspaceCapabilities,
 };
 
-/// State bits for a workspace.
 pub const WS_ACTIVE: u32 = 1;
-#[allow(dead_code)] // Defined by the protocol for future urgency state publication.
+#[allow(dead_code)]
 pub const WS_URGENT: u32 = 2;
 pub const WS_HIDDEN: u32 = 4;
 

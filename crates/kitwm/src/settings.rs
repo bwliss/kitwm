@@ -1,14 +1,7 @@
 //! Runtime settings supplied by the Python configuration.
-//!
-//! The Python side builds one JSON document and sends it over Kit's IPC socket.
-//! Everything here is live-applicable: bindings, window rules, effects and
-//! decoration values all have defaults, so a partial document is valid.
 
 use serde::{Deserialize, Serialize};
 
-/// RGB colour serde helper.  Accepts `[r, g, b]` and, for compatibility with
-/// older Kit documents, `[r, g, b, a]` (the alpha channel is ignored; opacity
-/// is a separate setting everywhere in this schema).
 pub(crate) mod rgb {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -106,102 +99,94 @@ pub(crate) mod rgb {
     }
 }
 
-/// Appearance and layout defaults.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
-    /// Gap between adjacent tiled windows, horizontal.
+
     pub gap_inner_horizontal: i32,
-    /// Gap between adjacent tiled windows, vertical.
+
     pub gap_inner_vertical: i32,
-    /// Gap between the layout and the output edge, horizontal.
+
     pub gap_outer_horizontal: i32,
-    /// Gap between the layout and the output edge, vertical.
+
     pub gap_outer_vertical: i32,
-    /// Rounded window corner radius.
+
     pub border_radius: i32,
-    /// Border stroke width.
+
     pub border_width: i32,
-    /// Whether the compositor draws a border around window content.
+
     pub border_enabled: bool,
-    /// Focused border colour, straight RGB.
+
     #[serde(with = "rgb")]
     pub border_color: [f32; 3],
-    /// Focused border opacity, 0..=1.
+
     pub border_opacity: f32,
-    /// Unfocused border colour, straight RGB.
+
     #[serde(with = "rgb")]
     pub border_color_unfocused: [f32; 3],
-    /// Unfocused border opacity, 0..=1.
+
     pub border_opacity_unfocused: f32,
-    /// Focused border gradient stops. Empty means solid `border_color`.
+
     #[serde(with = "rgb::list")]
     pub border_gradient: Vec<[f32; 3]>,
-    /// Unfocused border gradient stops. Empty means solid `border_color_unfocused`.
+
     #[serde(with = "rgb::list")]
     pub border_gradient_unfocused: Vec<[f32; 3]>,
-    /// Gradient angle in degrees. 0 = left-to-right, 90 = bottom-to-top.
+
     pub border_angle: f32,
-    /// Draw the border around the titlebar as well as the content.
+
     pub border_include_titlebar: bool,
-    /// Opacity of focused window content, 0..=1.
+
     pub active_opacity: f32,
-    /// Opacity of unfocused window content, 0..=1.
+
     pub inactive_opacity: f32,
-    /// Drop shadow for ordinary windows.
+
     pub shadow: Shadow,
-    /// Decoration overrides for maximized windows.
+
     pub maximized: Maximized,
-    /// Inset (logical px) applied on every edge of a maximized
-    /// window's frame within the work area. 0 = flush to the edges.
+
     pub maximized_padding: i32,
-    /// Wallpaper path; `None` draws the clear colour.
+
     pub wallpaper: Option<String>,
-    /// Layout for non-floating clients: floating, horizontal, vertical,
-    /// dwindle, scroller, vertical-scroller or monocle.
+
     pub layout: String,
-    /// Master count for tiled layouts.
+
     pub master_count: u32,
-    /// Master area fraction for tiled layouts.
+
     pub master_factor: f64,
-    /// New tiled clients become master.
+
     pub new_is_master: bool,
-    /// Drop gaps when only one window is tiled.
+
     pub smart_gaps: bool,
-    /// Number of workspaces/tags.
+
     pub workspace_count: u32,
-    /// Output scale factor (1.0 = unscaled). `None` keeps the backend default.
+
     pub scale: Option<f64>,
-    /// Preferred icon theme names for titlebar app icons, in order.
-    /// Empty means: the GTK icon theme from settings.ini, then
-    /// hicolor. Set via `kit.appearance(icon_theme_priority=[...])`.
+
     pub icon_theme_priority: Vec<String>,
-    /// Encode the output as HDR10 (BT.2020 primaries, PQ transfer).
-    /// Requires a renderer with colour management and a 10-bit path.
+
     pub hdr: bool,
-    /// Per-app icon overrides: app id -> icon name/path.
+
     pub icon_overrides: std::collections::HashMap<String, String>,
-    /// Per-app compositor opacity (compositor-side glass for apps whose
-    /// own background opacity is unsupported): app id -> 0..=1.
+
     pub window_opacity: std::collections::HashMap<String, f32>,
 }
 
-/// Drop-shadow parameters, modelled on Hyprland's shadow options.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Shadow {
-    /// Whether shadows are drawn.
+
     pub enabled: bool,
-    /// Gaussian blur radius in logical pixels.
+
     pub blur: f32,
-    /// Horizontal offset in logical pixels.
+
     pub offset_x: f32,
-    /// Vertical offset in logical pixels.
+
     pub offset_y: f32,
-    /// Shadow colour, straight RGB.
+
     #[serde(with = "rgb")]
     pub color: [f32; 3],
-    /// Shadow opacity, 0..=1.
+
     pub opacity: f32,
 }
 
@@ -218,57 +203,51 @@ impl Default for Shadow {
     }
 }
 
-/// Per-window decoration overrides applied while a window is maximized.
-///
-/// Each `*_enabled` switch selects whether the override replaces the base
-/// appearance for maximized windows. All parameters are independently live.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Maximized {
-    /// Use a different shadow while maximized.
+
     pub shadow_enabled: bool,
-    /// Shadow blur in logical pixels.
+
     pub shadow_blur: f32,
-    /// Shadow horizontal offset.
+
     pub shadow_offset_x: f32,
-    /// Shadow vertical offset.
+
     pub shadow_offset_y: f32,
-    /// Shadow colour, straight RGB.
+
     #[serde(with = "rgb")]
     pub shadow_color: [f32; 3],
-    /// Shadow opacity.
+
     pub shadow_opacity: f32,
 
-    /// Use a different border while maximized.
     pub border_enabled: bool,
-    /// Border width in pixels.
+
     pub border_width: i32,
-    /// Border corner radius.
+
     pub border_radius: i32,
-    /// Focused border colour, straight RGB.
+
     #[serde(with = "rgb")]
     pub border_color: [f32; 3],
-    /// Focused border opacity.
+
     pub border_opacity: f32,
-    /// Unfocused border colour, straight RGB.
+
     #[serde(with = "rgb")]
     pub border_color_unfocused: [f32; 3],
-    /// Unfocused border opacity.
+
     pub border_opacity_unfocused: f32,
-    /// Focused border gradient stops.
+
     #[serde(with = "rgb::list")]
     pub border_gradient: Vec<[f32; 3]>,
-    /// Unfocused border gradient stops.
+
     #[serde(with = "rgb::list")]
     pub border_gradient_unfocused: Vec<[f32; 3]>,
-    /// Gradient angle in degrees.
+
     pub border_angle: f32,
-    /// Draw the border around the titlebar while maximized.
+
     pub border_include_titlebar: bool,
 
-    /// Use a different corner radius while maximized.
     pub radius_enabled: bool,
-    /// Corner radius in pixels.
+
     pub radius: i32,
 }
 
@@ -337,15 +316,12 @@ impl Default for Appearance {
     }
 }
 
-/// Cursor theme and size. The compositor draws named cursors from this theme;
-/// clients that publish their own cursor surface keep it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Cursor {
-    /// XCursor theme name. An empty string searches the configured paths and
-    /// the `default` theme.
+
     pub theme: String,
-    /// Nominal cursor size in logical pixels.
+
     pub size: u32,
 }
 
@@ -361,23 +337,22 @@ impl Default for Cursor {
     }
 }
 
-/// Genie parameters.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Genie {
-    /// Minimize duration in milliseconds.
+
     pub fold_ms: u64,
-    /// Restore duration in milliseconds.
+
     pub unfold_ms: u64,
-    /// Lead fraction.
+
     pub lead: f32,
-    /// Trail fraction.
+
     pub trail: f32,
-    /// Icon absorb fraction.
+
     pub absorb: f32,
-    /// Side curve amount.
+
     pub curvature: f32,
-    /// Tail fade fraction.
+
     pub tail_fade: f32,
 }
 
@@ -395,52 +370,48 @@ impl Default for Genie {
     }
 }
 
-/// Pointer and window-management input settings.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Input {
-    /// Enabled resize zones: `left`, `right`, `top`, `bottom`, `top-left`,
-    /// `top-right`, `bottom-left`, `bottom-right`.
+
     pub resize_edges: Vec<String>,
-    /// Hit width of an edge in pixels.
+
     pub resize_margin: i32,
-    /// Keyboard focus policy: `click` (traditional, default — focus on
-    /// click, raise on focus) or `hover` (focus-follows-pointer without
-    /// raising).
+
     pub focus_mode: String,
-    /// Pointer acceleration speed in libinput units (-1..1); 0 = default.
+
     pub cursor_accel_speed: f64,
-    /// Scroll amount multiplier applied to axis deltas (1 = unchanged).
+
     pub scroll_speed: f64,
-    /// Pointer acceleration on (adaptive) or off (flat, constant speed).
+
     pub cursor_accel_enabled: bool,
-    /// Touchpad acceleration speed in libinput units (-1..1).
+
     pub touchpad_accel_speed: f64,
-    /// Touchpad scroll multiplier (1 = unchanged).
+
     pub touchpad_scroll_speed: f64,
-    /// XKB RMLVO layout list (comma separated). Empty uses the environment.
+
     pub xkb_layout: String,
-    /// XKB RMLVO variant list (comma separated).
+
     pub xkb_variant: String,
-    /// XKB RMLVO options (comma separated).
+
     pub xkb_options: String,
-    /// Keyboard repeat rate in keys per second (0 disables repeat).
+
     pub repeat_rate: u32,
-    /// Keyboard repeat delay in milliseconds.
+
     pub repeat_delay: u32,
-    /// Lock Num Lock when the keyboard is configured.
+
     pub numlock_by_default: bool,
-    /// Natural scrolling for pointer and touchpad devices.
+
     pub natural_scroll: bool,
-    /// Reverse horizontal workspace-switching swipe gestures (e.g. 4-finger left/right).
+
     pub gesture_reverse: bool,
-    /// Swap primary and secondary pointer buttons.
+
     pub left_handed: bool,
-    /// Tap-to-click on touchpads.
+
     pub tap_to_click: bool,
-    /// Ignore touchpad input while typing.
+
     pub disable_while_typing: bool,
-    /// Allow applications to take focus through activation requests.
+
     pub focus_on_activate: bool,
 }
 
@@ -484,18 +455,15 @@ impl Default for Input {
     }
 }
 
-/// Physical spring parameters (Hyprland `spring:` curve): a damped
-/// harmonic oscillator `mass * x'' + damping * x' + stiffness * (x -
-/// goal) = 0`, evaluated in closed form by `anim_tree::spring_unit`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpringSpec {
-    /// Spring constant `k`.
+
     #[serde(default = "default_spring_stiffness")]
     pub stiffness: f32,
-    /// Damping coefficient `c`.
+
     #[serde(default = "default_spring_damping")]
     pub damping: f32,
-    /// Mass `m`.
+
     #[serde(default = "default_spring_mass")]
     pub mass: f32,
 }
@@ -532,23 +500,17 @@ impl From<SpringSpec> for crate::anim_tree::SpringParams {
     }
 }
 
-/// Animation easing: either a CSS cubic-bezier `[x1, y1, x2, y2]` or a
-/// physical [`SpringSpec`]. Serializes untagged, so existing configs
-/// carrying plain arrays keep parsing as curves while spring objects
-/// (`{"stiffness": …, "damping": …, "mass": …}`) select the spring.
-/// Springs ignore the leaf's millisecond duration — the physics
-/// decides when the motion settles (see `CurveKind::settle_duration`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Easing {
-    /// Cubic-bezier control points `(x1, y1, x2, y2)`.
+
     Curve([f64; 4]),
-    /// Damped harmonic oscillator.
+
     Spring(SpringSpec),
 }
 
 impl Easing {
-    /// The animation-tree curve for this easing.
+
     #[must_use]
     pub fn to_curve_kind(&self) -> crate::anim_tree::CurveKind {
         match self {
@@ -564,7 +526,6 @@ impl Easing {
         }
     }
 
-    /// Whether this easing is a spring.
     #[must_use]
     pub const fn is_spring(&self) -> bool {
         matches!(self, Self::Spring(_))
@@ -577,81 +538,72 @@ impl Default for Easing {
     }
 }
 
-/// Visual effects.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Effects {
-    /// Minimize/restore genie.
+
     pub genie: Genie,
-    /// Whether the shader genie is enabled.
+
     pub genie_enabled: bool,
-    /// Window open duration in milliseconds.
+
     pub open_ms: u64,
-    /// Window close duration in milliseconds.
+
     pub close_ms: u64,
-    /// Open animation easing: bezier `[x1, y1, x2, y2]` or spring.
+
     pub open_curve: Easing,
-    /// Close animation easing: bezier or spring.
+
     pub close_curve: Easing,
-    /// Maximize/unmaximize animation duration in milliseconds
-    /// (mutter-style: snapshot scales/fades over the live window).
+
     pub maximize_ms: u64,
-    /// Maximize animation easing: bezier or spring; the default
-    /// approximates mutter's ease-out-quad.
+
     pub maximize_curve: Easing,
-    /// Layout-driven move/resize animation duration in milliseconds
-    /// (Hyprland windowsMove); 0 disables.
+
     pub move_ms: u64,
-    /// Move animation easing: bezier or spring.
+
     pub move_curve: Easing,
-    /// Open pop-in scale ratio (Hyprland popin %); 0.85 default.
+
     pub open_zoom: f32,
-    /// Close pop-in scale ratio (Hyprland popin %); 0.45 default.
+
     pub close_zoom: f32,
-    /// Separate fade-in duration (Hyprland fadeIn leaf); 0 = follow open.
+
     pub fade_in_ms: u64,
     pub fade_in_curve: Easing,
-    /// Separate fade-out duration (Hyprland fadeOut leaf); 0 = follow close.
+
     pub fade_out_ms: u64,
     pub fade_out_curve: Easing,
-    /// Black-overlay dimming of unfocused windows: overlay alpha at
-    /// full dim, 0..=1 (0 disables). This is a true black veil over
-    /// the fully opaque window, not window transparency — pair it
-    /// with `inactive_opacity = 1` for the classic dim-inactive look.
+
     pub dim_amount: f32,
-    /// How long dimming takes once a window loses focus, in ms.
+
     pub dim_in_ms: u64,
-    /// Dim-in easing (bezier or spring).
+
     pub dim_in_curve: Easing,
-    /// How long undimming takes once a window regains focus, in ms.
+
     pub dim_out_ms: u64,
-    /// Dim-out easing (bezier or spring).
+
     pub dim_out_curve: Easing,
-    /// Opacity at which an opening window starts (mango
-    /// fade_in_begin_opacity; 0 = fully transparent).
+
     pub fade_in_begin: f32,
-    /// Opacity at which a closing window starts fading down (mango
-    /// fade_out_begin_opacity; 1 = fully opaque).
+
     pub fade_out_begin: f32,
-    /// Blur the desktop backdrop.
+
     pub blur_enabled: bool,
-    /// Number of Kawase down/up pass pairs.
+
     pub blur_passes: u8,
-    /// Blur sample radius in pixels.
+
     pub blur_radius: f64,
-    /// Blur only the shell wallpaper, ignoring windows and layers.
+
     pub blur_xray: bool,
-    /// Render the blur chain at reduced resolution.
+
     pub blur_downsample: bool,
-    /// Blur the backdrop behind layer-shell surfaces.
+
     pub blur_layers: bool,
-    /// Layer blur samples only the wallpaper, ignoring windows below.
+
     pub blur_layer_xray: bool,
-    /// Blur the backdrop behind translucent XDG popups (e.g. context menus).
+
     pub blur_popups: bool,
-    /// Film grain intensity over blurred backdrops (0 = off, 1 = strong).
+
     pub blur_noise: f32,
-    /// Monochromatic grain (shared across channels) when true.
+
     pub blur_noise_mono: bool,
 }
 
@@ -695,24 +647,22 @@ impl Default for Effects {
     }
 }
 
-/// Workspace transition behaviour, modelled on Hyprland's animation tree.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Workspaces {
-    /// `slide`, `slidevert`, `slidefade`, `slidefadevert`, `fade` or `none`.
+
     pub transition: String,
-    /// Duration in milliseconds.
+
     pub duration: u64,
-    /// Transition easing: bezier `[x1, y1, x2, y2]` or spring.
+
     pub curve: Easing,
-    /// Gap between workspaces during a slide, in pixels.
+
     pub gap: i32,
-    /// Slide percentage (Hyprland's `20%` suffix).
+
     pub percent: f64,
-    /// Wrap direction between the first and last workspace.
+
     pub wraparound: bool,
-    /// Registered named special workspaces; the first is the scratchpad
-    /// target of `toggle_special_tag`.
+
     pub special_names: Vec<String>,
 }
 
@@ -730,21 +680,18 @@ impl Default for Workspaces {
     }
 }
 
-/// One key binding.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BindingConfig {
-    /// Modifier names, e.g. `["SUPER", "SHIFT"]`.
+
     pub mods: Vec<String>,
-    /// XKB keysym name, e.g. `Return` or `Q`.
+
     pub key: String,
-    /// Dispatcher name.
+
     pub action: String,
-    /// Dispatcher arguments. Strings are passed verbatim; other JSON values
-    /// are converted to their textual form.
+
     pub args: Vec<serde_json::Value>,
-    /// Key mode this binding belongs to; `None` means always active,
-    /// `"common"` is active in every mode.
+
     pub mode: Option<String>,
 }
 
@@ -760,115 +707,102 @@ impl Default for BindingConfig {
     }
 }
 
-/// One window rule. Empty matchers apply to every window.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuleConfig {
-    /// Exact app id (Wayland) or class (X11); case-insensitive.
+
     pub app_id: Option<String>,
-    /// Exact title; case-insensitive.
+
     pub title: Option<String>,
-    /// Floating state.
+
     pub floating: Option<bool>,
-    /// Titlebar visibility.
+
     pub titlebar: Option<bool>,
-    /// Workspace bit (1-based), 0 means none.
+
     pub workspace: Option<u32>,
-    /// Start fullscreen.
+
     pub fullscreen: Option<bool>,
-    /// Start maximized.
+
     pub maximized: Option<bool>,
-    /// Start in game mode (no shadow/blur/rounding/border/animations).
+
     pub game_mode: Option<bool>,
-    /// Draw above overlay layer surfaces on every workspace.
+
     pub overlay: Option<bool>,
-    /// Visible on every workspace.
+
     pub global: Option<bool>,
 }
 
-/// Preload rule matched against a process's executable basename.
-///
-/// The compositor writes these rules for the GTK no-CSD preload shim; a
-/// matching executable can opt out of the shim while all other processes
-/// keep it. Later matching rules override earlier ones; the default is to
-/// preload.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PreloadRuleConfig {
-    /// Regular expression matched against the basename of `/proc/self/exe`.
+
     pub exec: String,
-    /// Whether to inject the preload shim; `None` means true.
+
     pub preload: Option<bool>,
 }
 
-/// One layer-shell rule. All specified matchers must match; the
-    /// first matching rule wins. `namespace` matches case-insensitively
-    /// (exact or substring), `layer` is one of
-    /// background/bottom/top/overlay (case-insensitive).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LayerRuleConfig {
-    /// Layer namespace matcher, e.g. "quickshell".
+
     pub namespace: Option<String>,
-    /// Band matcher: background, bottom, top or overlay.
+
     pub layer: Option<String>,
-    /// Backdrop blur behind matching surfaces.
+
     pub blur: Option<bool>,
-    /// Treat matching surfaces as opaque (never frosted behind).
+
     pub opaque: Option<bool>,
 }
 
-/// Per-window decoration and state overrides. Used by event handlers and by
-/// rules. Every field is optional, so handlers only touch what they name.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowStyle {
-    /// Floating state.
+
     pub floating: Option<bool>,
-    /// Titlebar visibility.
+
     pub titlebar: Option<bool>,
-    /// Border visibility.
+
     pub border_enabled: Option<bool>,
-    /// Border width.
+
     pub border_width: Option<i32>,
-    /// Border radius.
+
     pub border_radius: Option<i32>,
-    /// Focused border colour, straight RGB.
+
     #[serde(with = "rgb::option")]
     pub border_color: Option<[f32; 3]>,
-    /// Focused border opacity.
+
     pub border_opacity: Option<f32>,
-    /// Focused border gradient stops.
+
     #[serde(with = "rgb::list_option")]
     pub border_gradient: Option<Vec<[f32; 3]>>,
-    /// Unfocused border gradient stops.
+
     #[serde(with = "rgb::list_option")]
     pub border_gradient_unfocused: Option<Vec<[f32; 3]>>,
-    /// Gradient angle in degrees.
+
     pub border_angle: Option<f32>,
-    /// Draw the border around the titlebar.
+
     pub border_include_titlebar: Option<bool>,
-    /// Shadow visibility.
+
     pub shadow_enabled: Option<bool>,
-    /// Shadow blur.
+
     pub shadow_blur: Option<f32>,
-    /// Shadow horizontal offset.
+
     pub shadow_offset_x: Option<f32>,
-    /// Shadow vertical offset.
+
     pub shadow_offset_y: Option<f32>,
-    /// Shadow colour, straight RGB.
+
     #[serde(with = "rgb::option")]
     pub shadow_color: Option<[f32; 3]>,
-    /// Shadow opacity.
+
     pub shadow_opacity: Option<f32>,
-    /// Window opacity multiplier.
+
     pub opacity: Option<f32>,
-    /// Game mode: strip all eyecandy for this window.
+
     pub game_mode: Option<bool>,
 }
 
 impl WindowStyle {
-    /// Merges every field set in `other` into this style.
+
     pub fn merge_style(&mut self, other: &Self) {
         macro_rules! copy {
             ($($field:ident),* $(,)?) => {
@@ -900,7 +834,6 @@ impl WindowStyle {
         );
     }
 
-    /// Merges every field set in `rule` into this style.
     pub fn merge(&mut self, rule: &EventRule) {
         let style = &rule.style;
         macro_rules! copy {
@@ -934,56 +867,54 @@ impl WindowStyle {
     }
 }
 
-/// One `kit.on(WindowEvent...)` handler.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EventRule {
-    /// Event name, e.g. `open`, `hover`, `focus`, `move`, `maximize`.
+
     pub event: String,
-    /// Optional expression evaluated against the window properties.
+
     pub when: Option<String>,
-    /// Decoration/state changes applied while the event matches.
+
     pub style: WindowStyle,
 }
 
-/// Colours for compositor-owned Material 3 surfaces (error card, lock screen).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Ui {
-    /// Card surface.
+
     #[serde(with = "rgb")]
     pub surface: [f32; 3],
-    /// Raised card surface.
+
     #[serde(with = "rgb")]
     pub surface_container: [f32; 3],
-    /// Text-field surface.
+
     #[serde(with = "rgb")]
     pub surface_container_high: [f32; 3],
-    /// Primary text and icons.
+
     #[serde(with = "rgb")]
     pub on_surface: [f32; 3],
-    /// Supporting text.
+
     #[serde(with = "rgb")]
     pub on_surface_variant: [f32; 3],
-    /// Outlines.
+
     #[serde(with = "rgb")]
     pub outline: [f32; 3],
-    /// Primary accent.
+
     #[serde(with = "rgb")]
     pub primary: [f32; 3],
-    /// Primary container/badge.
+
     #[serde(with = "rgb")]
     pub primary_container: [f32; 3],
-    /// Content on the primary container.
+
     #[serde(with = "rgb")]
     pub on_primary_container: [f32; 3],
-    /// Error accent.
+
     #[serde(with = "rgb")]
     pub error: [f32; 3],
-    /// Error container/badge.
+
     #[serde(with = "rgb")]
     pub error_container: [f32; 3],
-    /// Content on the error container.
+
     #[serde(with = "rgb")]
     pub on_error_container: [f32; 3],
 }
@@ -1008,29 +939,28 @@ impl Default for Ui {
     }
 }
 
-/// Compositor-side idle, dimming, lock, screen-off and sleep policy.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Idle {
-    /// Master toggle for automatic idle actions.
+
     pub enabled: bool,
-    /// Temporary keep-awake override (suppresses all idle timers).
+
     pub keep_awake: bool,
-    /// Dim screen after `dim_after_secs`.
+
     pub dim_enabled: bool,
-    /// Seconds of inactivity before dimming.
+
     pub dim_after_secs: u64,
-    /// Lock session after `lock_after_secs`.
+
     pub lock_enabled: bool,
-    /// Seconds of inactivity before locking.
+
     pub lock_after_secs: u64,
-    /// Turn display off after `screen_off_after_secs`.
+
     pub screen_off_enabled: bool,
-    /// Seconds of inactivity before turning displays off.
+
     pub screen_off_after_secs: u64,
-    /// Suspend system after `suspend_after_secs`.
+
     pub suspend_enabled: bool,
-    /// Seconds of inactivity before suspending.
+
     pub suspend_after_secs: u64,
 }
 
@@ -1051,60 +981,55 @@ impl Default for Idle {
     }
 }
 
-/// The complete configuration document.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Appearance and layout.
+
     pub appearance: Appearance,
-    /// Built-in UI colours.
+
     pub ui: Ui,
-    /// Cursor theme and size.
+
     pub cursor: Cursor,
-    /// Titlebar style.
+
     pub titlebar: crate::titlebar::Style,
-    /// Pointer and window-management input.
+
     pub input: Input,
-    /// Effects.
+
     pub effects: Effects,
-    /// Workspace switching.
+
     pub workspaces: Workspaces,
-    /// Idle, dimming, lock, screen-off and sleep timers.
+
     pub idle: Idle,
-    /// Keyboard bindings.
+
     pub bindings: Vec<BindingConfig>,
-    /// Release bindings (mango `bindr`): fire on key release when no
-    /// other key was pressed while the modifiers were held (tap-Super
-    /// launcher pattern; never conflicts with SUPER+key presses).
+
     pub bindrs: Vec<BindingConfig>,
-    /// Window rules, first match wins.
+
     pub rules: Vec<RuleConfig>,
-    /// Preload rules matched by executable name (regular expressions).
+
     pub preload_rules: Vec<PreloadRuleConfig>,
-    /// Layer-shell rules, first match wins.
+
     pub layer_rules: Vec<LayerRuleConfig>,
-    /// Event handlers evaluated when a window changes.
+
     pub events: Vec<EventRule>,
-    /// Commands started once after configuration.
+
     pub autostart: Vec<String>,
-    /// Touchpad gesture bindings (Hyprland-style gesturebind).
+
     pub gestures: Vec<GestureBindConfig>,
 }
 
-/// One touchpad gesture binding, modelled on Hyprland's `gesturebind`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GestureBindConfig {
-    /// Required modifiers, e.g. `["SUPER"]`; empty means none.
+
     pub mods: Vec<String>,
-    /// Finger count that triggers the binding.
+
     pub fingers: u32,
-    /// Direction: `left`/`right`/`up`/`down`/`horizontal`/`vertical`/
-    /// `pinch_in`/`pinch_out`/`hold`/`all`.
+
     pub direction: String,
-    /// Action: `workspace`, `move`, `resize`, or any dispatcher name.
+
     pub action: String,
-    /// Dispatcher arguments.
+
     pub args: Vec<String>,
 }
 
@@ -1136,11 +1061,6 @@ fn sanitize_opacity(opacity: &mut f32) {
     *opacity = opacity.clamp(0.0, 1.0);
 }
 
-/// Sanitizes one easing in place: bezier components must be finite
-/// (fallback to the default curve) and are clamped to `[-4, 4]`;
-/// spring parameters are clamped to sane ranges with a minimum
-/// damping ratio (zeta >= 0.02) so a spring always settles instead
-/// of oscillating (nearly) forever.
 fn sanitize_easing(easing: &mut Easing) {
     match easing {
         Easing::Curve(points) => {
@@ -1173,7 +1093,6 @@ fn sanitize_easing(easing: &mut Easing) {
     }
 }
 
-/// Splits Hyprland's `slide 20%` style into the base style and percentage.
 #[must_use]
 pub fn parse_workspace_style(style: &str) -> (&str, Option<f64>) {
     let mut parts = style.split_whitespace();
@@ -1187,10 +1106,7 @@ pub fn parse_workspace_style(style: &str) -> (&str, Option<f64>) {
 }
 
 impl Settings {
-    /// Clamps every externally supplied value into a safe range.
-    ///
-    /// Configuration must never be able to overflow geometry arithmetic,
-    /// allocate unbounded textures or produce non-finite matrices.
+
     pub fn sanitize(&mut self) {
         let appearance = &mut self.appearance;
         for gap in [
@@ -1490,17 +1406,6 @@ impl Settings {
         self.autostart.truncate(256);
     }
 
-    /// Titlebar corner radii after CSS fitting to the bar height:
-    /// `(top, bottom)` as actually rendered by the bar raster.
-    ///
-    /// Every other consumer of the titlebar radius — border ring,
-    /// GPU border/shadow specs, shadow holes, ghost masks, frame
-    /// plans — must use these values instead of the raw settings
-    /// radii. The raw values diverge from the raster whenever a
-    /// radius exceeds half the bar height or an adjacent pair
-    /// overflows it (e.g. 22px top + 4px junction on a 35px bar):
-    /// the ring then follows a wider arc than the bar fill and
-    /// reads as a second, offset outline at the top corners.
     #[must_use]
     pub fn titlebar_effective_radii(&self) -> (f32, f32) {
         let top = self.titlebar.radius.max(0) as f32;
@@ -1516,10 +1421,6 @@ impl Settings {
         (fitted.top_left, fitted.bottom_left)
     }
 
-    /// Renders `preload_rules` for the GTK preload shim.
-    ///
-    /// One rule per line: `<1|0>\t<regex>`. Invalid or empty expressions are
-    /// skipped so a bad configuration cannot disable the shim for everyone.
     #[must_use]
     pub fn preload_rules_text(&self) -> String {
         let mut out = String::from("# kit preload rules: <1|0>\\t<exec regex>\n");
@@ -1540,9 +1441,6 @@ impl Settings {
         out
     }
 
-    /// Collects every rule matching a window's app id and title, in
-    /// order (Hyprland accumulate-all semantics): later rules override
-    /// earlier ones field by field, so no rule is ever dead.
     #[must_use]
     pub fn rule_for(&self, app_id: &str, title: &str) -> Option<RuleConfig> {
         let mut merged: Option<RuleConfig> = None;
@@ -1789,7 +1687,7 @@ mod event_style_tests {
 
     #[test]
     fn easing_parses_curve_arrays_and_spring_objects() {
-        // Existing configs carry plain arrays: still curves.
+
         let settings: Settings =
             serde_json::from_str(r#"{"effects":{"open_curve":[0.05,0.9,0.1,1.12]}}"#)
                 .expect("curve array parses");
@@ -1798,7 +1696,7 @@ mod event_style_tests {
             Easing::Curve([0.05, 0.9, 0.1, 1.12])
         );
         assert!(!settings.effects.open_curve.is_spring());
-        // Spring objects select the spring easing (untagged).
+
         let settings: Settings = serde_json::from_str(
             r#"{"effects":{"close_curve":{"stiffness":190.0,"damping":21.0,"mass":1.0},"dim_amount":0.4,"dim_in_ms":250}}"#,
         )
@@ -1814,7 +1712,7 @@ mod event_style_tests {
         assert!(settings.effects.close_curve.is_spring());
         assert_eq!(settings.effects.dim_amount, 0.4);
         assert_eq!(settings.effects.dim_in_ms, 250);
-        // Partial spring objects take field defaults.
+
         let settings: Settings =
             serde_json::from_str(r#"{"effects":{"move_curve":{"stiffness":300.0}}}"#)
                 .expect("partial spring parses");
@@ -1826,8 +1724,7 @@ mod event_style_tests {
                 mass: 1.0,
             })
         );
-        // Round-trip: a spring serializes back to an object, a curve
-        // to an array.
+
         let json = serde_json::to_value(&settings.effects.move_curve).unwrap();
         assert_eq!(json["stiffness"], serde_json::json!(300.0));
         let json = serde_json::to_value(&settings.effects.open_curve).unwrap();
@@ -1844,7 +1741,7 @@ mod event_style_tests {
         let Easing::Spring(spec) = settings.effects.open_curve else {
             panic!("expected spring");
         };
-        // zeta floored at 0.02 so the spring always settles.
+
         let zeta = spec.damping / (2.0 * (spec.stiffness * spec.mass).sqrt());
         assert!(zeta >= 0.02 - 1e-6, "zeta={zeta}");
         assert_eq!(settings.effects.dim_amount, 1.0);
@@ -1852,8 +1749,7 @@ mod event_style_tests {
 
     #[test]
     fn titlebar_effective_radii_css_fit_to_bar_height() {
-        // 22px top + 4px junction on a 35px bar fits untouched; a
-        // 40px top scales both down by 35/44.
+
         let mut settings = Settings::default();
         settings.titlebar.height = 35;
         settings.titlebar.radius = 22;

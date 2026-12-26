@@ -89,10 +89,7 @@ impl XdgShellHandler for Kitwm {
             else {
                 return;
             };
-            // MoveSurfaceGrab applies locations as the frame content origin;
-            // using the space element location would double-apply a CSD
-            // geometry inset during a client-driven drag (Windscribe's top
-            // strip calls xdg_toplevel.move).
+
             let initial_window_location = self.window_frame(&window).map_or_else(
                 || self.space.element_location(&window).unwrap_or_default(),
                 |frame| frame.content.loc,
@@ -133,8 +130,7 @@ impl XdgShellHandler for Kitwm {
             let Some(window) = window else {
                 return;
             };
-            // Fixed-buffer apps (Windscribe) ignore client resize requests,
-            // like Mutter's xdg_toplevel_resize has_resize_func guard.
+
             if crate::state::window_uses_buffer_content_size(&window) {
                 return;
             }
@@ -157,8 +153,7 @@ impl XdgShellHandler for Kitwm {
             );
 
             pointer.set_grab(self, grab, serial, Focus::Clear);
-            // Set after set_grab: installing a grab unsets the previous one,
-            // whose unset clears its own target and the global flag.
+
             self.edge_resize_active = true;
             self.set_window_resizing(&window, true);
         }
@@ -245,7 +240,7 @@ impl XdgShellHandler for Kitwm {
     }
 
     fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
-        // TODO popup grabs
+
     }
 }
 
@@ -256,7 +251,6 @@ fn check_grab(
 ) -> Option<PointerGrabStartData<Kitwm>> {
     let pointer = seat.get_pointer()?;
 
-    // Check that this surface has a click grab.
     if !pointer.has_grab(serial) {
         return None;
     }
@@ -264,7 +258,7 @@ fn check_grab(
     let start_data = pointer.grab_start_data()?;
 
     let (focus, _) = start_data.focus.as_ref()?;
-    // If the focus was for a different surface, ignore the request.
+
     if !focus.id().same_client_as(&surface.id()) {
         return None;
     }
@@ -272,9 +266,8 @@ fn check_grab(
     Some(start_data)
 }
 
-/// Should be called on `WlSurface::commit`
 pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: &WlSurface) {
-    // Handle toplevel commits.
+
     use smithay::wayland::seat::WaylandFocus as _;
     if let Some(window) = space
         .elements()
@@ -299,14 +292,12 @@ pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: 
         }
     }
 
-    // Handle popup commits.
     popups.commit(surface);
     if let Some(popup) = popups.find_popup(surface) {
         match popup {
             PopupKind::Xdg(ref xdg) => {
                 if !xdg.is_initial_configure_sent() {
-                    // NOTE: This should never fail as the initial configure is always
-                    // allowed.
+
                     xdg.send_configure().expect("initial configure failed");
                 }
             }
@@ -333,8 +324,6 @@ impl Kitwm {
         let output_geo = self.space.output_geometry(output).unwrap();
         let window_geo = self.space.element_geometry(window).unwrap();
 
-        // The target geometry for the positioner should be relative to its parent's geometry, so
-        // we will compute that here.
         let mut target = output_geo;
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
         target.loc -= window_geo.loc;

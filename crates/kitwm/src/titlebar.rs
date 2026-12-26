@@ -1,11 +1,4 @@
 //! GPU-composited window titlebars.
-//!
-//! mango draws its titlebar with Cairo into a shared-memory buffer. Kit keeps
-//! the same visual model (`tb_*` options, rounded top corners, attached bars,
-//! traffic lights, font selection), but rasterizes the cached chrome once per
-//! change and composites it through the renderer as a normal texture. Corner
-//! anti-aliasing, text and shadows are baked into that texture; the GPU still
-//! does all per-frame compositing, scaling and output colour management.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,9 +8,6 @@ use serde::{Deserialize, Serialize};
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::utils::{Buffer, Logical, Point, Rectangle, Size};
 
-// Shared pure raster/geometry primitives live in `glint::titlebar`;
-// re-exported here under the paths existing callers use. The Smithay
-// texture lifecycle and fontdue painting below stay Kit-specific.
 pub(crate) use glint::titlebar::{
     blend, pixel_index, premultiply, rounded_offset_row_span, span_pixel_window,
 };
@@ -26,25 +16,22 @@ use glint::titlebar::{
     icon_is_symbolic, rounded_sdf, stroke_coverage, tint_by_luminance,
 };
 
-/// Traffic-light index: close.
 pub const CLOSE: usize = 0;
-/// Traffic-light index: minimize.
+
 pub const MINIMIZE: usize = 1;
-/// Traffic-light index: maximize.
+
 pub const MAXIMIZE: usize = 2;
 
-/// Horizontal alignment of one titlebar slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Align {
-    /// Left edge.
+
     Left,
-    /// Centered.
+
     Center,
-    /// Right edge.
+
     Right,
 }
 
-/// Maps the configured slot alignment onto the shared Glint slot.
 fn slot_of(align: Align) -> crate::titlebar_frame::Slot {
     match align {
         Align::Left => crate::titlebar_frame::Slot::Left,
@@ -53,139 +40,130 @@ fn slot_of(align: Align) -> crate::titlebar_frame::Slot {
     }
 }
 
-/// One traffic-light button's configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ButtonStyle {
-    /// Whether the button is shown.
+
     pub enabled: bool,
-    /// Glyph colour.
+
     pub color: [f32; 4],
-    /// Whether a filled circle is drawn.
+
     pub background: bool,
-    /// Circle fill colour.
+
     pub background_color: [f32; 4],
-    /// Whether an outline is drawn.
+
     pub outline: bool,
-    /// Outline colour.
+
     pub outline_color: [f32; 4],
-    /// Circle radius.
+
     pub radius: i32,
 }
 
-/// Parsed titlebar configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Style {
-    /// `tb_enabled`.
+
     pub enabled: bool,
-    /// Bar height in logical pixels.
+
     pub height: i32,
-    /// Top corner radius.
+
     pub radius: i32,
-    /// Bottom corner radius when attached.
+
     pub bottom_radius: i32,
-    /// Gap between bar and content when not attached.
+
     pub gap: i32,
-    /// Whether the bar touches the window content.
+
     pub attached: bool,
-    /// Whether the attached window's top corners are squared.
+
     pub square_window_top: bool,
-    /// Dim titlebar details when unfocused.
+
     pub dim_unfocused: bool,
-    /// Wrap the outline in the compositor border colour.
+
     pub border_wrap: bool,
-    /// Compositor border colour.
+
     pub border_color: [f32; 4],
-    /// Compositor border width.
+
     pub border_width: i32,
-    /// Bar opacity multiplier.
+
     pub opacity: f32,
-    /// Focused background.
+
     pub background: [f32; 4],
-    /// Unfocused background.
+
     pub background_unfocused: [f32; 4],
-    /// Focused foreground.
+
     pub foreground: [f32; 4],
-    /// Unfocused foreground.
+
     pub foreground_unfocused: [f32; 4],
-    /// Bar outline colour.
+
     pub outline: [f32; 4],
-    /// Bar outline width.
+
     pub outline_width: i32,
-    /// Whether a drop shadow is drawn.
+
     pub shadow: bool,
-    /// Shadow spread in pixels.
+
     pub shadow_size: i32,
-    /// Shadow blur radius in pixels.
+
     pub shadow_blur: f32,
-    /// Shadow colour.
+
     pub shadow_color: [f32; 4],
-    /// Font family.
+
     pub font: String,
-    /// Font size in logical pixels.
+
     pub font_size: f32,
-    /// Font weight (100..=900).
+
     pub font_weight: u16,
-    /// Letter tracking added after every glyph except the last,
-    /// in logical pixels (can be negative).
+
     #[serde(default)]
     pub font_letter_spacing: f32,
-    /// Variable-font axes `(tag, value)` requests, e.g.
-    /// `[("wght", 700.0), ("ROND", 100.0)]`. Axes the resolved face
-    /// does not support (static fonts included) are silently
-    /// dropped; `wght` overrides `font_weight` for face selection.
-    /// Note fontdue rasterizes the default instance, so axes other
-    /// than `wght` are validated/stored but cannot affect glyphs
-    /// until a variation-capable rasterizer lands.
+
     #[serde(default)]
     pub font_axes: Vec<(String, f32)>,
-    /// Horizontal bar padding.
+
     pub padding_x: i32,
-    /// Vertical bar padding.
+
     pub padding_y: i32,
-    /// Traffic-light slot.
+
     pub slot_traffic: Align,
-    /// Title slot.
+
     pub slot_title: Align,
-    /// Icon slot.
+
     pub slot_icon: Align,
-    /// Visual order of the traffic lights.
+
     pub traffic_order: [usize; 3],
-    /// Traffic-light radius.
+
     pub traffic_radius: i32,
-    /// Gap between traffic lights.
+
     pub traffic_gap: i32,
-    /// Inset of the traffic-light group.
+
     pub traffic_padding: i32,
-    /// Button styles indexed by [`CLOSE`], [`MINIMIZE`], [`MAXIMIZE`].
+
     pub buttons: [ButtonStyle; 3],
-    /// Whether an app-id badge is drawn.
+
     pub icon: bool,
-    /// App-id badge size.
+
     pub icon_size: i32,
-    /// Badge corner radius.
+
     pub icon_radius: i32,
-    /// Monochromeize the resolved icon before the accent tint.
+
     pub icon_monochrome: bool,
-    /// Font family for the letter fallback icon (empty = titlebar font).
+
     pub fallback_font: String,
-    /// Font weight for the letter fallback icon (0 = titlebar weight).
+
     pub fallback_font_weight: u16,
-    /// Whether glyphs are always drawn.
+
     pub glyph_always: bool,
-    /// Whether a double click on the bar toggles maximize.
+
     pub double_click_maximize: bool,
-    /// Whether a separator is drawn along the bottom edge of the bar.
+
     pub bottom_outline: bool,
-    /// Separator thickness in pixels.
+
     pub bottom_outline_width: i32,
-    /// Separator colour, straight RGB.
+
     #[serde(with = "crate::settings::rgb")]
     pub bottom_outline_color: [f32; 3],
-    /// Separator opacity, 0..=1.
+
     pub bottom_outline_opacity: f32,
-    /// Horizontal edge where the titlebar is attached (`top` or `bottom`).
+
     #[serde(default)]
     pub position: glint::titlebar::TitlebarPosition,
 }
@@ -285,7 +263,7 @@ fn sanitize_color(color: &mut [f32; 4]) {
 }
 
 impl Style {
-    /// Clamps hostile or accidental configuration values into safe ranges.
+
     pub fn sanitize(&mut self) {
         self.height = self.height.clamp(1, 256);
         self.radius = self.radius.clamp(0, 128);
@@ -320,9 +298,7 @@ impl Style {
             self.font_letter_spacing = 0.0;
         }
         self.font_letter_spacing = self.font_letter_spacing.clamp(-4.0, 32.0);
-        // Keep only well-formed axis requests: 4-byte graphic tags
-        // with finite values, last value per tag wins. Unsupported
-        // axes are dropped silently at load time (see load_font).
+
         {
             let mut axes: Vec<(String, f32)> = Vec::with_capacity(self.font_axes.len());
             for (tag, value) in self.font_axes.drain(..) {
@@ -351,8 +327,7 @@ impl Style {
         self.traffic_radius = self.traffic_radius.clamp(0, 64);
         self.traffic_gap = self.traffic_gap.clamp(0, 128);
         self.traffic_padding = self.traffic_padding.clamp(0, 512);
-        // Keep traffic_order a valid permutation so hostile configs
-        // cannot index out of bounds or overwrite hit rects in Bar::update.
+
         {
             let mut order = [0usize; 3];
             let mut seen = [false; 3];
@@ -374,11 +349,7 @@ impl Style {
         }
         self.icon_size = self.icon_size.clamp(0, 128);
         self.icon_radius = self.icon_radius.clamp(0, 64);
-        // Family names arrive from config files and Settings alike:
-        // trim padding (a padded name misses every fontdb query) and
-        // fall back to the bundled default when empty, instead of
-        // letting the query's generic-sans fallback silently swap in
-        // an unrelated face. Truncation must land on a char boundary.
+
         self.font = self.font.trim().to_owned();
         if self.font.is_empty() {
             self.font = "Google Sans Flex".into();
@@ -412,7 +383,6 @@ impl Style {
         }
     }
 
-    /// Height reserved above the client surface.
     #[must_use]
     pub fn reserved(&self) -> i32 {
         if self.enabled {
@@ -422,7 +392,6 @@ impl Style {
         }
     }
 
-    /// Builds a style from the Python-supplied settings.
     #[must_use]
     pub fn from_settings(settings: &crate::settings::Settings) -> Self {
         settings.titlebar.clone()
@@ -443,14 +412,12 @@ impl Default for ButtonStyle {
     }
 }
 
-// ── font cache ──────────────────────────────────────────────────────────
-
 fn fonts() -> &'static Mutex<fontdb::Database> {
     static FONTS: OnceLock<Mutex<fontdb::Database>> = OnceLock::new();
     FONTS.get_or_init(|| {
         let mut database = fontdb::Database::new();
         database.load_system_fonts();
-        // Only fall back to manual directory scans when fontconfig yielded no faces.
+
         if database.is_empty() {
             for directory in [
                 "/usr/share/fonts",
@@ -472,11 +439,7 @@ fn fonts() -> &'static Mutex<fontdb::Database> {
 fn query_face_id(database: &fontdb::Database, family: &str, weight: u16) -> Option<fontdb::ID> {
     let wanted = fontdb::Weight(weight);
     let mut ids = Vec::new();
-    // Variable-font naming drift: configs write both "Allo" and
-    // "Allo Variable" for the same installed face. Try the exact
-    // name, both Variable spellings, then a stem prefix scan —
-    // otherwise the query misses and the generic fallback list
-    // silently substitutes an unrelated sans.
+
     let mut candidates = vec![family.to_owned()];
     if let Some(stem) = family.strip_suffix(" Variable") {
         candidates.push(stem.to_owned());
@@ -511,10 +474,7 @@ fn query_face_id(database: &fontdb::Database, family: &str, weight: u16) -> Opti
         }
     }
     if ids.is_empty() {
-        // The requested family (exact, Variable-stem and prefix scans)
-        // matched nothing: say so before substituting, or a typo'd or
-        // not-yet-installed family silently renders in an unrelated
-        // sans and the titlebar looks like the setting was ignored.
+
         tracing::warn!(
             family,
             weight,
@@ -522,9 +482,7 @@ fn query_face_id(database: &fontdb::Database, family: &str, weight: u16) -> Opti
         );
     }
     if ids.is_empty() {
-        // Distributions ship different default families. Ask for the
-        // common sans families directly; fontdb's generic `SansSerif`
-        // alias defaults to Arial, which minimal images do not have.
+
         for candidate in [
             "DejaVu Sans",
             "Liberation Sans",
@@ -549,7 +507,7 @@ fn query_face_id(database: &fontdb::Database, family: &str, weight: u16) -> Opti
         }
     }
     if ids.is_empty() {
-        // Last resort: any upright face, closest weight first.
+
         let mut faces: Vec<_> = database
             .faces()
             .filter(|face| face.style == fontdb::Style::Normal)
@@ -633,10 +591,6 @@ pub(crate) fn load_font(family: &str, weight: u16) -> Option<Arc<Font>> {
     loaded
 }
 
-/// Variation axes `(tag, min, default, max)` the face resolved for
-/// `(family, weight)` actually declares. Bundled static instances
-/// declare none. Cached per (family, weight); parse failures and
-/// missing faces yield an empty list (axes silently dropped).
 fn supported_font_axes(family: &str, weight: u16) -> Arc<Vec<(String, f32, f32, f32)>> {
     static CACHE: OnceLock<
         Mutex<HashMap<(String, u16), Arc<Vec<(String, f32, f32, f32)>>>>,
@@ -679,14 +633,6 @@ fn supported_font_axes(family: &str, weight: u16) -> Arc<Vec<(String, f32, f32, 
     axes
 }
 
-/// Resolves the titlebar font for `style`: a `wght` axis request
-/// overrides `font_weight` for face selection — clamped to the
-/// face's own range when it declares the axis, otherwise to
-/// 100..=1000 so static families (bundled instances and system
-/// fonts alike) pick their nearest weight face. Every other
-/// supported axis is validated and clamped here but silently
-/// dropped by the rasterizer (fontdue draws the default instance).
-/// Unsupported non-`wght` axes vanish without a trace.
 pub(crate) fn titlebar_font(style: &Style) -> Option<Arc<Font>> {
     let mut weight = style.font_weight;
     if !style.font_axes.is_empty() {
@@ -700,8 +646,7 @@ pub(crate) fn titlebar_font(style: &Style) -> Option<Arc<Font>> {
                 if tag == "wght" {
                     weight = value.clamp(min, max).round() as u16;
                 }
-                // Other supported axes: validated/clamped above,
-                // dropped here (see `Style::font_axes` docs).
+
             } else if tag == "wght" {
                 weight = value.clamp(100.0, 1000.0).round() as u16;
             }
@@ -709,8 +654,6 @@ pub(crate) fn titlebar_font(style: &Style) -> Option<Arc<Font>> {
     }
     load_font(&style.font, weight)
 }
-
-// ── pixel painting ──────────────────────────────────────────────────────
 
 fn clamped_bounds(
     pixels_len: usize,
@@ -733,8 +676,6 @@ fn clamped_bounds(
     )
 }
 
-/// Writes one fully-covered pixel: direct byte store over transparent
-/// destination (the common interior case), exact float blend otherwise.
 fn write_full_pixel(dst: &mut [u8], src: [f32; 4], bytes: [u8; 4]) {
     if dst == [0, 0, 0, 0] {
         dst.copy_from_slice(&bytes);
@@ -753,8 +694,6 @@ fn premultiplied_bytes(color: [f32; 4]) -> [u8; 4] {
     ]
 }
 
-/// Per-pixel distance-AA fill used only for hostile geometry that the
-/// span fast path rejects (non-finite/negative/huge radii).
 fn fill_rounded_slow(
     pixels: &mut [u8],
     stride: usize,
@@ -866,9 +805,6 @@ fn stroke_aa_range(
     }
 }
 
-/// Paints one row segment of the exterior shadow band via the alpha
-/// LUT. Segment-slice iteration keeps per-pixel bounds checks out of
-/// the loop (they dominate in unoptimised builds).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn paint_shadow_segment(
@@ -888,21 +824,15 @@ fn paint_shadow_segment(
         let px = start_px + i as i32;
         let bx = px as f32 - shadow_pad as f32 + 0.5;
         let sdf = rounded_sdf(bx, by, width, height, radii);
-        // Exterior only: interior shadow showed through the translucent
-        // bar background as a dark vertical-center gradient (strongest
-        // at the SDF minimum in the middle of the bar).
+
         if sdf <= 0.0 {
             continue;
         }
-        // Attached bars fuse to the content: shadow inside the content
-        // rect (below-bar rows, rounded bottom corner notches) would
-        // paint a dark band over the window surface.
+
         if attached && bx >= 0.0 && bx <= width && by >= 0.0 && by <= height {
             continue;
         }
-        // Blurred-edge profile: a gaussian-blurred shape sits at half
-        // strength on its edge, so ramp 0.5 -> 0 over `blur` instead of
-        // starting at full alpha, which read as a hard dark rim.
+
         let t = (sdf / blur).clamp(0.0, 1.0);
         let smooth = t * t * (3.0 - 2.0 * t);
         let alpha = alpha_scale * 0.5 * (1.0 - smooth);
@@ -939,16 +869,12 @@ pub(crate) fn fill_rounded(
     };
     let full_src = premultiply(color, 1.0);
     let full_bytes = premultiplied_bytes(color);
-    // Repeating pattern for memcpy-fast fully-covered runs over a
-    // transparent destination (interior of a fresh bar texture);
-    // non-zero destinations fall back to per-pixel blending.
+
     let mut pattern = vec![0u8; (x1 - x0) as usize * 4];
     for chunk in pattern.chunks_exact_mut(4) {
         chunk.copy_from_slice(&full_bytes);
     }
-    // One `memcmp` per row (via slice equality) decides whether the
-    // run destination is fully transparent; a per-pixel probe loop
-    // would cost more than the copy it enables in unoptimised builds.
+
     let zeros = vec![0u8; pattern.len()];
     for py in y0..y1 {
         let by = py as f32 - origin_y as f32 + 0.5;
@@ -958,7 +884,7 @@ pub(crate) fn fill_rounded(
         if dhi < dlo {
             continue;
         }
-        // Fully covered run: pixels inside the shape eroded by 0.5.
+
         let (mut flo, mut fhi) = match rounded_offset_row_span(by, width, height, rc, -0.5) {
             Some((elo, ehi)) if ehi >= elo => {
                 let (lo, hi) = span_pixel_window(origin_x, elo, ehi, 0);
@@ -966,8 +892,7 @@ pub(crate) fn fill_rounded(
             }
             _ => (1, 0),
         };
-        // Verify run endpoints against the exact SDF (span arithmetic is
-        // exact up to float rounding; this makes the run provably inside).
+
         while flo <= fhi {
             let sdf = rounded_sdf(flo as f32 - origin_x as f32 + 0.5, by, width, height, radii);
             if sdf <= -0.5 {
@@ -1053,7 +978,7 @@ pub(crate) fn stroke_rounded(
         return;
     }
     let Some(rc) = clamped_radii(width, height, radii) else {
-        // Hostile geometry: per-pixel distance AA over the bounds.
+
         for py in y0..y1 {
             for px in x0..x1 {
                 let cx = px as f32 - origin_x as f32 + 0.5;
@@ -1087,9 +1012,7 @@ pub(crate) fn stroke_rounded(
         let (win_lo, win_hi) = span_pixel_window(origin_x, olo, ohi, 1);
         let lo = win_lo.max(x0);
         let hi = win_hi.min(x1 - 1);
-        // Hole: shape eroded by `band` (sdf <= −band ⇒ coverage 0). The
-        // segments include the hole boundary pixels so any float error
-        // in the span falls back to exact per-pixel coverage there.
+
         match rounded_offset_row_span(by, width, height, rc, -band) {
             Some((hlo, hhi)) if hhi >= hlo => {
                 let (hole_lo, hole_hi) = span_pixel_window(origin_x, hlo, hhi, 0);
@@ -1193,10 +1116,6 @@ fn sample_bitmap_bilinear(bitmap: &[u8], width: usize, height: usize, x: f32, y:
     (c00 * (1.0 - fx) + c10 * fx) * (1.0 - fy) + (c01 * (1.0 - fx) + c11 * fx) * fy
 }
 
-/// Renders a cached glyph centered on its ink bounds with continuous
-/// isotropic morphological dilation and optional uniform scaling.
-/// Unlike multi-tap multiplicative compositing, radius 0 reproduces the
-/// exact single-tap sample so frame 1 of a hover morph never spikes alpha.
 #[allow(clippy::too_many_arguments)]
 fn blit_glyph_morphed(
     pixels: &mut [u8],
@@ -1217,8 +1136,7 @@ fn blit_glyph_morphed(
     let scale = scale.max(0.05);
     let inv_scale = 1.0 / scale;
     let weight = weight.clamp(0.0, 1.0);
-    // Dilation radius is stored in destination logical pixels and mapped
-    // into source bitmap space so apparent stroke gain stays consistent.
+
     let r = (GLYPH_DILATE_MAX * weight) * inv_scale;
     let d = r * std::f32::consts::FRAC_1_SQRT_2;
     let dirs = [
@@ -1287,8 +1205,6 @@ fn blit_glyph_morphed(
     }
 }
 
-/// Harmonizes glyph ink slightly toward the button fill so dark glyphs
-/// read as refined charcoal instead of harsh pure black.
 fn traffic_glyph_ink(fill: [f32; 4], background: [f32; 4], alpha: f32) -> [f32; 4] {
     let picked = glyph_contrast_color(fill, background, 1.0);
     let (base, mix) = if picked[0] < 0.5 {
@@ -1304,10 +1220,6 @@ fn traffic_glyph_ink(fill: [f32; 4], background: [f32; 4], alpha: f32) -> [f32; 
     ]
 }
 
-/// A rasterized symbol glyph plus its ink bounds, cached by
-/// (face, size, codepoint): hover morphs and resizes redraw the same
-/// three traffic glyphs every rebuild, and fontdue rasterization plus
-/// the ink-bounds scan dominated that cost.
 struct CachedSymbol {
     metrics: fontdue::Metrics,
     bitmap: Vec<u8>,
@@ -1346,10 +1258,6 @@ fn cached_symbol(filled: bool, px: f32, code: char) -> Option<Arc<CachedSymbol>>
     Some(entry)
 }
 
-/// Draws a Material Symbols glyph centered by its actual rasterized ink.
-///
-/// The font's advance box has asymmetric top and side bearings; centering the
-/// metrics box leaves the icon visibly high. The bitmap itself is the truth.
 pub(crate) fn draw_centered_symbol(
     pixels: &mut [u8],
     stride: usize,
@@ -1441,7 +1349,7 @@ fn draw_centered_symbol_morph(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)] // Retained primitive for the alternate traffic-light renderer.
+#[allow(dead_code)]
 fn draw_traffic_symbol(
     pixels: &mut [u8],
     stride: usize,
@@ -1472,9 +1380,6 @@ fn draw_traffic_symbol_morph(
     draw_centered_symbol_morph(pixels, stride, cx, cy, px, code, filled, weight, scale, color);
 }
 
-/// Codepoints for the traffic lights: mango's defaults (`close`, `remove`,
-/// `expand_content`). Maximize is `expand_content`, not `fullscreen`: the
-/// fullscreen corners span 736/960 of the em and crowd a 14px circle.
 fn traffic_glyph_code(index: usize) -> char {
     match index {
         CLOSE => '\u{e5cd}',
@@ -1483,7 +1388,6 @@ fn traffic_glyph_code(index: usize) -> char {
     }
 }
 
-/// Monotonic ease-out cubic transition with optional start delay.
 fn hover_ease_delayed(
     from: f32,
     to: f32,
@@ -1543,8 +1447,7 @@ fn fill_circle(pixels: &mut [u8], stride: usize, cx: f32, cy: f32, radius: f32, 
             let dx = pcx - cx;
             let dy = pcy - cy;
             let dist = (dx * dx + dy * dy).sqrt();
-            // Distance-based AA: exact ramp for straight edges, first-order
-            // on the arc; replaces a 16-tap supersample per edge pixel.
+
             let coverage = (radius + 0.5 - dist).clamp(0.0, 1.0);
             if coverage <= 0.0 {
                 continue;
@@ -1565,9 +1468,6 @@ pub(crate) fn layout_text(font: &Font, text: &str, size: f32) -> TextLayout {
     layout_text_spaced(font, text, size, 0.0)
 }
 
-/// [`layout_text`] with letter tracking: `spacing` px are added to
-/// every glyph advance except the last (so centred text stays
-/// centred), baked into `advance_width` where pen layout reads it.
 pub(crate) fn layout_text_spaced(
     font: &Font,
     text: &str,
@@ -1589,9 +1489,6 @@ pub(crate) fn layout_text_spaced(
     TextLayout { width, glyphs }
 }
 
-/// First letter for the fallback icon, capitalised, in priority
-/// order: desktop-entry name, window title, first capital in the
-/// class name, first letter of the class name.
 pub(crate) fn fallback_letter(title: &str, app_id: &str) -> String {
     let first = |text: &str| {
         text.chars()
@@ -1612,16 +1509,10 @@ pub(crate) fn fallback_letter(title: &str, app_id: &str) -> String {
     first(app_id).unwrap_or_default()
 }
 
-/// [`layout_text`] memoised by (font allocation, size, text). Titlebar
-/// rebuilds during window resizes re-rasterize the same title string on
-/// every width change; fontdue rasterization per glyph dominates once
-/// the background/shadow loops are span-based. Fonts come from
-/// [`load_font`]'s permanent cache, so allocation addresses are stable.
 pub(crate) fn cached_layout(font: &Arc<Font>, text: &str, size: f32) -> Arc<TextLayout> {
     cached_layout_spaced(font, text, size, 0.0)
 }
 
-/// [`cached_layout`] with letter tracking in the cache key.
 pub(crate) fn cached_layout_spaced(
     font: &Arc<Font>,
     text: &str,
@@ -1695,8 +1586,6 @@ pub(crate) fn draw_text(
     }
 }
 
-/// Like [`draw_text`], with linear horizontal fade ramps of `fade_w` px at
-/// both clip edges so scrolling marquee titles dissolve smoothly.
 pub(crate) fn draw_text_faded(
     pixels: &mut [u8],
     stride: usize,
@@ -1775,9 +1664,6 @@ fn titlebar_marquee_enabled() -> bool {
     true
 }
 
-/// Ink bounds of `layout` relative to its pen origin, as `(left, right)`
-/// with `right` exclusive. `None` when no glyph paints any pixel (e.g. a
-/// blank title), so callers can fall back to the advance width.
 fn text_ink_bounds(layout: &TextLayout) -> Option<(f32, f32)> {
     let mut pen = 0.0;
     let mut bounds: Option<(f32, f32)> = None;
@@ -1799,14 +1685,6 @@ fn text_ink_bounds(layout: &TextLayout) -> Option<(f32, f32)> {
     bounds
 }
 
-/// Pen x, in texture coordinates, at which the title glyphs are drawn.
-///
-/// Texture coordinates include the shadow pad: the bar starts at
-/// `shadow_pad`, so the bar-local position must be shifted by it (the
-/// clip bounds in `Bar::update` already are). Centred titles are centred
-/// by their rasterized ink when available, so asymmetric side bearings
-/// or a trailing space cannot push the visible text off centre; left
-/// and right titles keep plain advance-width alignment.
 fn title_draw_x(
     align: Align,
     area_x: f32,
@@ -1828,13 +1706,6 @@ fn title_draw_x(
     shadow_pad as f32 + local
 }
 
-/// The title truncated with a trailing ellipsis to fit `max_width`
-/// (logical px at `size`; output scale never enters because bar
-/// textures are logical). Widths come from the already-laid-out
-/// glyph advances of `full`, so measurement and drawing always
-/// agree; the cut itself is the shared Glint
-/// [`ellipsize_to_width`] (cluster-safe, trims trailing space,
-/// empty when even the ellipsis cannot fit).
 fn ellipsized_title(
     font: &Arc<Font>,
     title: &str,
@@ -1858,8 +1729,6 @@ fn ellipsized_title(
     ellipsize_to_width(title, max_width, "\u{2026}", ellipsis_width, &measure)
 }
 
-/// [`ellipsized_title`] as a layout, reusing `full` when the title
-/// already fits.
 fn ellipsized_title_layout(
     font: &Arc<Font>,
     title: &str,
@@ -1876,81 +1745,71 @@ fn ellipsized_title_layout(
     }
 }
 
-// ── cached bar ──────────────────────────────────────────────────────────
-
-/// State for dragging a window by its titlebar.
 #[derive(Clone, Debug)]
 pub struct Drag {
-    /// Window being moved.
+
     pub window: smithay::desktop::Window,
-    /// Pointer position at the start.
+
     pub start_pointer: Point<f64, Logical>,
-    /// Content position at the start.
+
     pub start_content: Point<i32, Logical>,
 }
 
-/// One client's cached titlebar texture.
 #[derive(Clone, Debug)]
 pub struct Bar {
-    /// Shared-memory texture composited by the renderer.
+
     pub buffer: MemoryRenderBuffer,
-    /// Logical bar width.
+
     pub width: i32,
-    /// Logical bar height.
+
     pub height: i32,
-    /// Shadow padding included around the texture.
+
     pub pad: i32,
-    /// Cached title string.
+
     pub(crate) title: String,
-    /// Cached app id.
+
     app_id: String,
-    /// Cached focus state.
+
     focused: bool,
-    /// Cached style generation marker (width, height, radius, shadow).
+
     style_key: (i32, i32, i32, i32, i32, i32),
-    /// Traffic-light hit rectangles in bar-local coordinates.
+
     buttons: [Option<Rectangle<i32, Logical>>; 3],
-    /// Hovered button index.
+
     pub hover: Option<usize>,
-    /// Resolved app icon (protocol-supplied or desktop-file),
-    /// drawn in the icon slot when present.
+
     pub icon: Option<std::sync::Arc<crate::appicon::DecodedIcon>>,
-    /// App id the cached icon was resolved for.
+
     pub icon_app_id: String,
-    /// Full texture size including shadow padding.
+
     texture_size: Size<i32, Buffer>,
-    /// Hover state baked into the current texture.
+
     cached_hover: Option<usize>,
-    /// Style revision baked into the current texture.
+
     style_revision: u64,
-    /// When the texture was last rasterized (resize-drag hysteresis).
+
     last_raster_at: Option<std::time::Instant>,
-    /// Width last passed to `update`.
+
     last_seen_width: i32,
-    /// Updates since the width last changed (rebuild hysteresis).
+
     stale_frames: u32,
-    /// Bar width the current texture was rasterized for.
+
     raster_width: i32,
-    /// Per-button hover weight transitions (from, to, started).
+
     hover_trans: [(f32, f32, std::time::Instant); 3],
-    /// Hover progress baked into the current texture.
+
     hover_progress_cached: [f32; 3],
-    /// Cluster-wide glyph reveal transition (from, to, started) used when
-    /// `glyph_always` is false.
+
     cluster_trans: (f32, f32, std::time::Instant),
-    /// Per-visual-slot reveal progress baked into the current texture.
+
     cluster_progress_cached: [f32; 3],
-    /// Visual slot most recently entered, origin of the reveal stagger.
+
     hover_anchor: usize,
-    /// Last `glyph_always` mode applied, for `hover_animating`.
+
     last_glyph_always: bool,
     last_marquee_active: bool,
 }
 
-/// A copy of the titlebar style with every raster dimension scaled
-/// by `s` (supersampling at fractional output scales). Only the
-/// rasterizer consumes the result; callers keep using the logical
-/// style for layout and hit testing.
 fn scaled_titlebar_style(style: &Style, s: f64) -> Style {
     let mut scaled = style.clone();
     let si = |v: i32| (f64::from(v) * s).round() as i32;
@@ -1980,7 +1839,7 @@ fn scaled_titlebar_style(style: &Style, s: f64) -> Style {
 }
 
 impl Bar {
-    /// Creates an empty bar for one client.
+
     #[must_use]
     pub fn new() -> Self {
         let now = std::time::Instant::now();
@@ -2043,7 +1902,6 @@ impl Bar {
         })
     }
 
-    /// Rebuilds the texture when its inputs changed (logical scale).
     pub fn update(
         &mut self,
         style: &Style,
@@ -2057,11 +1915,6 @@ impl Bar {
         self.update_inner(style, width, title, app_id, focused, style_revision, frozen, 1.0);
     }
 
-    /// Rebuilds the texture rasterized at `scale`x the logical size
-    /// (fractional output scales): the texture pixels are supersampled
-    /// so title text stays sharp when the element is drawn stretched
-    /// by the output scale, while hit rects, pad, and reported widths
-    /// remain logical. `scale` 1.0 is identical to [`Bar::update`].
     pub fn update_scaled(
         &mut self,
         style: &Style,
@@ -2085,8 +1938,6 @@ impl Bar {
         );
     }
 
-    /// Returns true when this titlebar's title overflowed on its last paint
-    /// and scrolling marquee is enabled, so KitWM keeps scheduling frames.
     pub fn marquee_active(&self, _style: &Style) -> bool {
         self.last_marquee_active && titlebar_marquee_enabled()
     }
@@ -2192,9 +2043,7 @@ impl Bar {
         {
             return;
         }
-        // Resize-drag hysteresis: a width-only change while dragging
-        // re-rasterizes at most every ~120ms; the cached texture is
-        // stretched to the bar in between and rebuilt once settled.
+
         let stable = self.last_seen_width == width;
         self.last_seen_width = width;
         if !stable {
@@ -2213,17 +2062,9 @@ impl Bar {
         let recent = self
             .last_raster_at
             .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(32));
-        // Realtime width tracking: rebuild whenever the bar moved by
-        // more than a glyph width since the last raster, even frozen
-        // mid-drag; the element is stretched to the current bar rect
-        // between rebuilds, so only content placement lags (bounded
-        // by the 16px jump threshold, not the hysteresis window).
+
         let width_jump = (width - self.raster_width).abs() > 16;
-        // Width hysteresis exists only for frozen edge-resize drags.
-        // Layout-driven width changes (tile, maximize) rebuild the same
-        // frame: a stale-width raster drawn stretched (or cropped by
-        // the element src rect) is exactly the maximized titlebar
-        // cut-off-at-right bug.
+
         if width_only
             && self.width > 0
             && !width_jump
@@ -2254,12 +2095,7 @@ impl Bar {
         } else {
             0
         };
-        // The texture is always symmetric (pad on every side): every
-        // draw site sizes its destination as bar + 2*pad, so an
-        // asymmetric texture was stretched vertically, smearing the
-        // bar and its shadow over the content below. Attached bars
-        // instead clip the shadow paint itself (see
-        // `paint_shadow_segment`), leaving the bottom pad transparent.
+
         let bottom_pad = shadow_pad;
         self.pad = shadow_pad;
         let texture_width = width + shadow_pad * 2;
@@ -2292,20 +2128,13 @@ impl Bar {
         if style.shadow {
             let color = style.shadow_color;
             let blur = style.shadow_blur.max(1.0);
-            // Exterior band only: iterate the dilated-by-`blur` row spans
-            // minus the bar shape itself, instead of the whole padded
-            // texture. Interior pixels can never receive shadow (below),
-            // and pixels beyond `blur` from the edge have alpha ~0; the
-            // exact per-pixel test inside the band is unchanged.
+
             let rc = if blur.is_finite() && blur <= 1.0e6 {
                 clamped_radii(width as f32, self.height as f32, radii)
             } else {
                 None
             };
-            // Alpha-byte LUT: the shadow is painted first into a
-            // zeroed buffer, each band pixel exactly once, so a direct
-            // store replaces the per-pixel float blend (≤1 LSB from
-            // alpha quantisation on a soft gradient).
+
             let mut shadow_lut = [[0u8; 4]; 256];
             for (byte, out) in shadow_lut.iter_mut().enumerate() {
                 let p = premultiply([color[0], color[1], color[2], 1.0], byte as f32 / 255.0);
@@ -2319,7 +2148,7 @@ impl Bar {
             if let Some(rc) = rc {
                 for py in 0..texture_height {
                     let by = py as f32 - shadow_pad as f32 + 0.5;
-                    // Attached: nothing on the content side of the bar paints at all.
+
                     if style.attached
                         && ((!style.position.is_bottom() && by > self.height as f32)
                             || (style.position.is_bottom() && by < 0.0))
@@ -2405,9 +2234,7 @@ impl Bar {
         } else {
             style.background_unfocused
         };
-        // Bar opacity applies to the background fill ONLY; foreground
-        // detail (title, glyphs, badge) always renders at full strength
-        // so a focused bar never looks washed out.
+
         fill_rounded(
             &mut pixels,
             stride,
@@ -2479,7 +2306,6 @@ impl Bar {
             }
         }
 
-        // Traffic lights.
         self.buttons = [None; 3];
         let shown: Vec<usize> = style
             .traffic_order
@@ -2489,11 +2315,7 @@ impl Bar {
             .collect();
         let count = shown.len() as i32;
         let radius = style.traffic_radius.max(1) as f32;
-        // Cluster width/left edge from the shared Glint layout (same
-        // integer math as the inline version: glyph size is the
-        // traffic diameter, and `traffic_padding` is sanitized to
-        // >= 0). Centres below keep the float midline so odd bar
-        // heights keep their legacy half-pixel glyph placement.
+
         let bar_rect0 = crate::titlebar_frame::IRect::new(0, 0, width, self.height);
         let box_width = crate::titlebar_frame::traffic_cluster_width(
             shown.len(),
@@ -2517,9 +2339,7 @@ impl Bar {
                 + visual as f32 * (2.0 * radius + style.traffic_gap as f32);
             let progress = hover_progress[*index];
             let clamped = progress.clamp(0.0, 1.0);
-            // Unfocused lights desaturate toward a grey ramp instead of
-            // fading alpha (which muddies the fill against the dark bar);
-            // the glyph colour is then re-derived from the greyed fill.
+
             let unfocused_dimmed = !focused && style.dim_unfocused;
             let mut fill = button.background_color;
             let mut ink = button.color;
@@ -2581,8 +2401,7 @@ impl Bar {
                 } else {
                     GLYPH_REVEAL_MIN_SCALE + (1.0 - GLYPH_REVEAL_MIN_SCALE) * effective_reveal
                 };
-                // On a filled circle pick a harmonized contrast ink and
-                // keep opacity comfortable instead of crushed black.
+
                 let glyph_color = if button.background {
                     let mut alpha = (0.66 + 0.24 * clamped) * effective_reveal;
                     if unfocused_dimmed {
@@ -2622,8 +2441,6 @@ impl Bar {
             self.buttons[*index] = Some(hit);
         }
 
-        // App badge: a rounded initial keeps the slot useful without a
-        // desktop-entry lookup, and is tinted by the configured button colour.
         let icon_size = if style.icon {
             style.icon_size.max(1)
         } else {
@@ -2641,15 +2458,7 @@ impl Bar {
         if let Some(icon_x) = icon_x {
             let icon_y = shadow_pad + (self.height - icon_size) / 2;
             if let Some(icon_arc) = &self.icon {
-                // Resolved app icon, rendered supersampled into the
-                // icon box (fit-inside, centered) under the rounded
-                // clip. Sampling a 256px raster at ~18px skips texels
-                // and styles the nonlinear monochrome mask per final
-                // pixel, which leaves jagged white fringes on detailed
-                // glyphs. Pre-filter to a
-                // supersampled grid, evaluate colour/alpha and the
-                // monochrome mask per subpixel, then box-average into
-                // the slot pixel so the mask edges stay smooth.
+
                 const SS: u32 = 4;
                 let slot = icon_size.max(1) as u32;
                 let hi_edge = slot.saturating_mul(SS).max(1);
@@ -2660,9 +2469,7 @@ impl Bar {
                 };
                 let icon: &crate::appicon::DecodedIcon =
                     filtered.as_deref().unwrap_or_else(|| icon_arc.as_ref());
-                // The accent chip is only for the coloured-icon mode;
-                // under monochrome the chip read as a black square and
-                // hid the tinted glyph.
+
                 if !style.icon_monochrome {
                     let tint = style.buttons[MAXIMIZE].color;
                     fill_rounded(
@@ -2713,14 +2520,7 @@ impl Bar {
                     }
                     out
                 };
-                // Monochrome basis, decided once from the
-                // full-resolution source icon (not the prefiltered
-                // slot image, whose softened ring texels
-                // misclassify rounded tiles): a symbolic glyph is
-                // tinted as a solid accent silhouette, while
-                // full-bleed art keeps its alpha and internal
-                // shading under a luminance tint (the dock model),
-                // so margined tiles do not flatten to a solid fill.
+
                 let symbolic = icon_is_symbolic(
                     &icon_arc.rgba,
                     icon_arc.w as usize,
@@ -2734,9 +2534,7 @@ impl Bar {
                 let inv_samples = 1.0 / (SS * SS) as f32;
                 for py in 0..icon_size {
                     for px in 0..icon_size {
-                        // The rounded slot clip keeps its analytic
-                        // pixel-centre AA; supersampling only feeds
-                        // the icon's own alpha/colour and glyph mask.
+
                         let cov = fill_coverage(rounded_sdf(
                             px as f32 + 0.5,
                             py as f32 + 0.5,
@@ -2767,16 +2565,12 @@ impl Bar {
                                     continue;
                                 }
                                 if style.icon_monochrome && symbolic {
-                                    // Symbolic glyph: solid accent
-                                    // silhouette in the alpha shape.
+
                                     for c in 0..3 {
                                         sum_rgb[c] += accent[c] * alpha;
                                     }
                                 } else if style.icon_monochrome {
-                                    // Full-bleed art: luminance tint
-                                    // (dock model). Source alpha and
-                                    // internal shading survive; only
-                                    // hue moves to the accent.
+
                                     let tinted = tint_by_luminance(
                                         [src[0] / 255.0, src[1] / 255.0, src[2] / 255.0],
                                         [accent[0], accent[1], accent[2]],
@@ -2850,9 +2644,7 @@ impl Bar {
                     let layout = cached_layout(&font, &letter, size);
                     let mut color = tint;
                     color[3] *= dim;
-                    // Ink-box centring: the glyph bitmap's own bounds,
-                    // not the line box, keep the letter optically
-                    // proportional in the slot regardless of font.
+
                     let (ink_w, ink_h, ink_ymin, ink_xmin) = layout
                         .glyphs
                         .first()
@@ -2881,11 +2673,6 @@ impl Bar {
             }
         }
 
-        // Title, clipped away from the lights and badge like mango does.
-        // Limits stay computed here (integral values, including the
-        // no-buttons traffic-padding edge); the slot area itself —
-        // notably the centred symmetric-reserve rule — is the shared
-        // Glint `title_rect`.
         let traffic_w = if count == 0 {
             0
         } else {
@@ -2993,9 +2780,6 @@ impl Bar {
             }
         }
 
-        // Bar opacity was applied to the background fill only above;
-        // foreground pixels keep their own alpha (no global multiply).
-
         let size = Size::<i32, Buffer>::from((texture_width, texture_height));
         self.texture_size = size;
         tracing::debug!(width, "titlebar raster rebuild");
@@ -3010,10 +2794,7 @@ impl Bar {
             memory.copy_from_slice(&pixels);
             Ok::<_, std::convert::Infallible>(vec![Rectangle::from_size(size)])
         });
-        // Supersampled raster: restore the logical-facing fields the
-        // body just wrote in scaled units (hit rects, pad, widths).
-        // The texture itself stays scaled (`texture_size` is the
-        // raster size the draw sites use as the source rect).
+
         if (scale - 1.0).abs() >= 1e-6 {
             self.pad = (f64::from(self.pad) / scale).round() as i32;
             self.width = logical_width;
@@ -3059,25 +2840,19 @@ impl Bar {
         reveal_in_flight || reveal_unsettled
     }
 
-    /// Whether any traffic-light hover or reveal transition is running
-    /// or waiting to paint its final settled frame.
     #[must_use]
     pub fn hover_animating(&self) -> bool {
         self.hover_animating_at(std::time::Instant::now())
     }
 
-    /// Forces a re-raster on the next update (interactive resize release).
     pub fn force_raster(&mut self) {
         self.last_raster_at = None;
         self.last_seen_width = -1;
         self.raster_width = 0;
-        // The width-only hysteresis in `update` would otherwise swallow
-        // the first post-force update (`!stable` with `stale_frames < 4`).
-        // Pinning the counter high makes that first update rasterize.
+
         self.stale_frames = u32::MAX;
     }
 
-    /// Hit-tests a traffic light; the point is in bar-local logical pixels.
     #[must_use]
     pub fn button_at(&self, point: Point<f64, Logical>) -> Option<usize> {
         self.buttons.iter().enumerate().find_map(|(index, rect)| {
@@ -3091,19 +2866,16 @@ impl Bar {
         })
     }
 
-    /// Texture position for a bar whose top-left is `location`.
     #[must_use]
     pub fn texture_location(&self, location: Point<i32, Logical>) -> Point<i32, Logical> {
         Point::from((location.x - self.pad, location.y - self.pad))
     }
 
-    /// Texture size including shadow padding.
     #[must_use]
     pub fn texture_size(&self) -> Size<i32, Buffer> {
         self.texture_size
     }
 
-    /// Bar width the current texture was rasterized for.
     #[must_use]
     pub fn raster_width(&self) -> i32 {
         self.raster_width
@@ -3116,7 +2888,7 @@ impl Default for Bar {
     }
 }
 
-#[allow(dead_code)] // Retained raster helper for line-shaped glyph paths.
+#[allow(dead_code)]
 fn stroke_line(
     pixels: &mut [u8],
     stride: usize,
@@ -3167,11 +2939,11 @@ mod tests {
         let plain = layout_text(&font, "abc", 15.0);
         let spaced = layout_text_spaced(&font, "abc", 15.0, 2.0);
         assert!((spaced.width - plain.width - 4.0).abs() < 0.01);
-        // Single glyph: no trailing tracking.
+
         let single_plain = layout_text(&font, "a", 15.0);
         let single_spaced = layout_text_spaced(&font, "a", 15.0, 3.0);
         assert!((single_spaced.width - single_plain.width).abs() < 0.01);
-        // Negative tracking tightens.
+
         let tight = layout_text_spaced(&font, "abc", 15.0, -1.0);
         assert!((tight.width - plain.width + 2.0).abs() < 0.01);
     }
@@ -3207,12 +2979,11 @@ mod tests {
         style.sanitize();
         assert_eq!(style.font, "Inter");
         assert_eq!(style.fallback_font, "Roboto Flex");
-        // Empty/whitespace falls back to the bundled default instead
-        // of the query's generic-sans substitution.
+
         style.font = "   ".into();
         style.sanitize();
         assert_eq!(style.font, "Google Sans Flex");
-        // Overlong names truncate on a char boundary (no panic).
+
         style.font = "é".repeat(200);
         style.sanitize();
         assert!(style.font.len() <= 256);
@@ -3221,8 +2992,7 @@ mod tests {
 
     #[test]
     fn wght_axis_selects_weight_for_system_fonts_too() {
-        // The Settings wght slider must reach system families, not
-        // just bundled buckets: both weights load with real coverage.
+
         for wght in [400.0f32, 900.0] {
             let mut style = Style::default();
             style.font = "sans-serif".into();
@@ -3235,9 +3005,7 @@ mod tests {
 
     #[test]
     fn axes_on_static_font_drop_silently_and_wght_selects_bucket() {
-        // Bundled Google Sans Flex instances are static: ROND/opsz
-        // must not error or change the loaded face, while a wght
-        // request picks the heavier static bucket.
+
         let mut style = Style::default();
         style.font_axes = vec![
             ("ROND".into(), 100.0),
@@ -3258,7 +3026,7 @@ mod tests {
             .map(|v| u32::from(*v))
             .sum();
         assert!(heavy_ink > light_ink, "heavy {heavy_ink} vs light {light_ink}");
-        // No axes at all: plain load still works.
+
         let mut plain = Style::default();
         plain.font_axes.clear();
         assert!(titlebar_font(&plain).is_some());
@@ -3279,10 +3047,7 @@ mod tests {
 
     #[test]
     fn centered_title_is_centered_on_full_bar_including_shadow_pad() {
-        // Default-style reserves on an 800px bar: traffic lights on the
-        // left push left_limit to 80, the badge on the right pulls
-        // right_limit to 758. The centred area must still be centred on
-        // the full bar (400), not on the 80..758 gap (419).
+
         let area_rect = crate::titlebar_frame::centered_title_rect(
             crate::titlebar_frame::IRect::new(0, 0, 800, 38),
             80,
@@ -3292,9 +3057,6 @@ mod tests {
         assert_eq!((area_x, area_width), (80.0, 640.0));
         assert_eq!(area_x + area_width * 0.5, 400.0);
 
-        // One glyph whose ink (2..10) is narrower than, and offset
-        // within, its 10px advance box, as real side bearings do. The
-        // default shadow pad is 28, included in texture coordinates.
         let glyph = fontdue::Metrics {
             xmin: 2,
             width: 8,
@@ -3309,12 +3071,9 @@ mod tests {
         let shadow_pad = 28;
         let x = title_draw_x(Align::Center, area_x, area_width, &layout, shadow_pad);
         let (ink_left, ink_right) = text_ink_bounds(&layout).expect("ink bounds");
-        // Ink centre in texture coords == bar centre in texture coords.
+
         assert_eq!(x + (ink_left + ink_right) * 0.5, 428.0);
 
-        // Explicit non-centre alignments are honoured, not centred:
-        // left pen at the area edge (+ pad), right layout edge flush
-        // with the area end (+ pad).
         assert_eq!(
             title_draw_x(Align::Left, area_x, area_width, &layout, shadow_pad),
             108.0
@@ -3324,7 +3083,6 @@ mod tests {
             738.0
         );
 
-        // Too narrow for symmetric reserves: fall back to the gap.
         assert_eq!(
             crate::titlebar_frame::centered_title_rect(
                 crate::titlebar_frame::IRect::new(0, 0, 200, 38),
@@ -3342,7 +3100,6 @@ mod tests {
         let full = cached_layout(&font, title, 15.0);
         assert!(full.width > 80.0, "fixture title must overflow: {}", full.width);
 
-        // Short title is returned untouched.
         let short = cached_layout(&font, "Hi", 15.0);
         assert_eq!(ellipsized_title(&font, "Hi", &short, 15.0, 80.0), "Hi");
 
@@ -3351,7 +3108,7 @@ mod tests {
         assert!(title.starts_with(fitted.trim_end_matches('\u{2026}')));
         let fitted_layout = ellipsized_title_layout(&font, title, &full, 15.0, 80.0, 0.0);
         assert!(fitted_layout.width <= 80.0, "{}", fitted_layout.width);
-        // Maximality: the next title char would not have fitted.
+
         let prefix_chars = fitted.chars().count() - 1;
         let next_advance = full.glyphs[prefix_chars].0.advance_width;
         assert!(
@@ -3360,18 +3117,15 @@ mod tests {
             fitted_layout.width
         );
 
-        // Tiny widths: ellipsis alone if it fits, else empty.
         let tiny = ellipsized_title(&font, title, &full, 15.0, 4.0);
         assert_eq!(tiny, "");
         assert_eq!(ellipsized_title_layout(&font, title, &full, 15.0, 4.0, 0.0).width, 0.0);
 
-        // Unicode: combining marks are never orphaned at the cut.
         let accented = "e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}";
         let accented_full = cached_layout(&font, accented, 15.0);
         let fitted_accented = ellipsized_title(&font, accented, &accented_full, 15.0, 30.0);
         assert!(fitted_accented.ends_with("\u{301}\u{2026}"), "{fitted_accented:?}");
 
-        // Larger size (the scale direction widths move in) cuts earlier.
         let big_full = cached_layout(&font, title, 30.0);
         let fitted_big = ellipsized_title(&font, title, &big_full, 30.0, 80.0);
         assert!(
@@ -3392,7 +3146,7 @@ mod tests {
             [10.0; 4],
             [1.0, 0.0, 0.0, 1.0],
         );
-        // The corner is transparent and the middle opaque.
+
         assert_eq!(pixels[3], 0);
         let middle = (10 * 40 + 20) * 4;
         assert_eq!(pixels[middle + 3], 255);
@@ -3404,8 +3158,6 @@ mod tests {
         );
     }
 
-    /// Brute-force per-pixel distance-AA reference the span fast paths
-    /// must reproduce byte-for-byte.
     fn reference_fill(
         pixels: &mut [u8],
         stride: usize,
@@ -3469,7 +3221,7 @@ mod tests {
 
     #[test]
     fn span_fill_and_stroke_match_per_pixel_reference() {
-        // (buffer w,h, bounds, shape w,h, radii)
+
         let fill_cases: [(usize, usize, (i32, i32, i32, i32), f32, f32, [f32; 4]); 8] = [
             (60, 40, (0, 0, 40, 20), 40.0, 20.0, [10.0; 4]),
             (60, 40, (5, 7, 45, 27), 40.0, 20.0, [10.0; 4]),
@@ -3486,8 +3238,7 @@ mod tests {
                 let mut got = vec![0u8; stride * bh];
                 let mut want = vec![0u8; stride * bh];
                 if preset {
-                    // Non-zero destination exercises blend-over-existing
-                    // on the fully-covered fast path.
+
                     for (i, b) in got.iter_mut().enumerate() {
                         *b = ((i * 37 + 11) % 251) as u8;
                     }
@@ -3678,7 +3429,6 @@ mod traffic_light_tests {
     use super::*;
     use glint::titlebar::{contrast_ratio, relative_luminance};
 
-    /// Ink bounds and coverage-count of a rendered glyph on transparency.
     fn glyph_ink(
         pixels: &[u8],
         stride: usize,
@@ -3728,7 +3478,7 @@ mod traffic_light_tests {
 
     #[test]
     fn traffic_glyphs_exist_in_both_bundled_faces() {
-        // Maximize is mango's `expand_content`, not `fullscreen`.
+
         assert_eq!(traffic_glyph_code(MAXIMIZE), '\u{f830}');
         for index in [CLOSE, MINIMIZE, MAXIMIZE] {
             let code = traffic_glyph_code(index);
@@ -3752,7 +3502,7 @@ mod traffic_light_tests {
         for index in [CLOSE, MINIMIZE, MAXIMIZE] {
             let mut centres = Vec::new();
             for (filled, bold) in [(false, false), (true, true)] {
-                // Fractional centre exercises subpixel placement.
+
                 let pixels = render_traffic_glyph(index, filled, bold, 32.3, 31.7);
                 let (cx, cy, _, _, _) = glyph_ink(&pixels, 64 * 4, 64, 64);
                 assert!(
@@ -3765,8 +3515,7 @@ mod traffic_light_tests {
                 );
                 centres.push((cx, cy));
             }
-            // Same centre and (nearly) same nominal size across states:
-            // hover emboldens, it must not jump.
+
             assert!(
                 (centres[0].0 - centres[1].0).abs() <= 1.0
                     && (centres[0].1 - centres[1].1).abs() <= 1.0,
@@ -3801,15 +3550,15 @@ mod traffic_light_tests {
     #[test]
     fn glyph_contrast_color_reads_on_user_and_default_fills() {
         let bar_bg = [0.13, 0.13, 0.13, 1.0];
-        // Migrated/user fills: one sage for all, plus matugen's trio.
+
         let mut fills: Vec<[f32; 4]> = vec![
-            [0.741, 0.792, 0.725, 1.0], // #bdcab9
-            [1.0, 0.706, 0.671, 1.0],   // matugen error
-            [0.631, 0.808, 0.843, 1.0], // matugen tertiary
-            [0.722, 0.8, 0.714, 1.0],   // matugen secondary
-            [0.05, 0.1, 0.3, 1.0],      // a genuinely dark fill
+            [0.741, 0.792, 0.725, 1.0],
+            [1.0, 0.706, 0.671, 1.0],
+            [0.631, 0.808, 0.843, 1.0],
+            [0.722, 0.8, 0.714, 1.0],
+            [0.05, 0.1, 0.3, 1.0],
         ];
-        // Shipped defaults (red/yellow/green).
+
         fills.extend(Style::default().buttons.iter().map(|b| b.background_color));
         for fill in fills {
             let glyph = glyph_contrast_color(fill, bar_bg, 1.0);
@@ -3819,7 +3568,7 @@ mod traffic_light_tests {
                 "fill {fill:?} glyph {glyph:?} ratio {ratio:.2}"
             );
         }
-        // Pastel and default fills take the dark ink; a dark fill the light.
+
         let pastel = glyph_contrast_color([0.741, 0.792, 0.725, 1.0], bar_bg, 1.0);
         assert!(relative_luminance([pastel[0], pastel[1], pastel[2]]) < 0.05);
         let dark_fill = glyph_contrast_color([0.05, 0.1, 0.3, 1.0], bar_bg, 1.0);
@@ -3899,9 +3648,7 @@ mod traffic_light_tests {
         };
         let tile = px(4, 4);
         let glyph = px(8, 8);
-        // Dock model: source alpha (opaque tile) and internal
-        // contrast survive the tint — the dark tile stays an opaque
-        // dark shade, the light glyph a bright accent shade.
+
         assert_eq!(tile[3], 255, "dark tile must stay opaque: {tile:?}");
         assert_eq!(glyph[3], 255, "accent glyph must be opaque: {glyph:?}");
         assert!(
@@ -3955,11 +3702,7 @@ mod traffic_light_tests {
 
     #[test]
     fn monochrome_margined_tile_keeps_detail_and_transparent_margin() {
-        // Regression for the flattened titlebar icon: a light tile
-        // with a transparent margin and dark internal arcs was
-        // classified symbolic (sparse ring) and filled solid accent.
-        // It must classify full-bleed: margin transparent, tile
-        // opaque, arcs darker than the tile.
+
         let mut rgba = vec![0u8; 16 * 16 * 4];
         for y in 2..14 {
             for x in 2..14 {
@@ -3983,14 +3726,10 @@ mod traffic_light_tests {
             let i = (y * 40 + x) * 4;
             [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
         };
-        // (4, 8) is inside the bar (CSS-fitted 13px radius on a 16px
-        // bar) and inside the icon's transparent source margin, two
-        // pixels clear of the tile edge so bilinear sampling cannot
-        // leak tile ink into it.
+
         let margin = px(4, 8);
         let bg = px(35, 4);
-        // Bilinear edge sampling may leak a couple of alpha LSBs from
-        // the tile; the margin must otherwise match the bare bar.
+
         assert!(
             margin[..3] == bg[..3] && margin[3] < bg[3] + 8,
             "transparent margin filled: margin {margin:?} bg {bg:?}"
@@ -4031,10 +3770,7 @@ mod traffic_light_tests {
 
     #[test]
     fn long_title_ink_reaches_clip_edge_with_ellipsis() {
-        // 90px bar, icon at left: title area is 20..70 (centered
-        // symmetric reserve). A long title must ellipsize and fill
-        // the area to the clip edge; a short title stays centred
-        // well inside it.
+
         let style = icon_test_style();
         let rightmost_ink = |title: &str| {
             let mut bar = Bar::new();
@@ -4071,26 +3807,23 @@ mod traffic_light_tests {
         bar.update(&style, 400, "title", "app", true, 1, false);
         assert_eq!(bar.width, 400);
 
-        // Small width-only change while frozen: hysteresis swallows it.
         bar.update(&style, 408, "title", "app", true, 1, true);
         assert_eq!(
             bar.width, 400,
             "small width-only frozen update should be swallowed"
         );
 
-        // A large width jump rebuilds even while frozen (realtime width).
         bar.update(&style, 500, "title", "app", true, 1, true);
         assert_eq!(
             bar.width, 500,
             "large width jump should rebuild even frozen"
         );
 
-        // A hover change in the same situation must rasterize now.
         bar.hover = Some(CLOSE);
         bar.update(&style, 500, "title", "app", true, 1, true);
         assert_eq!(bar.cached_hover, Some(CLOSE));
         assert_eq!(bar.width, 500, "hover change was swallowed by hysteresis");
-        // Settle the hover transition, then re-raster at full weight.
+
         bar.hover_trans[CLOSE] = (
             0.0,
             1.0,
@@ -4099,8 +3832,6 @@ mod traffic_light_tests {
         bar.update(&style, 500, "title", "app", true, 1, true);
         let hovered_pixels = read_bar_pixels(&mut bar);
 
-        // Clearing hover at the same width repaints too, and only the
-        // hovered button's pixels change.
         bar.hover = None;
         bar.update(&style, 500, "title", "app", true, 1, true);
         bar.hover_trans[CLOSE] = (
@@ -4147,7 +3878,6 @@ mod traffic_light_tests {
         assert_eq!(sorted, [0, 1, 2]);
         assert_eq!(style.traffic_order[0], 2);
 
-        // Bar::update also stays safe even when sanitize() was skipped.
         let mut raw = Style::default();
         raw.traffic_order = [1, 42, 0];
         let mut bar = Bar::new();
@@ -4201,7 +3931,6 @@ mod traffic_light_tests {
         bar.update(&style, 400, "title", "app", true, 1, false);
         let hidden = read_bar_pixels(&mut bar);
 
-        // Hover close -> cluster reveals all three glyphs once settled.
         bar.hover = Some(CLOSE);
         bar.update(&style, 400, "title", "app", true, 1, false);
         let past = std::time::Instant::now() - std::time::Duration::from_millis(400);
@@ -4229,7 +3958,6 @@ mod traffic_light_tests {
             );
         }
 
-        // Switching to minimize keeps cluster_trans settled at 1.0.
         bar.hover = Some(MINIMIZE);
         bar.update(&style, 400, "title", "app", true, 1, false);
         assert_eq!(bar.cluster_trans.1, 1.0);
@@ -4244,8 +3972,7 @@ mod traffic_light_tests {
         bar.update(&style, 400, "title", "app", true, 1, false);
         bar.hover = Some(CLOSE);
         bar.update(&style, 400, "title", "app", true, 1, false);
-        // Simulate a frame hitch past the full animation duration before
-        // the final settled frame was rasterized.
+
         let past = std::time::Instant::now() - std::time::Duration::from_millis(500);
         bar.hover_trans[CLOSE] = (0.0, 1.0, past);
         bar.cluster_trans = (0.0, 1.0, past);
@@ -4280,10 +4007,7 @@ mod traffic_light_tests {
 
     #[test]
     fn shadow_is_exterior_only_with_band_spans() {
-        // Regression guard for the band-limited shadow loop: no shadow
-        // may leak into the bar interior (it showed through the
-        // translucent background as a centre gradient), while the
-        // exterior band just outside the edge still paints.
+
         let style = Style::default();
         assert!(style.shadow);
         let mut bar = Bar::new();
@@ -4295,8 +4019,7 @@ mod traffic_light_tests {
             let i = (y as usize * tex_w + x as usize) * 4;
             pixels[i..i + 4].try_into().unwrap()
         };
-        // Bar interior (centre and just inside the top edge): pure
-        // background alpha, untouched by shadow.
+
         let bg_alpha = (style.background[3] * style.opacity * 255.0).round() as u8;
         assert_eq!(px(pad + 200, pad + 19)[3], bg_alpha, "bar centre shadowed");
         assert_eq!(
@@ -4304,20 +4027,16 @@ mod traffic_light_tests {
             bg_alpha,
             "top-edge interior shadowed"
         );
-        // Just outside the top edge: shadow present.
+
         let above = px(pad + 200, pad - 1);
         assert!(above[3] > 0 && above[3] < bg_alpha, "above-edge {above:?}");
-        // Far corner of the padded texture: fully transparent.
+
         assert_eq!(px(0, 0), [0, 0, 0, 0]);
     }
 
     #[test]
     fn attached_bar_shadow_never_paints_over_content() {
-        // Regression guard for the funky attached-bar band: the
-        // texture is symmetric (height + 2*pad, the size every draw
-        // site computes) and an attached bar's shadow is clipped to
-        // outside the content rect, so nothing paints below the bar
-        // or into its rounded bottom corners over the window surface.
+
         for bottom_radius in [0, 4] {
             let mut style = Style::default();
             style.attached = true;
@@ -4336,20 +4055,17 @@ mod traffic_light_tests {
                 let i = (y as usize * tex_w + x as usize) * 4;
                 pixels[i..i + 4].try_into().unwrap()
             };
-            // Below-bar rows (over window content when attached): clear.
+
             for y in pad + style.height..pad + style.height + pad {
                 assert_eq!(px(pad + 200, y), [0, 0, 0, 0], "below bar y={y}");
                 assert_eq!(px(pad + 2, y), [0, 0, 0, 0], "below bar corner y={y}");
             }
-            // Bottom corner notch inside the content rect (rounded
-            // bottom only): no shadow paint; the 1px outline's AA
-            // tail there stays faint.
+
             if bottom_radius > 0 {
                 let notch = px(pad, pad + style.height - 1);
                 assert!(notch[3] < 32, "corner notch shadowed {notch:?}");
             }
-            // Above the bar the exterior shadow still paints, softened
-            // at the edge (no hard max-alpha rim).
+
             let above = px(pad + 200, pad - 1);
             assert!(above[3] > 0, "above-edge shadow missing {above:?}");
             assert!(
@@ -4357,7 +4073,7 @@ mod traffic_light_tests {
                 "above-edge rim too hard {above:?}"
             );
         }
-        // Detached bars keep their full exterior shadow, below included.
+
         let mut style = Style::default();
         style.attached = false;
         let mut bar = Bar::new();
@@ -4375,12 +4091,10 @@ mod traffic_light_tests {
         let style = Style::default();
         let mut bar = Bar::new();
         bar.update(&style, 400, "title", "app", true, 1, false);
-        // Small resize while frozen: stretched, not re-rasterized.
+
         bar.update(&style, 408, "title", "app", true, 1, true);
         assert_eq!(bar.width, 400);
-        // Resize release forces the deferred raster; it must land on
-        // the very next update, not be swallowed by the hysteresis
-        // (`!stable` with `stale_frames < 4`).
+
         bar.force_raster();
         bar.update(&style, 500, "title", "app", true, 1, false);
         assert_eq!(bar.width, 500);
@@ -4529,9 +4243,9 @@ mod bench_tests {
         let mut bar = Bar::new();
         bar.update_scaled(&style, 400, "Title", "app", true, 1, false, 1.25);
         let logical = bar.texture_size();
-        // Raster is 1.25x: wider than the logical bar plus pads.
+
         assert!(logical.w > 400, "texture {logical:?} should supersample");
-        // Reported geometry stays logical for hit-testing/layout.
+
         assert_eq!(bar.raster_width(), 400);
         assert_eq!(bar.width, 400);
         assert_eq!(bar.height, style.height);
@@ -4541,7 +4255,7 @@ mod bench_tests {
                 "hit rect {hit:?} escaped the logical bar"
             );
         }
-        // Scale 1.0 path is unchanged.
+
         let mut plain = Bar::new();
         plain.update(&style, 400, "Title", "app", true, 1, false);
         assert!(plain.texture_size().w < logical.w);
@@ -4549,12 +4263,7 @@ mod bench_tests {
 
     #[test]
     fn bar_radius_above_half_height_keeps_css_arc() {
-        // Regression: a 22px top radius on a 35px bar (4px junction)
-        // used to clamp to 17.5px in the raster while border/shadow
-        // consumers kept 22px, drawing a second offset outline at
-        // the top corners. The raster must now follow the full CSS
-        // arc: top row inset ~17px, smooth monotone approach to the
-        // straight left edge, square bottom-left corner.
+
         let (w, h) = (220usize, 35usize);
         let stride = w * 4;
         for r in [22.0f32, 30.0] {
@@ -4581,8 +4290,7 @@ mod bench_tests {
                 "r={r}: top row leftmost {} should follow the unclamped arc",
                 leftmost[0]
             );
-            // Top arc: monotone approach to the straight edge. The
-            // last 4px are the small bottom arc, allowed to inset.
+
             for (y, pair) in leftmost.windows(2).enumerate() {
                 let ok = if y + 1 < h - 4 {
                     pair[1] <= pair[0] && pair[0] - pair[1] <= 5

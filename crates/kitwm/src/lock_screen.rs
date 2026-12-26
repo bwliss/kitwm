@@ -1,10 +1,4 @@
 //! Session lock rendering and the emergency password screen.
-//!
-//! Lock screens are ordinary `ext-session-lock` clients owned by the shell.
-//! If that client disappears while the session is locked, Kit keeps the screen
-//! covered and shows a compositor-drawn password prompt instead of silently
-//! unlocking. Authentication happens through PAM; the compositor never stores
-//! the password beyond the request.
 
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -21,23 +15,19 @@ use smithay::wayland::session_lock::LockSurface;
 use crate::titlebar::{draw_text, fill_rounded, layout_text, load_font, stroke_rounded};
 use glint::auth_field::{bead_dot_diameter, bead_slot_width, LockBead, LockField};
 
-/// One lock surface and the output it covers.
 pub struct LockEntry {
-    /// The protocol surface.
+
     pub surface: LockSurface,
-    /// Output it was created for.
+
     pub output: Output,
 }
 
-/// Bead timing (ms): shapes hold this long before melting to circles.
 pub const BEAD_HOLD_MS: f32 = 1000.0;
-/// Melt duration shape -> circle.
+
 pub const BEAD_MELT_MS: f32 = 450.0;
-/// Entrance duration for the whole card.
+
 pub const ENTER_MS: f32 = 450.0;
 
-/// Pure bead curve at `age_ms` (after lag): (pop 0..~1.1, melt 0..1,
-/// twist ease 0..1).
 pub fn bead_curve(age_ms: f32) -> (f32, f32, f32) {
     let pop_u = (age_ms / 220.0).clamp(0.0, 1.0);
     let c1 = 1.70158f32;
@@ -50,23 +40,20 @@ pub fn bead_curve(age_ms: f32) -> (f32, f32, f32) {
     (pop.max(0.0), melt, twist)
 }
 
-/// Card height for a wrapped body of `lines` lines (error line reserved).
 pub fn card_height_for(lines: usize) -> i32 {
     (PADDING * 2 + HEADER_HEIGHT + lines as i32 * LINE_HEIGHT + 18 + INPUT_HEIGHT + 26 + 26)
         .max(220)
 }
 
-/// Compositor-drawn fallback shown when the lock client dies.
 pub struct FallbackLock {
     buffer: MemoryRenderBuffer,
     rect: Rectangle<i32, Logical>,
     texture_size: Size<i32, Buffer>,
-    /// Shared password field state/editing (libglint `auth_field`):
-    /// typed password (never rendered in clear) plus its echo beads.
+
     pub field: LockField,
-    /// Human-readable authentication error.
+
     pub error: Option<String>,
-    /// A PAM request is in flight.
+
     pub checking: bool,
     palette: crate::ui::Palette,
     born: Instant,
@@ -86,7 +73,7 @@ const LINE_HEIGHT: i32 = 22;
 const INPUT_HEIGHT: i32 = 60;
 
 impl FallbackLock {
-    /// Builds the prompt centered on an output.
+
     #[must_use]
     pub fn new(output: Size<i32, Logical>, palette: crate::ui::Palette) -> Self {
         let width = CARD_WIDTH.min(output.w.saturating_sub(32)).max(360);
@@ -123,7 +110,6 @@ impl FallbackLock {
         }
     }
 
-    /// Updates the role palette after a live configuration reload.
     pub fn set_palette(&mut self, palette: crate::ui::Palette) {
         if self.palette != palette {
             self.palette = palette;
@@ -165,22 +151,18 @@ impl FallbackLock {
         );
     }
 
-    /// Adds one printable character (and its bead).
     pub fn push(&mut self, character: char) {
         if self.field.insert_char(character) {
             self.rebuild();
         }
     }
 
-    /// Removes the last character; its bead dies in place.
     pub fn backspace(&mut self) {
         if self.field.backspace() {
             self.rebuild();
         }
     }
 
-    /// Clears the typed password after a failed attempt (beads die
-    /// via the next bead sync in `rebuild_at`).
     pub fn clear(&mut self) {
         if !self.field.is_empty() {
             self.field.clear();
@@ -188,7 +170,6 @@ impl FallbackLock {
         }
     }
 
-    /// Shows an authentication error (starts the shake).
     pub fn set_error(&mut self, error: Option<String>) {
         self.error_at = error.as_ref().map(|_| Instant::now());
         self.error = error;
@@ -196,7 +177,6 @@ impl FallbackLock {
         self.rebuild();
     }
 
-    /// Marks the PAM request as in flight.
     pub fn set_checking(&mut self) {
         self.checking = true;
         self.error = None;
@@ -204,7 +184,6 @@ impl FallbackLock {
         self.rebuild();
     }
 
-    /// Horizontal shake offset (px) after an error, decaying over 400ms.
     pub fn shake_offset(&self, now: Instant) -> i32 {
         let Some(at) = self.error_at else { return 0 };
         let t = now.duration_since(at).as_secs_f32() / 0.4;
@@ -214,20 +193,14 @@ impl FallbackLock {
         ((t * std::f32::consts::TAU * 1.5).sin() * (1.0 - t) * 8.0).round() as i32
     }
 
-    /// Rect x including the shake offset (the rect itself is repositioned
-    /// by the caller each frame).
     pub fn shaken_x(&self, now: Instant) -> i32 {
         self.base_x + self.shake_offset(now)
     }
 
-    /// Repositions the card rect for the current shake offset.
     pub fn apply_shake(&mut self, now: Instant) {
         self.rect.loc.x = self.shaken_x(now);
     }
 
-    /// True when a repaint is needed for time-based animation: entrance,
-    /// bead pop/melt windows, dying beads, shake, caret blink phase
-    /// change, or the checking spinner.
     pub fn needs_repaint(&self, now: Instant) -> bool {
         let elapsed = now.duration_since(self.born);
         if elapsed < Duration::from_millis(650) {
@@ -286,8 +259,6 @@ fn wrap(text: &str, font: Option<&Font>, max_width: i32, size: f32) -> Vec<Strin
     lines
 }
 
-
-/// Maps a shared-widget bead shape onto Kit's polar bead kinds.
 fn bead_shape_kind(shape: glint::shapes::MaterialShape) -> u8 {
     use glint::shapes::MaterialShape as M;
     match shape {
@@ -355,8 +326,6 @@ fn paint(
         ],
     );
 
-    // Badge: slow spin settling over the first two seconds, continuous
-    // spin while checking, gentle pulse while checking.
     let spin = if checking {
         elapsed.as_secs_f32() * 0.8
     } else {
@@ -422,8 +391,7 @@ fn paint(
     );
 
     let mut y = PADDING + HEADER_HEIGHT + yo;
-    // On short outputs the card height is clamped to the screen; never
-    // let the body push the field off the bottom of the buffer.
+
     let fixed = PADDING * 2 + HEADER_HEIGHT + 18 + INPUT_HEIGHT + 26 + 26;
     let max_lines = (((height - fixed) / LINE_HEIGHT).max(1)) as usize;
     for line in wrap(BODY, Some(font), width - PADDING * 2, FONT_SIZE)
@@ -470,7 +438,7 @@ fn paint(
             0.9,
         ]
     };
-    // Draw the ring as a filled outer pill with an inset filled inner pill.
+
     fill_rounded(
         &mut pixels,
         stride,
@@ -497,8 +465,6 @@ fn paint(
         field_fill,
     );
 
-    // Password beads: dealt shapes hold ~1s, then melt to dots while the
-    // colour fades accent -> on-surface. Caret blinks at 530ms.
     let empty = input.is_empty();
     if checking {
         let layout = layout_text(font, "Checking...", 17.0);
@@ -673,7 +639,6 @@ fn wait(
 ) {
 }
 
-/// Draws the active lock screen: black background, lock surfaces, fallback.
 pub fn draw(
     renderer: &mut NativeRenderer,
     target: &mut VulkanTexture,
@@ -769,7 +734,6 @@ pub fn draw(
     Ok(())
 }
 
-/// Receives a PAM result from the authentication worker.
 pub type AuthResult = Receiver<Result<(), String>>;
 
 #[cfg(test)]
@@ -821,21 +785,20 @@ mod tests {
         let (pop0, melt0, _) = bead_curve(0.0);
         assert_eq!(pop0, 0.0);
         assert_eq!(melt0, 0.0);
-        // Still the dealt shape just before the 1s hold expires.
+
         assert_eq!(bead_curve(BEAD_HOLD_MS - 1.0).1, 0.0);
-        // Halfway through the melt, half morphed.
+
         let mid = bead_curve(BEAD_HOLD_MS + BEAD_MELT_MS * 0.5).1;
         assert!((mid - 0.5).abs() < 1e-6, "melt {mid}");
         assert_eq!(bead_curve(BEAD_HOLD_MS + BEAD_MELT_MS + 1.0).1, 1.0);
-        // Twist settles by 900ms.
+
         assert!((bead_curve(900.0).2 - 1.0).abs() < 1e-6);
     }
 
     #[test]
     fn card_height_grows_with_wrapped_lines() {
         assert!(card_height_for(6) > card_height_for(2));
-        // Small output: the fitted card still holds header + body +
-        // field + error line without the field falling off the bottom.
+
         let lock = FallbackLock::new(
             Size::from((420, 300)),
             crate::ui::Palette::default(),

@@ -1,8 +1,4 @@
 //! XDG decoration policy.
-//!
-//! Kit draws its own titlebars (like mango), so it advertises server-side
-//! decorations. Until the titlebar renderer lands, clients that honour this
-//! simply have no client-side titlebar, which is the intended final layout.
 
 use smithay::{
     reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
@@ -39,8 +35,7 @@ impl XdgToplevelIconHandler for Kitwm {
         });
         let surface_id = wl_surface.id();
         self.protocol_icons.insert(surface_id.clone(), buffers);
-        // Invalidate any cached titlebar icon for this surface so
-        // the next refresh decodes the protocol icon.
+
         for view in &mut self.views {
             for client in &mut view.clients {
                 use smithay::wayland::seat::WaylandFocus as _;
@@ -57,8 +52,6 @@ impl XdgToplevelIconHandler for Kitwm {
     }
 }
 
-/// Apps that break under client-side decorations (drag regions,
-/// input) and always get server-side decorations.
 fn ssd_forced_list(hay: &str) -> bool {
     [
         "electron",
@@ -76,7 +69,7 @@ fn ssd_forced_list(hay: &str) -> bool {
         "figma",
         "zed",
         "dev.zed",
-        // Apps whose own headerbar/title strip must not double a Kit bar.
+
         "ghostty",
         "firefox",
         "librewolf",
@@ -92,8 +85,6 @@ fn ssd_forced_list(hay: &str) -> bool {
     .any(|needle| hay.contains(needle))
 }
 
-/// App ids that must always negotiate server-side decorations,
-/// independent of the window title (Zen/Firefox change titles).
 fn ssd_forced_app(app_id: &str) -> bool {
     matches!(
         app_id.to_ascii_lowercase().as_str(),
@@ -107,12 +98,6 @@ fn ssd_forced_app(app_id: &str) -> bool {
     )
 }
 
-/// GTK4-family apps: forced to server-side decorations while
-/// titlebars are enabled, so Kit's bar is the only titlebar and
-/// GTK draws square-topped content (no CSD headerbar, no baked-in
-/// rounded top corners at the bar/content junction). The
-/// compositor-side equivalent of the kit-gtk-nocsd preload shim;
-/// toggling titlebars re-negotiates live for running apps.
 fn is_gtk_app(app_id: &str) -> bool {
     let app_id = app_id.to_ascii_lowercase();
     app_id.contains("gtk")
@@ -168,17 +153,11 @@ impl XdgDecorationHandler for Kitwm {
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: Mode) {
-        // Remember the client's own preference so live titlebar
-        // toggles can restore it when forcing turns off.
+
         let surface_id = toplevel.wl_surface().id();
         self.decoration_requested
             .insert(surface_id.clone(), mode != Mode::ClientSide);
-        // Honor the client generally (a client that draws its own
-        // decorations must not get a second compositor titlebar), but
-        // force server-side for Electron/Chromium-family apps (their
-        // CSD drag regions and input break under Kit) and for
-        // GTK4-family apps while titlebars are enabled (Kit's bar
-        // replaces their headerbar; square content tops).
+
         let force_ssd = self
             .space
             .elements()
@@ -222,10 +201,7 @@ impl XdgDecorationHandler for Kitwm {
     }
 
     fn decoration_destroyed(&mut self, toplevel: ToplevelSurface) {
-        // Keep the last decision: clients destroy/recreate the
-        // decoration object during their lifetime, and forgetting
-        // the preference here hid compositor titlebars on reload.
-        // Pruned to live surfaces in refresh_decoration_modes.
+
         let wants = toplevel.with_pending_state(|state| state.decoration_mode)
             != Some(Mode::ClientSide);
         self.decoration_requested
@@ -240,10 +216,7 @@ impl XdgDecorationHandler for Kitwm {
 }
 
 impl Kitwm {
-    /// Shows or hides the compositor titlebar for a toplevel.
-    ///
-    /// An explicit `titlebar` rule wins over the client's decoration mode so
-    /// users can force one or the other.
+
     pub fn set_compositor_titlebar(&mut self, toplevel: &ToplevelSurface, visible: bool) {
         let Some(window) = self
             .space
@@ -258,8 +231,7 @@ impl Kitwm {
             .settings
             .rule_for(&app_id, &title)
             .and_then(|rule| rule.titlebar);
-        // Frameless fixed-buffer apps keep their own client-side chrome
-        // (and top drag strip); never force a compositor titlebar on them.
+
         let visible = if crate::state::uses_buffer_content_size(&app_id) {
             false
         } else {
@@ -284,11 +256,6 @@ impl Kitwm {
         }
     }
 
-    /// True when the surface's client is linked against GTK: the
-    /// no-CSD shim hides headerbars in every GTK app we spawn, so
-    /// such clients must negotiate server decorations or they end
-    /// up with no titlebar at all (app-id heuristics miss apps
-    /// like com.pocoguy.Muse).
     fn is_gtk_surface(&self, surface: &WlSurface) -> bool {
         let Some(pid) = surface
             .client()
@@ -310,9 +277,6 @@ impl Kitwm {
             || maps.contains("libgdk-3")
     }
 
-    /// The decoration decision for a window: the forced lists win,
-    /// then the client's last requested mode (default server-side).
-    /// Single source of truth for refresh and reload recompute.
     pub fn desired_server_decoration(&self, window: &smithay::desktop::Window) -> bool {
         let (title, app_id) = crate::state::window_title(window);
         let hay = format!("{app_id} {title}").to_ascii_lowercase();
@@ -333,10 +297,6 @@ impl Kitwm {
         forced || client_wants
     }
 
-    /// Re-applies decoration decisions to every toplevel (called on
-    /// config apply): GTK apps follow the titlebar enable switch
-    /// live, without restarting. Sends a configure only when the
-    /// decoration mode actually changes.
     pub fn refresh_decoration_modes(&mut self) {
         let windows: Vec<smithay::desktop::Window> =
             self.space.elements().cloned().collect();
@@ -369,7 +329,6 @@ impl Kitwm {
         }
     }
 
-    /// Returns the decoration global state.
     #[must_use]
     pub const fn decoration_state(&self) -> &XdgDecorationState {
         &self.xdg_decoration_state

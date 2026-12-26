@@ -1,11 +1,4 @@
 //! Screenshot / screencast capture.
-//!
-//! `ext-image-copy-capture-v1` (Smithay-driven) plus a hand-rolled
-//! `wlr-screencopy-unstable-v1` global for clients that only speak that
-//! (grim, wf-recorder, xdg-desktop-portal-wlr). Capture requests never block
-//! the compositor: frames are queued and fulfilled from the live target
-//! texture at the end of the current render — the last presented frame,
-//! never a torn mix.
 
 use smithay::{
     output::{Output, WeakOutput},
@@ -25,31 +18,27 @@ use smithay::{
 
 use crate::Kitwm;
 
-/// A queued ext-image-copy-capture frame, fulfilled after the next render.
 pub struct PendingCapture {
     pub frame: Frame,
     pub output: Output,
-    /// Presents deferred because the batched dmabuf capture frame was
-    /// busy; capped in `fulfill_captures` so a wedged GPU queue fails
-    /// the frame instead of stalling the client forever.
+
     pub attempts: u8,
 }
 
-/// Resolves the output a capture source refers to.
 pub(crate) fn output_for_source(state: &Kitwm, source: &ImageCaptureSource) -> Option<Output> {
     if let Some(weak) = source.user_data().get::<WeakOutput>() {
         if let Some(output) = weak.upgrade() {
             return Some(output);
         }
     }
-    // Toplevel sources: match by foreign handle identifier.
+
     if let Some(handle) = source
         .user_data()
         .get::<smithay::wayland::foreign_toplevel_list::ForeignToplevelHandle>()
     {
         let identifier = handle.identifier();
         let _ = identifier;
-        // Handles are stored on clients; fall through to the first output.
+
     }
     state.space.outputs().next().cloned()
 }
@@ -65,14 +54,7 @@ pub(crate) fn constraints_for(
             smithay::reexports::wayland_server::protocol::wl_shm::Format::Argb8888,
             smithay::reexports::wayland_server::protocol::wl_shm::Format::Xrgb8888,
         ],
-        // Portal backends (xdg-desktop-portal-wlr / -hyprland) allocate
-        // dmabuf buffers for PipeWire screencasts whenever the compositor
-        // advertises them, and fail/black-frame the stream when a dmabuf
-        // buffer is attached to a session that only advertised SHM (or
-        // vice versa). Advertise the renderer's real dmabuf
-        // format/modifier pairs (render node + formats are cached in
-        // `Kitwm::capture_dmabuf` once the dmabuf global is created) so
-        // the negotiated buffer type always matches a fulfilled type.
+
         dma: dma.cloned(),
     })
 }
@@ -137,15 +119,10 @@ impl ImageCopyCaptureHandler for Kitwm {
     }
 }
 
-/// Rectangle alias used by wlr-screencopy regions.
 pub type CaptureRegion = Rectangle<i32, BufferCoords>;
 
 #[allow(unused)]
 fn _surface_marker(_: &WlSurface) {}
-
-// ============================================================================
-// wlr-screencopy-unstable-v1 (hand-rolled; Smithay has no state for it)
-// ============================================================================
 
 use std::sync::Mutex;
 
@@ -156,8 +133,6 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::wayland::{Dispatch2, GlobalDispatch2};
 
-/// Global user data for the wlr-screencopy manager (local type so the
-/// Dispatch2 impls satisfy the orphan rule).
 #[derive(Debug)]
 pub struct ScreencopyGlobalData;
 use wayland_protocols_wlr::screencopy::v1::server::{
@@ -165,21 +140,17 @@ use wayland_protocols_wlr::screencopy::v1::server::{
     zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
 };
 
-/// A queued wlr-screencopy copy, fulfilled after the next render.
 pub struct PendingWlrCapture {
     pub frame: ZwlrScreencopyFrameV1,
     pub buffer: WlBuffer,
     pub region: CaptureRegion,
     pub output: Output,
-    /// True for `copy_with_damage` (v2+): a `damage` event must precede
-    /// `ready`. Plain `copy` frames carry no damage event.
+
     pub with_damage: bool,
-    /// Presents deferred because the batched dmabuf capture frame was
-    /// busy; see `PendingCapture::attempts`.
+
     pub attempts: u8,
 }
 
-/// Delegate state for the wlr-screencopy manager global.
 #[derive(Debug)]
 pub struct ScreencopyState {
     global: GlobalId,
@@ -203,7 +174,6 @@ impl ScreencopyState {
     }
 }
 
-/// Per-frame user data for wlr-screencopy frames.
 #[derive(Debug)]
 pub struct WlrFrameData {
     pub output: WeakOutput,
@@ -217,12 +187,10 @@ impl WlrFrameData {
     }
 }
 
-/// Handler trait the Dispatch2 impls delegate to.
 pub trait ScreencopyHandler {
     fn screencopy_state(&mut self) -> &mut ScreencopyState;
     fn request_wlr_copy(&mut self, frame: ZwlrScreencopyFrameV1);
-    /// Whether dmabuf capture is available (drives the v3
-    /// `linux_dmabuf` frame event).
+
     fn screencopy_dmabuf_supported(&mut self) -> bool {
         false
     }
@@ -285,7 +253,7 @@ where
                 );
             }
             zwlr_screencopy_manager_v1::Request::Destroy => {}
-            // Future requests: ignore rather than abort the compositor.
+
             _ => {}
         }
     }
@@ -342,12 +310,7 @@ impl ScreencopyGlobalData {
             region.size.h.max(1) as u32,
             (region.size.w.max(1) * 4) as u32,
         );
-        // v3 additions. The global is advertised at v3, and strict v3
-        // clients (portal-wlr's wlr fallback, wf-recorder) wait for
-        // `buffer_done` before sending `copy`/`copy_with_damage`;
-        // without it they never capture (black PipeWire stream).
-        // Gate on the bound version so v1/v2 clients never receive
-        // events newer than they negotiated.
+
         if frame.version() >= 3 {
             if dmabuf_supported {
                 frame.linux_dmabuf(
@@ -379,15 +342,13 @@ where
                 *self.buffer.lock().unwrap() = Some((buffer, false));
                 state.request_wlr_copy(frame.clone());
             }
-            // Continuous-capture clients (portal-wlr wlr fallback,
-            // wf-recorder) always use this. It must not be treated as
-            // unreachable: that aborted the whole compositor.
+
             zwlr_screencopy_frame_v1::Request::CopyWithDamage { buffer } => {
                 *self.buffer.lock().unwrap() = Some((buffer, true));
                 state.request_wlr_copy(frame.clone());
             }
             zwlr_screencopy_frame_v1::Request::Destroy => {}
-            // Future requests: ignore rather than abort the compositor.
+
             _ => {}
         }
     }

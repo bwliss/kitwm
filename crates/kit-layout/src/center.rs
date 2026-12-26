@@ -1,23 +1,4 @@
 //! Center-master layout (mango's `center_tile`).
-//!
-//! The master column sits in the middle of the usable area, its width taken
-//! from the area between two inner gaps by `master_factor`. Stack clients
-//! alternate between a left and a right column of equal width (the remainder
-//! split in two), following mango's parity rule: stack index `j` goes right
-//! when `(j % 2 == 1) ^ (n % 2 == 0)`, where `n` is the tiled count. Each side
-//! column stacks its clients vertically.
-//!
-//! Mango special cases, in kit's simplified gap model:
-//!
-//! * a single stack client sits in the right column and the left column is
-//!   left empty (mango's `center_when_single_stack` default of 1);
-//! * with no stack clients and more than one master, the master column keeps
-//!   its factored width and is centred, leaving both sides empty;
-//! * with no masters, the stack splits between two equal side columns
-//!   covering the whole width (alternating, first client on the left), or
-//!   takes the whole area when there is only one stack client.
-//!
-//! A single tiled client always fills the whole area.
 
 use crate::stack::{fill, partition_masters};
 use crate::util::{linear_slices, sanitize_non_negative, tiled_area};
@@ -43,8 +24,7 @@ pub(crate) fn arrange(area: Rect, clients: &[ClientSpec], options: &LayoutOption
         if masters.len() == 1 {
             rects[masters[0]] = area;
         } else {
-            // Centred master column: one inner gap is notionally reserved
-            // beside it, as in mango's width computation.
+
             let gap = sanitize_non_negative(gaps.inner_horizontal).min(area.w);
             let master_w = (area.w - gap).max(0.0) * factor;
             let master_rect =
@@ -54,9 +34,6 @@ pub(crate) fn arrange(area: Rect, clients: &[ClientSpec], options: &LayoutOption
         return rects;
     }
 
-    // Three columns: left stack, master, right stack, separated by one
-    // inner gap each. The gap is capped at half the width so the columns
-    // never invert (matching `linear_slices` for three slices).
     let gap = sanitize_non_negative(gaps.inner_horizontal).min(area.w / 2.0);
     let usable = (area.w - 2.0 * gap).max(0.0);
     let master_w = usable * factor;
@@ -90,7 +67,7 @@ pub(crate) fn arrange(area: Rect, clients: &[ClientSpec], options: &LayoutOption
     let mut left: Vec<usize> = Vec::new();
     let mut right: Vec<usize> = Vec::new();
     for (stack_index, &index) in stack.iter().enumerate() {
-        // Mango parity: right when (j is odd) XOR (n is even).
+
         let to_right = (stack_index % 2 == 1) ^ count.is_multiple_of(2);
         if to_right {
             right.push(index);
@@ -103,7 +80,6 @@ pub(crate) fn arrange(area: Rect, clients: &[ClientSpec], options: &LayoutOption
     rects
 }
 
-/// Stack-only degenerate case: two equal columns covering the width.
 fn arrange_no_masters(rects: &mut [Rect], stack: &[usize], area: Rect, gaps: &crate::Gaps) {
     if stack.len() == 1 {
         rects[stack[0]] = area;

@@ -1,11 +1,4 @@
 //! Hyprland extensions Lucid depends on, plus wlr foreign toplevels.
-//!
-//! - `hyprland_focus_grab_v1`: click-outside dismissal for panels/menus.
-//! - `hyprland_toplevel_export_v1`: per-window preview capture (Quickshell's
-//!   `ScreencopyView` toplevel backend), resolved through wlr handles.
-//! - `wlr-foreign-toplevel-management`: handle list QS matches previews by.
-//!
-//! Protocol types are generated from the fork's XMLs in `protocols/`.
 
 use std::sync::{Arc, Mutex};
 
@@ -103,7 +96,6 @@ pub use focus_gen::server::hyprland_focus_grab_v1::HyprlandFocusGrabV1;
 pub use foreign_gen::server::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1;
 pub use foreign_gen::server::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1;
 
-/// Handler trait implemented by the compositor state.
 pub trait HyprlandHandler {
     fn focus_grab_manager_state(&mut self) -> &mut FocusGrabManagerState;
     fn focus_grabs(&mut self) -> &mut Vec<Arc<Mutex<FocusGrabInner>>>;
@@ -129,7 +121,6 @@ pub trait HyprlandHandler {
     fn wlr_foreign_bind(&mut self, manager: ZwlrForeignToplevelManagerV1);
 }
 
-/// Requests arriving on a wlr foreign toplevel handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WlrHandleRequest {
     SetMaximized,
@@ -142,11 +133,6 @@ pub enum WlrHandleRequest {
     Close,
 }
 
-// ============================================================================
-// Focus grab
-// ============================================================================
-
-/// Inner state of one focus grab.
 #[derive(Debug)]
 pub struct FocusGrabInner {
     pub resource: Option<HyprlandFocusGrabV1>,
@@ -167,7 +153,6 @@ impl FocusGrabInner {
         }
     }
 
-    /// Drops refs to dead surfaces; returns true if the grab cleared.
     pub fn prune_dead(&mut self) -> bool {
         self.committed.retain(|s| s.alive());
         if self.committed.is_empty() && self.active {
@@ -194,13 +179,11 @@ impl FocusGrabInner {
     }
 }
 
-/// User data for a focus grab object.
 #[derive(Debug, Clone)]
 pub struct FocusGrabData {
     pub inner: Arc<Mutex<FocusGrabInner>>,
 }
 
-/// Manager delegate state.
 #[derive(Debug)]
 pub struct FocusGrabManagerState {
     global: GlobalId,
@@ -305,11 +288,6 @@ where
     }
 }
 
-// ============================================================================
-// Toplevel export
-// ============================================================================
-
-/// Frame user data for toplevel export.
 #[derive(Debug, Clone)]
 pub struct ExportFrameData {
     pub window: Option<smithay::desktop::Window>,
@@ -318,7 +296,6 @@ pub struct ExportFrameData {
     pub height: i32,
 }
 
-/// Manager delegate state.
 #[derive(Debug)]
 pub struct ExportManagerState {
     global: GlobalId,
@@ -403,7 +380,7 @@ where
                     frame.failed();
                 }
             }
-            // Legacy hyprland-address capture: fork always fails it.
+
             export_gen::server::hyprland_toplevel_export_manager_v1::Request::CaptureToplevel {
                 frame: frame_id,
                 overlay_cursor: _,
@@ -461,11 +438,6 @@ where
     }
 }
 
-// ============================================================================
-// wlr foreign toplevel management
-// ============================================================================
-
-/// Manager delegate state: bound manager resources + the global.
 #[derive(Debug, Default)]
 pub struct WlrForeignState {
     global: Option<GlobalId>,
@@ -496,7 +468,6 @@ impl WlrForeignState {
 #[derive(Debug)]
 pub struct WlrForeignGlobalData;
 
-/// Per-handle user data.
 #[derive(Debug, Clone)]
 pub struct WlrHandleData {
     pub client_id: u64,
@@ -570,7 +541,6 @@ where
     }
 }
 
-/// A queued toplevel-export copy, fulfilled after the next render.
 pub struct PendingExport {
     pub frame: HyprlandToplevelExportFrameV1,
     pub buffer: WlBuffer,

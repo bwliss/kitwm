@@ -1,17 +1,4 @@
 //! Fair layouts (mango's `fair`, `vertical_fair`).
-//!
-//! Tiles of roughly equal area arranged in rows. The column count follows
-//! the area aspect so tiles stay close to square: `ceil(sqrt(n * w / h))`
-//! columns, `ceil(n / cols)` rows. Every row has the same height and the
-//! windows in a row share the full width equally, so a trailing partial
-//! row's windows are wider — the area is always fully covered with no
-//! overlaps. Mango's fair instead groups columns with differing row
-//! counts (and honours stored resize ratios); this is the simplified
-//! equal-rows form, consistent with kit's other parity simplifications.
-//!
-//! The vertical form is the transpose: rows follow the inverse aspect,
-//! clients fill column-major, every column has the same width and the
-//! windows in a column share the full height equally.
 
 use crate::util::{as_f64, ceil_sqrt, linear_slices, tiled_area};
 use crate::{ClientSpec, LayoutOptions, Rect};
@@ -39,7 +26,6 @@ pub(crate) fn arrange(
     rects
 }
 
-/// Row-major fair: equal-height rows, equal width within each row.
 fn arrange_rows(rects: &mut [Rect], area: Rect, gaps: &crate::Gaps) {
     let count = rects.len();
     let cols = columns_for_aspect(count, area.w, area.h).max(1);
@@ -64,11 +50,9 @@ fn arrange_rows(rects: &mut [Rect], area: Rect, gaps: &crate::Gaps) {
     }
 }
 
-/// Column-major transpose of [`arrange_rows`].
 fn arrange_columns(rects: &mut [Rect], area: Rect, gaps: &crate::Gaps) {
     let count = rects.len();
-    // Rows follow the inverse aspect; equivalently, transpose the fair
-    // column count computed on the swapped dimensions.
+
     let rows = columns_for_aspect(count, area.h, area.w).max(1);
     let cols = count.div_ceil(rows).max(1);
     let col_slices = linear_slices(area.w, cols, gaps.inner_horizontal);
@@ -91,8 +75,6 @@ fn arrange_columns(rects: &mut [Rect], area: Rect, gaps: &crate::Gaps) {
     }
 }
 
-/// `ceil(sqrt(n * w / h))` clamped to `1..=n`, falling back to
-/// `ceil(sqrt(n))` for degenerate dimensions.
 fn columns_for_aspect(count: usize, w: f64, h: f64) -> usize {
     if count <= 1 || w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
         return ceil_sqrt(count).clamp(1, count.max(1));

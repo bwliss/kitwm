@@ -1,11 +1,4 @@
-//! Workspace slide transitions, modelled on Hyprland's animation tree.
-//!
-//! When a workspace changes, the outgoing set keeps rendering and moves out
-//! while the incoming set moves in from the opposite edge. Layer surfaces stay
-//! put because only window locations are offset — for fade styles the
-//! outgoing set is replayed from a snapshot, but only within the outgoing
-//! windows' own rects, never full-frame. The extent is the output size
-//! plus `gaps_workspaces`, scaled by the configured percentage.
+//! Workspace slide transitions, modelled on Hyprland's animation.
 
 use std::time::{Duration, Instant};
 
@@ -14,76 +7,56 @@ use glint::vulkan::{NativeRenderer, VulkanTexture};
 use smithay::backend::renderer::{Bind, Frame as _, Renderer as _};
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Size, Transform};
 
-/// One in-flight workspace switch.
 #[derive(Clone, Debug)]
 pub struct Transition {
-    /// Tags of the outgoing workspace.
+
     pub old_tags: u32,
-    /// Tags of the incoming workspace.
+
     pub new_tags: u32,
-    /// Animation start.
+
     pub started: Instant,
-    /// Animation duration.
+
     pub duration: Duration,
-    /// Easing curve (bezier or spring).
+
     pub curve: crate::anim_tree::CurveKind,
-    /// Horizontal or vertical slide.
+
     pub vertical: bool,
-    /// Total travel distance in pixels.
+
     pub extent: f32,
-    /// Negative moves the outgoing workspace left/up.
+
     pub direction: f32,
-    /// Cross-fade opacity (not yet applied to buffers).
+
     pub fade: bool,
-    /// A snapshot of the outgoing scene backs the fade-out.
-    ///
-    /// When set, only the incoming workspace is arranged live; outgoing
-    /// windows exist solely as per-window rects of the snapshot (see
-    /// `old_rects` / `draw_fade`), so layer surfaces (wallpaper, bars)
-    /// are never slid or faded. Distinct from `fade`, which additionally
-    /// drives the incoming windows' alpha in `scene.rs`; a snapshot
-    /// capture failure downgrades both to a plain live slide.
+
     pub fade_snapshot: bool,
-    /// Resting logical rects (window outer box union titlebar pad,
-    /// border and shadow extents) of the outgoing-only windows, taken
-    /// before the switch rearranged them. Empty for live transitions.
+
     pub old_rects: Vec<Rectangle<i32, Logical>>,
-    /// Eased progress frozen at the last `tick_workspace_transition`.
-    ///
-    /// One presented frame must use ONE progress value: `arrange_views`
-    /// samples offsets at frame start while `scene.rs` alpha and
-    /// `draw_fade` sample later in the same frame. With slow frames
-    /// (debug builds, busy blur captures) the live value at draw time
-    /// could already have overshot to 1.0, making the outgoing fade
-    /// alpha 0 in the very frame whose incoming alpha was still
-    /// mid-fade — a hard cut. Freezing at tick keeps offsets and both
-    /// alphas consistent per presented frame.
+
     pub frame_progress: f32,
 }
 
-/// A workspace switch waiting for the old scene to be captured.
 #[derive(Clone, Debug)]
 pub struct PendingSwitch {
-    /// Outgoing tags.
+
     pub old_tags: u32,
-    /// Incoming tags.
+
     pub new_tags: u32,
-    /// Duration in milliseconds.
+
     pub duration: u64,
-    /// Easing curve (bezier or spring).
+
     pub curve: crate::anim_tree::CurveKind,
-    /// Vertical slide.
+
     pub vertical: bool,
-    /// Total travel distance.
+
     pub extent: f32,
-    /// Slide direction.
+
     pub direction: f32,
-    /// Cross-fade the captured scene.
+
     pub fade: bool,
 }
 
 impl PendingSwitch {
-    /// Materializes the transition once the old scene has been captured.
+
     #[must_use]
     pub fn into_transition(self) -> Transition {
         Transition {
@@ -96,7 +69,7 @@ impl PendingSwitch {
             extent: self.extent,
             direction: self.direction,
             fade: self.fade,
-            fade_snapshot: false, // live: outgoing renders live, never a snapshot
+            fade_snapshot: false,
             old_rects: Vec::new(),
             frame_progress: 0.0,
         }
@@ -104,7 +77,7 @@ impl PendingSwitch {
 }
 
 impl Transition {
-    /// Raw elapsed fraction.
+
     #[must_use]
     pub fn time(&self) -> f32 {
         if self.duration.is_zero() {
@@ -113,29 +86,23 @@ impl Transition {
         (self.started.elapsed().as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0)
     }
 
-    /// Eased progress from zero to one, frozen at the last tick.
     #[must_use]
     pub fn progress(&self) -> f32 {
         self.frame_progress
     }
 
-    /// Snapshots the live eased progress for the coming frame.
     pub fn freeze_progress(&mut self) {
         self.frame_progress = self
             .curve
             .eval_progress(self.started.elapsed(), self.duration);
     }
 
-    /// Whether the transition's easing has finished (springs settle
-    /// on their own physics, possibly before/after the nominal
-    /// duration the raw `time()` fraction assumes).
     #[must_use]
     pub fn settled(&self) -> bool {
         self.curve
             .is_settled_at(self.started.elapsed(), self.duration)
     }
 
-    /// Pixel offset for the outgoing workspace.
     #[must_use]
     pub fn old_offset(&self) -> (i32, i32) {
         let distance = self.extent * self.progress() * self.direction;
@@ -146,7 +113,6 @@ impl Transition {
         }
     }
 
-    /// Pixel offset for the incoming workspace.
     #[must_use]
     pub fn new_offset(&self) -> (i32, i32) {
         let distance = -self.extent * (1.0 - self.progress()) * self.direction;
@@ -158,13 +124,9 @@ impl Transition {
     }
 }
 
-/// Evaluates a CSS cubic-bezier with fixed endpoints `(0,0)` and `(1,1)`.
 #[must_use]
 pub fn bezier(curve: [f64; 4], x: f64) -> f64 {
-    // Delegate to the animation tree's Newton/bisection solver:
-    // the old bisection assumed monotonic x(t), which breaks for
-    // curves with control points outside [0, 1] (Hyprland admits
-    // coords in [-1, 2]).
+
     crate::anim_tree::bezier_y(
         [curve[0] as f32, curve[1] as f32, curve[2] as f32, curve[3] as f32],
         x as f32,
@@ -185,16 +147,6 @@ fn union_rect(
     )
 }
 
-/// Resting rects of the windows that exist only on the outgoing
-/// workspace, for compositing the fade snapshot per window.
-///
-/// Called from `begin_workspace_switch` BEFORE the switch rearranges
-/// frames, so `frame` still holds resting geometry. Each rect is the
-/// window's outer box unioned with its titlebar-pad, border and
-/// shadow extents (everything the snapshot capture painted for that
-/// window beyond its content). The returned flag is false when a
-/// visible outgoing-only window had no frame to measure — the caller
-/// then downgrades to a live slide instead of losing that window.
 pub fn outgoing_rects(
     state: &crate::Kitwm,
     old_tags: u32,
@@ -206,9 +158,7 @@ pub fn outgoing_rects(
     let mut rects = Vec::new();
     let mut complete = true;
     for client in &view.clients {
-        // Only windows leaving the screen: global/overlay/special and
-        // multi-tag windows visible on the incoming workspace stay
-        // live and must not be replayed from the snapshot.
+
         if client.global
             || client.overlay
             || client.special.is_some()
@@ -256,16 +206,13 @@ fn phys_point(point: Point<i32, Logical>, scale: f64) -> Point<i32, Physical> {
     point.to_physical_precise_round(scale)
 }
 
-/// Intersects a (source, destination) pair sharing one translation
-/// with both textures' bounds, shifting the other rect equally.
 fn clip_pair(
     source: PhysRect,
     destination: PhysRect,
     source_bounds: PhysRect,
     destination_bounds: PhysRect,
 ) -> Option<(PhysRect, PhysRect)> {
-    // Clip one rect to its bounds and shift/shrink the other by the
-    // same amount (the pair shares one translation); both passes.
+
     fn clip_one(
         rect: PhysRect,
         bounds: PhysRect,
@@ -302,7 +249,6 @@ fn intersect_rect(a: PhysRect, b: PhysRect) -> Option<PhysRect> {
     Some(Rectangle::new((min_x, min_y).into(), (max_x - min_x, max_y - min_y).into()))
 }
 
-/// `rect` minus `cut`, as up to four disjoint pieces.
 fn subtract_rect(rect: PhysRect, cut: PhysRect) -> Vec<PhysRect> {
     let Some(hit) = intersect_rect(rect, cut) else {
         return vec![rect];
@@ -324,16 +270,6 @@ fn subtract_rect(rect: PhysRect, cut: PhysRect) -> Vec<PhysRect> {
     pieces
 }
 
-/// Composites the captured outgoing windows for fade / slide-fade
-/// transitions, one snapshot rect per outgoing window.
-///
-/// The snapshot is a whole-frame capture (nested: the last presented
-/// target; DRM: a re-rendered scene), so it must never be drawn
-/// full-frame: that slides/fades the wallpaper and every layer
-/// surface with the windows. Drawing only the outgoing windows'
-/// rects (partitioned so overlaps blend once) keeps every layer
-/// surface perfectly static while the windows slide/fade over it.
-/// Incoming windows are drawn live by `scene.rs` with progress alpha.
 pub fn draw_fade(
     renderer: &mut NativeRenderer,
     target: &mut VulkanTexture,
@@ -363,8 +299,7 @@ pub fn draw_fade(
         snapshot.height as i32,
     )));
     let target_bounds = Rectangle::<i32, Physical>::from_size(size);
-    // Snapshot rects were taken at resting positions; destinations
-    // ride the outgoing slide offset. All rects share the translation.
+
     let (dx, dy) = transition.old_offset();
     let mut pairs = Vec::with_capacity(transition.old_rects.len());
     for rect in &transition.old_rects {
@@ -399,8 +334,7 @@ pub fn draw_fade(
     if pairs.is_empty() {
         return Ok(());
     }
-    // Partition overlapping destinations, applying each subtraction
-    // to the matching source rect so sampling stays aligned.
+
     let mut placed: Vec<PhysRect> = Vec::new();
     let mut pieces: Vec<(PhysRect, PhysRect)> = Vec::with_capacity(pairs.len());
     for (source, destination) in pairs {
@@ -465,10 +399,6 @@ pub fn draw_fade(
     Ok(())
 }
 
-/// Computes slide direction and style for a workspace change.
-///
-/// Returns `(left, vertical, fade)` where `left` means the outgoing workspace
-/// moves toward negative coordinates (Hyprland's `left` flag).
 #[must_use]
 pub fn style(
     name: &str,
@@ -560,13 +490,12 @@ mod tests {
             old_rects: Vec::new(),
             frame_progress: 0.0,
         };
-        // Before the first tick the frame progress is the initial 0,
-        // however much wall time has passed.
+
         assert_eq!(animation.progress(), 0.0);
         animation.freeze_progress();
         let frozen = animation.progress();
         assert!(frozen > 0.4 && frozen < 0.9, "frozen={frozen}");
-        // And it does not drift until the next tick.
+
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(animation.progress(), frozen);
     }
@@ -583,7 +512,7 @@ mod tests {
                 assert!(intersect_rect(*a, *b).is_none());
             }
         }
-        // Disjoint cut leaves the rect whole; full cover leaves none.
+
         assert_eq!(subtract_rect(rect, Rectangle::new((200, 200).into(), (10, 10).into())).len(), 1);
         assert!(subtract_rect(rect, rect).is_empty());
     }

@@ -1,10 +1,4 @@
 //! Simplified scroller layouts.
-//!
-//! Mango's scroller tracks per-stack proportions. Kit's compositor only needs
-//! the equal-column form: `n` clients share the viewport equally, separated by
-//! inner gaps. `scroller_structs` adds a margin at both ends of the scrolling
-//! axis and `scroller_offset` shifts the whole row. Single-client layouts
-//! ignore `scroller_structs` so smart gaps still produce a full-area window.
 
 use crate::util::{linear_slices, sanitize, sanitize_non_negative, tiled_area};
 use crate::{ClientSpec, LayoutOptions, Rect};
@@ -53,7 +47,6 @@ pub(crate) fn arrange(
     rects
 }
 
-/// Equal slices when no client carries a proportion, weighted otherwise.
 fn weighted_slices(usable: f64, clients: &[ClientSpec], gap: f64) -> Vec<(f64, f64)> {
     let count = clients.len();
     let weights: Vec<f64> = clients

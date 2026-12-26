@@ -1,10 +1,4 @@
 //! Compositor cursor rendering.
-//!
-//! Named cursors come from the XCursor theme selected in the Python
-//! configuration. Clients that publish a cursor surface (GTK, Qt, games) keep
-//! that surface and its hotspot; Kit never replaces a client cursor with its
-//! own arrow. A built-in arrow is only the last-resort fallback when no theme
-//! can be found at all.
 
 use anyhow::Context as _;
 use glint::vulkan::{NativeError, NativeRenderer, VulkanTexture};
@@ -22,7 +16,6 @@ use smithay::{
 
 use crate::Kitwm;
 
-/// Side length of the built-in arrow cursor.
 const ARROW_WIDTH: i32 = 12;
 const ARROW_HEIGHT: i32 = 19;
 
@@ -91,8 +84,6 @@ fn arrow_pixels() -> Vec<u8> {
     pixels
 }
 
-
-
 fn resize_icon(edges: crate::grabs::ResizeSpec) -> CursorIcon {
     match (edges.left, edges.right, edges.top, edges.bottom) {
         (true, _, true, _) => CursorIcon::NwResize,
@@ -107,13 +98,6 @@ fn resize_icon(edges: crate::grabs::ResizeSpec) -> CursorIcon {
     }
 }
 
-/// Compositor-owned chrome cursor selected before client cursor state.
-///
-/// Resize zones and kit-drawn titlebars belong to the window plane, never
-/// to a layer surface covering that window: when `on_layer` is true a
-/// shell surface over a window edge must keep the normal/client cursor
-/// instead of advertising an edge resize (Hyprland gates its border icon
-/// on `m_lastFocusOnLS` too).
 fn chrome_cursor_status(
     on_layer: bool,
     resize_edges: Option<crate::grabs::ResizeSpec>,
@@ -167,20 +151,14 @@ fn resolve_cursor_status(
     {
         return image.clone();
     }
-    // Leaving a window edge must clear the resize cursor immediately.
+
     if matches!(current, CursorImageStatus::Named(icon) if is_resize_cursor_icon(*icon)) {
         return CursorImageStatus::default_named();
     }
     current.clone()
 }
 
-/// Updates the compositor cursor after a pointer move.
-///
-/// Resize zones win over a client cursor while the pointer is on an edge,
-/// unless the topmost hit is a layer surface. When the pointer is over a
-/// client, a cursor surface published by that client is kept; otherwise the
-/// configured theme cursor is used.
-#[allow(dead_code)] // Kept as the non-event-specific cursor refresh entry point.
+#[allow(dead_code)]
 pub fn update_for_pointer(state: &mut Kitwm) {
     let under = state.surface_under(state.pointer_location).map(|(surface, _)| surface);
     let on_layer = under
@@ -200,9 +178,7 @@ pub fn update_for_pointer_with(
     } else {
         state.resize_zone_at(position).map(|(_, edges)| edges)
     };
-    // Titlebar is compositor territory: an arrow over the bar and a
-    // hand over the traffic buttons, never the app's cursor. A layer
-    // surface over the bar suppresses both resize and titlebar chrome.
+
     let titlebar_button = if on_layer || resize_edges.is_some() {
         None
     } else {
@@ -230,8 +206,7 @@ fn theme_image(
     scale: f64,
 ) -> Option<(crate::xcursor::Image, &'static str)> {
     let theme_name = state.settings.cursor.theme.clone();
-    // Pick the theme variant at the physical size so fractional scaling
-    // does not upscale (and blur) the 1x image.
+
     let size = ((state.settings.cursor.size as f64 * scale).round() as u32).clamp(1, 1024);
     if state.cursor_theme_key != (theme_name.clone(), size) {
         state.cursor_theme = crate::xcursor::Theme::load(&theme_name).or_else(|| {
@@ -256,7 +231,6 @@ fn theme_image(
     Some((image, name))
 }
 
-/// Draws the current cursor on top of `target`.
 pub fn draw_cursor(
     renderer: &mut NativeRenderer,
     target: &mut VulkanTexture,
@@ -264,8 +238,7 @@ pub fn draw_cursor(
     scale: f64,
 ) -> anyhow::Result<()> {
     let location = state.pointer_location;
-    // a lock alone does not hide the cursor: clients that want it hidden
-    // while locked (games, warp-emulating captures) publish Hidden themselves
+
     if matches!(state.cursor_status, CursorImageStatus::Hidden) {
         return Ok(());
     }
@@ -364,7 +337,7 @@ pub fn draw_cursor(
     }
     if let Some((texture, width, height, xhot, yhot)) = themed {
         let point: Point<i32, Physical> = location.to_physical_precise_round(scale);
-        // Theme images are loaded at the physical size (see theme_image).
+
         let dw = width;
         let dh = height;
         let destination = Rectangle::<i32, Physical>::new(
@@ -444,13 +417,12 @@ mod tests {
             right: true,
             ..Default::default()
         };
-        // A shell surface over a window edge/buttons must not advertise a
-        // window resize or titlebar action cursor.
+
         assert_eq!(
             chrome_cursor_status(true, Some(right), Some(Some(crate::titlebar::CLOSE))),
             None
         );
-        // Pass-through holes (no layer hit) still expose window chrome.
+
         assert_eq!(
             chrome_cursor_status(false, Some(right), None),
             Some(CursorImageStatus::Named(CursorIcon::EResize))
@@ -464,8 +436,6 @@ mod tests {
             Some(CursorImageStatus::Named(CursorIcon::Default))
         );
 
-        // Hovering a layer surface over an edge clears a stale resize
-        // cursor instead of leaving it stuck on the shell.
         let stale = CursorImageStatus::Named(CursorIcon::EResize);
         let arrow = resolve_cursor_status(
             true,
@@ -475,8 +445,7 @@ mod tests {
             &stale,
         );
         assert_eq!(arrow, CursorImageStatus::Named(CursorIcon::Default));
-        // A hidden client cursor over a layer is not overridden by window
-        // resize chrome and does not leave a stale resize icon behind.
+
         assert_eq!(
             resolve_cursor_status(
                 true,
@@ -487,7 +456,7 @@ mod tests {
             ),
             CursorImageStatus::Named(CursorIcon::Default)
         );
-        // Passive current cursor is preserved when no chrome/client overrides.
+
         let current = CursorImageStatus::Named(CursorIcon::Text);
         assert_eq!(
             resolve_cursor_status(false, None, None, None, &current),

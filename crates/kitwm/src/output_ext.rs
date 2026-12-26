@@ -1,61 +1,15 @@
 //! Output/presentation model modelled on Hyprland's monitor layer.
-//!
-//! Hyprland reference points (sparse clone `references/hyprland`, upstream
-//! `src/output/Monitor.{hpp,cpp}`, `MonitorScale.{hpp,cpp}`):
-//! - `CMonitor` carries pixel size, logical size, scale, transform,
-//!   refresh rate (Hz float internally, mHz on the wire), VRR active flag,
-//!   DPMS status, mirror-of pointer plus reverse mirror list, and tearing
-//!   state (`canTear` / `nextRenderTorn` / `activelyTearing`).
-//! - Logical size is `(transformed pixel size / scale).round()` per
-//!   component (`Monitor.cpp` applies `Vector2D::round`, i.e. std::round).
-//! - `cleanScale` accepts a requested scale only when both logical
-//!   dimensions are integral, possibly after snapping to a 1/120 grid;
-//!   the rule applier then searches neighbouring 1/120 steps for an
-//!   integral logical size (`MonitorScale.cpp`, denominator 120).
-//! - Refresh crosses the DRM/KMS boundary as mHz and `wl_output` carries
-//!   mHz; internally Hyprland divides by 1000 (`m_refreshRate` in Hz).
-//! - A monitor cannot mirror itself, and cannot mirror a monitor that
-//!   is itself a mirror (`CMonitor::setMirror`).
-//!
-//! Kit today is single-output: `drm.rs` picks one connected connector,
-//! builds one smithay `Output` named "drm" at (0, 0) with
-//! `Transform::Normal`, and flips one CRTC. The structs here are pure
-//! data so the render loop can stay single-output while the model is
-//! ready for N outputs: `validate_outputs` takes a slice, mirror sources
-//! are names, and nothing in this module touches DRM, Vulkan or the
-//! event loop. Wiring `OutputInfo` into `drm.rs`/`state.rs` is left to
-//! the main agent; see `docs/output-presentation.md` for the present
-//! path audit, the exact diffs for the follow-up, and the OBS
-//! screencopy diagnosis.
-//!
-//! Present path pointers (as of this writing): the GBM flip in
-//! `drm.rs` drains the GPU queue with an empty frame
-//! (`wait_target_idle`, `drm.rs:573`) before every flip
-//! (`drm.rs:1315`), then waits for the previous kernel flip before
-//! queueing the next one (`drm.rs:1317`); the readback fallback instead
-//! defers its flip wait until after render+blit (`drm.rs:1396`).
-//! Presentation feedback (`state.rs:1732`) is stamped at queue time
-//! with a zero refresh duration. `OutputInfo` below only models the
-//! output side of that path; it does not change any flip behaviour.
 
 #![allow(dead_code)]
 
 use std::time::Duration;
 
-/// Smallest scale Kit accepts. Matches the clamp already applied to
-/// `appearance.scale` in `settings.rs`; Hyprland's own search floor is
-/// 0.25 (`MonitorScale.hpp` `MIN_SCALE`), which Kit does not allow
-/// through settings today.
 pub const MIN_SCALE: f32 = 0.5;
-/// Largest scale Kit accepts (same settings clamp).
+
 pub const MAX_SCALE: f32 = 4.0;
-/// Hyprland snaps scales to a 1/120 grid when searching for an
-/// integral logical size (`MonitorScale.hpp` `SCALE_DENOMINATOR`).
+
 pub const SCALE_DENOMINATOR: f32 = 120.0;
 
-/// One video mode. `refresh_mhz` is the wire unit at every boundary
-/// (DRM `vrefresh` x 1000, `wl_output` mode refresh, Hyprland's
-/// `SOutputMode::refreshRate`); convert with `refresh_hz()`/`from_hz`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OutputMode {
     pub width: u32,
@@ -64,7 +18,6 @@ pub struct OutputMode {
     pub preferred: bool,
 }
 
-/// Builds a non-preferred mode from a pixel size and a refresh in mHz.
 #[must_use]
 pub fn mode_from(size: (u32, u32), refresh_mhz: u32) -> OutputMode {
     OutputMode {
@@ -86,8 +39,6 @@ impl OutputMode {
         }
     }
 
-    /// Builds a mode from a refresh given in Hz (fractional allowed),
-    /// rounding to the nearest mHz like the DRM mode list does.
     #[must_use]
     pub fn from_hz(width: u32, height: u32, hz: f32, preferred: bool) -> Self {
         let refresh_mhz = if hz.is_finite() && hz > 0.0 {
@@ -98,8 +49,6 @@ impl OutputMode {
         Self::new(width, height, refresh_mhz, preferred)
     }
 
-    /// Refresh in Hz. Hyprland keeps this as a float internally
-    /// (`m_refreshRate = mode->refreshRate / 1000.f`).
     #[must_use]
     pub fn refresh_hz(&self) -> f32 {
         self.refresh_mhz as f32 / 1000.0
@@ -111,7 +60,6 @@ impl OutputMode {
     }
 }
 
-/// `wl_output_transform` values, mirroring smithay's `Transform`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum OutputTransform {
     #[default]
@@ -155,7 +103,6 @@ impl OutputTransform {
         })
     }
 
-    /// Hyprland swaps pixel axes when `transform % 2 == 1`.
     #[must_use]
     pub fn swaps_axes(self) -> bool {
         self.wl_value() % 2 == 1
@@ -192,9 +139,6 @@ impl OutputTransform {
     }
 }
 
-/// Adaptive-sync intent. Hyprland's `m_vrrActive` is a bool tested
-/// against the backend after commit; Kit has no VRR commit path yet,
-/// so this is stored intent only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Vrr {
     #[default]
@@ -202,8 +146,6 @@ pub enum Vrr {
     On,
 }
 
-/// DPMS power state. Hyprland's `m_dpmsStatus` bool (true = on);
-/// Kit has no DPMS commit path today, stored intent only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Dpms {
     #[default]
@@ -211,9 +153,6 @@ pub enum Dpms {
     Off,
 }
 
-/// Validation failures for the output model. Hyprland logs and keeps
-/// going on most of these; Kit's model returns them so the caller
-/// (config/modeset path) decides whether to reject or fall back.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OutputError {
     EmptyName,
@@ -223,7 +162,7 @@ pub enum OutputError {
     DuplicateName(String),
     UnknownMirrorSource { output: String, source: String },
     SelfMirror(String),
-    /// The mirror source is itself mirroring another output.
+
     MirrorChain { output: String, source: String },
 }
 
@@ -256,16 +195,12 @@ fn is_integral(value: f64) -> bool {
     (value - value.round()).abs() < 1e-6
 }
 
-/// Hyprland `cleanScale`: the requested scale is clean when both
-/// logical dimensions are integral, or after snapping the request to
-/// the nearest 1/120 step. Returns the scale to use, if clean.
 #[must_use]
 pub fn clean_scale(pixel_size: (u32, u32), requested: f32) -> Option<f32> {
     if !requested.is_finite() || requested <= 0.0 || pixel_size.0 == 0 || pixel_size.1 == 0 {
         return None;
     }
-    // f64 throughout, like Hyprland's Vector2D: in f32, 2560 / (128/120)
-    // lands ~1e-4 away from the exact 2400 and misses the clean check.
+
     let (w, h) = (pixel_size.0 as f64, pixel_size.1 as f64);
     let requested = requested as f64;
     if is_integral(w / requested) && is_integral(h / requested) {
@@ -281,10 +216,6 @@ pub fn clean_scale(pixel_size: (u32, u32), requested: f32) -> Option<f32> {
     None
 }
 
-/// Clamps to Kit's scale range and snaps to the nearest 1/120 grid step
-/// so every distinct fractional scale request takes effect and matches
-/// the `wp_fractional_scale_v1` wire quantization. Non-finite or
-/// non-positive requests become 1.0.
 #[must_use]
 pub fn sanitize_scale(_pixel_size: (u32, u32), requested: f32) -> f32 {
     if !requested.is_finite() || requested <= 0.0 {
@@ -294,8 +225,6 @@ pub fn sanitize_scale(_pixel_size: (u32, u32), requested: f32) -> f32 {
     (clamped * SCALE_DENOMINATOR).round() / SCALE_DENOMINATOR
 }
 
-/// Pixel size after applying the transform (axes swapped for the odd
-/// transforms), before scaling.
 #[must_use]
 pub fn transformed_size(mode: &OutputMode, transform: OutputTransform) -> (u32, u32) {
     if transform.swaps_axes() {
@@ -305,10 +234,6 @@ pub fn transformed_size(mode: &OutputMode, transform: OutputTransform) -> (u32, 
     }
 }
 
-/// Logical size for a mode at a scale: `(pixel / scale).round()` per
-/// component, matching Hyprland's `m_size` computation. A
-/// non-finite or non-positive scale is treated as 1.0; results are
-/// clamped to at least 1.
 #[must_use]
 pub fn effective_size(mode: &OutputMode, scale: f32) -> (i32, i32) {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
@@ -318,7 +243,6 @@ pub fn effective_size(mode: &OutputMode, scale: f32) -> (i32, i32) {
     )
 }
 
-/// Logical size after transform and scale.
 #[must_use]
 pub fn logical_size_for(mode: &OutputMode, scale: f32, transform: OutputTransform) -> (i32, i32) {
     let (w, h) = transformed_size(mode, transform);
@@ -330,11 +254,6 @@ pub fn logical_size_for(mode: &OutputMode, scale: f32, transform: OutputTransfor
     effective_size(&swapped, scale)
 }
 
-/// One output: the subset of Hyprland's `CMonitor` that Kit's single
-/// DRM output (and any future outputs) can populate from connector
-/// modes today. Fields Kit cannot drive yet (`vrr`, `dpms`,
-/// `tearing_allowed`, `mirror_source`) are stored intent so config
-/// and IPC can round-trip them before the flip path honours them.
 #[derive(Clone, Debug)]
 pub struct OutputInfo {
     pub name: String,
@@ -345,10 +264,9 @@ pub struct OutputInfo {
     pub position: (i32, i32),
     pub vrr: Vrr,
     pub dpms: Dpms,
-    /// Name of the output this one mirrors, if any.
+
     pub mirror_source: Option<String>,
-    /// Master tearing switch (`general:allow_tearing` in Hyprland).
-    /// Stored only: the legacy flip path never sets ASYNC today.
+
     pub tearing_allowed: bool,
 }
 
@@ -370,8 +288,7 @@ impl Default for OutputInfo {
 }
 
 impl OutputInfo {
-    /// New output with the preferred mode selected (first mode when
-    /// none is marked preferred), scale 1.0 at the origin.
+
     #[must_use]
     pub fn new(name: impl Into<String>, modes: Vec<OutputMode>) -> Self {
         let mut output = Self {
@@ -397,17 +314,11 @@ impl OutputInfo {
             .or_else(|| (!self.modes.is_empty()).then_some(0))
     }
 
-    /// Selects the preferred mode. Returns its index.
     pub fn select_preferred_mode(&mut self) -> Option<usize> {
         self.current_mode = self.preferred_mode_index();
         self.current_mode
     }
 
-    /// Selects a mode by exact pixel size, closest refresh (mHz
-    /// distance), preferred breaking ties. Mirrors the closeness
-    /// ranking in Hyprland's requested-mode sort without its
-    /// custom-mode fallback. Returns `None` (selection unchanged)
-    /// when no mode has the requested size.
     pub fn select_mode(&mut self, width: u32, height: u32, refresh_mhz: u32) -> Option<usize> {
         let mut best: Option<usize> = None;
         for (index, mode) in self.modes.iter().enumerate() {
@@ -434,26 +345,21 @@ impl OutputInfo {
         best
     }
 
-    /// Current refresh in Hz, or 0.0 when no mode is selected.
     #[must_use]
     pub fn refresh_hz(&self) -> f32 {
         self.current_mode().map_or(0.0, OutputMode::refresh_hz)
     }
 
-    /// Frame interval implied by the current refresh, rounded up to
-    /// whole nanoseconds. `Duration::ZERO` when no mode/refresh.
     #[must_use]
     pub fn frame_interval(&self) -> Duration {
         let mhz = self.current_mode().map_or(0, |mode| mode.refresh_mhz) as u64;
         if mhz == 0 {
             return Duration::ZERO;
         }
-        // Period in ns: 1e9 / Hz, with Hz = mHz / 1000.
+
         Duration::from_nanos((1_000_000_000_000 + mhz - 1) / mhz)
     }
 
-    /// Transforms are applied to pixel size before scaling, as in
-    /// Hyprland (`m_transformedSize`, then `m_size`).
     #[must_use]
     pub fn logical_size(&self) -> Option<(i32, i32)> {
         self.current_mode()
@@ -466,8 +372,6 @@ impl OutputInfo {
             .map(|mode| transformed_size(mode, self.transform))
     }
 
-    /// Sanitizes and stores a scale against the current mode's pixel
-    /// size; returns the applied scale.
     pub fn set_scale(&mut self, requested: f32) -> f32 {
         let pixel = self.current_mode().map_or((0, 0), OutputMode::size);
         self.scale = sanitize_scale(pixel, requested);
@@ -479,9 +383,6 @@ impl OutputInfo {
         self.mirror_source.is_some()
     }
 
-    /// Cross-output mirror rules that only need this output:
-    /// mirroring itself is rejected here; existence and chains are
-    /// checked by `validate_outputs` over the whole set.
     pub fn validate(&self) -> Result<(), OutputError> {
         if self.name.is_empty() {
             return Err(OutputError::EmptyName);
@@ -511,9 +412,6 @@ impl OutputInfo {
     }
 }
 
-/// Validates a set of outputs: per-output rules, unique names, and
-/// mirror targets that exist and are not themselves mirrors
-/// (Hyprland: "Cannot mirror a mirror!").
 pub fn validate_outputs(outputs: &[OutputInfo]) -> Result<(), OutputError> {
     for output in outputs {
         output.validate()?;
@@ -575,7 +473,7 @@ mod tests {
         assert_eq!(output.select_mode(1920, 1080, 119_000), Some(1));
         assert_eq!(output.select_mode(1920, 1080, 59_000), Some(0));
         assert_eq!(output.select_mode(1280, 720, 60_000), None);
-        // Failed selection leaves the previous mode in place.
+
         assert_eq!(output.current_mode, Some(0));
     }
 
@@ -604,9 +502,9 @@ mod tests {
         assert_eq!(effective_size(&full_hd, 1.25), (1536, 864));
         assert_eq!(effective_size(&full_hd, 1.5), (1280, 720));
         assert_eq!(effective_size(&full_hd, 2.0), (960, 540));
-        // (xfmd / scale).round() per component, half away from zero.
+
         assert_eq!(effective_size(&full_hd, 1.07), (1794, 1009));
-        // Invalid scales fall back to 1.0 rather than dividing by zero.
+
         assert_eq!(effective_size(&full_hd, 0.0), (1920, 1080));
         assert_eq!(effective_size(&full_hd, f32::NAN), (1920, 1080));
     }
@@ -633,13 +531,13 @@ mod tests {
 
     #[test]
     fn clean_scale_matches_hyprland_rules() {
-        // Exact divisor stays as requested.
+
         assert_eq!(clean_scale((1920, 1080), 1.25), Some(1.25));
         assert_eq!(clean_scale((2560, 1600), 0.3125), Some(0.3125));
-        // Snapped to the 1/120 grid: 1.07 -> 128/120 on 2560x1600.
+
         let snapped = clean_scale((2560, 1600), 1.07).unwrap();
         assert!((snapped - 128.0 / 120.0).abs() < 1e-6);
-        // 1.1 has no clean form on 2560x1600 (Hyprland unit test).
+
         assert_eq!(clean_scale((2560, 1600), 1.1), None);
         assert_eq!(clean_scale((1920, 1080), 0.0), None);
         assert_eq!(clean_scale((0, 1080), 1.0), None);
@@ -653,7 +551,7 @@ mod tests {
         assert_eq!(sanitize_scale((1920, 1080), 0.01), MIN_SCALE);
         assert_eq!(sanitize_scale((1920, 1080), f32::NAN), 1.0);
         assert_eq!(sanitize_scale((1920, 1080), -2.0), 1.0);
-        // Snaps directly to the 1/120 grid so 0.85, 0.90, 0.95 stay distinct.
+
         assert!((sanitize_scale((1920, 1080), 0.95) - 114.0 / 120.0).abs() < 1e-6);
         assert!((sanitize_scale((1920, 1080), 0.90) - 108.0 / 120.0).abs() < 1e-6);
         assert!((sanitize_scale((1920, 1080), 0.85) - 102.0 / 120.0).abs() < 1e-6);
@@ -671,7 +569,7 @@ mod tests {
 
     #[test]
     fn frame_interval_uses_mhz() {
-        let output = panel(); // 120 Hz preferred
+        let output = panel();
         assert_eq!(output.refresh_hz(), 120.0);
         assert_eq!(output.frame_interval(), Duration::from_nanos(8_333_334));
         let mut slow = panel();
@@ -704,7 +602,6 @@ mod tests {
         mirror.mirror_source = Some("eDP-1".into());
         assert!(validate_outputs(&[panel(), mirror.clone()]).is_ok());
 
-        // Unknown source.
         let mut orphan = mirror.clone();
         orphan.mirror_source = Some("DP-9".into());
         assert!(matches!(
@@ -712,7 +609,6 @@ mod tests {
             Err(OutputError::UnknownMirrorSource { .. })
         ));
 
-        // Self mirror.
         let mut selfish = panel();
         selfish.mirror_source = Some("eDP-1".into());
         assert_eq!(
@@ -720,7 +616,6 @@ mod tests {
             Err(OutputError::SelfMirror("eDP-1".into()))
         );
 
-        // Chain: HDMI mirrors eDP, DP-1 mirrors HDMI.
         let mut chained = panel();
         chained.name = "DP-1".into();
         chained.mirror_source = Some("HDMI-A-1".into());
@@ -729,7 +624,6 @@ mod tests {
             Err(OutputError::MirrorChain { .. })
         ));
 
-        // Duplicate names.
         assert_eq!(
             validate_outputs(&[panel(), panel()]),
             Err(OutputError::DuplicateName("eDP-1".into()))

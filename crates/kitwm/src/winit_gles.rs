@@ -1,6 +1,4 @@
-//! Optional legacy GLES nested fallback built on Smithay's winit backend.
-//! Compiled only with `--features winit-gles`; SDL3 + Vulkan is the default
-//! nested path.
+//! Optional legacy GLES nested fallback built on Smithay's winit.
 
 use std::time::Duration;
 

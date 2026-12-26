@@ -11,10 +11,6 @@ mod xwayland;
 
 use crate::Kitwm;
 
-//
-// Wl Seat
-//
-
 use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
 use smithay::input::pointer::{Focus, PointerHandle};
 use smithay::input::{Seat, SeatHandler, SeatState};
@@ -44,11 +40,7 @@ impl SeatHandler for Kitwm {
         _seat: &Seat<Self>,
         image: smithay::input::pointer::CursorImageStatus,
     ) {
-        // Smithay invokes this with the pointer-internal mutex held (the
-        // leave branch of PointerInternal::motion, reached via set_grab),
-        // so PointerHandle::current_focus() here would re-lock it and
-        // self-deadlock the main thread. The input handler tracks the
-        // focus surface in `pointer_focus_surface` instead.
+
         let mut changed = false;
         if let Some(surface) = &self.pointer_focus_surface {
             let same = self
@@ -64,10 +56,7 @@ impl SeatHandler for Kitwm {
             self.cursor_status = image;
             changed = true;
         }
-        // Cursor-shape requests (wp_cursor_shape / wl_pointer.set_cursor,
-        // including XWayland surfaces) arrive asynchronously after the
-        // motion frame. Without a redraw the previous arrow stays on
-        // screen over text fields and buttons.
+
         if changed {
             self.mark_dirty();
         }
@@ -82,9 +71,7 @@ impl SeatHandler for Kitwm {
 
 impl PointerConstraintsHandler for Kitwm {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
-        // Activate when the surface already has pointer focus, or when its
-        // window owns keyboard focus (an X11 game that grabs the pointer on
-        // click before a motion event refreshed pointer focus).
+
         let owns_focus = self
             .window_for_surface(surface)
             .is_some_and(|window| self.focused.as_ref() == Some(&window));
@@ -144,10 +131,6 @@ impl PointerConstraintsHandler for Kitwm {
     }
 }
 
-//
-// Wl Data Device
-//
-
 impl SelectionHandler for Kitwm {
     type SelectionUserData = ();
 }
@@ -188,8 +171,7 @@ impl WaylandDndGrabHandler for Kitwm {
         serial: Serial,
         type_: GrabType,
     ) {
-        // The DnDGrab in this smithay version does not composite the
-        // icon; keep it on the state and draw it above the window plane.
+
         self.dnd_icon = icon;
         self.mark_dirty();
         match type_ {
@@ -197,7 +179,6 @@ impl WaylandDndGrabHandler for Kitwm {
                 let ptr = seat.get_pointer().unwrap();
                 let start_data = ptr.grab_start_data().unwrap();
 
-                // create a dnd grab to start the operation
                 let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat);
                 ptr.set_grab(self, grab, serial, Focus::Keep);
             }
@@ -216,16 +197,7 @@ impl WaylandDndGrabHandler for Kitwm {
     }
 }
 
-//
-// Wl Output & Xdg Output
-//
-
 impl OutputHandler for Kitwm {}
-
-//
-// Protocol bundle: fractional scale, idle, activation, foreign toplevels,
-// data control, dmabuf, text input, security context
-//
 
 use smithay::wayland::{
     dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
@@ -391,7 +363,7 @@ impl DmabufHandler for Kitwm {
         dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
         notifier: ImportNotifier,
     ) {
-        // Imported by the backend at the next frame; see poll_dmabuf_imports.
+
         self.pending_dmabuf_imports.push((dmabuf, notifier));
     }
 }

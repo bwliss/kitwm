@@ -1,9 +1,4 @@
 //! ext-session-lock policy.
-//!
-//! The lock screen is a trusted shell client. Kit covers the output in black
-//! immediately, draws the client's surfaces on top, and keeps the session
-//! covered if the client disconnects. The fallback password prompt is handled
-//! by `crate::lock_screen`.
 
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;

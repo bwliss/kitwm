@@ -1,9 +1,4 @@
 //! Compositor-drawn configuration error panel.
-//!
-//! The Python interpreter is deliberately isolated, so a syntax error or a
-//! rejected document must surface somewhere the user can see. The card uses
-//! the same Material 3 Expressive surface language as the emergency lock
-//! screen: a large tonal shape, a cookie accent, and role-based colour tokens.
 
 use std::time::{Duration, Instant};
 
@@ -14,7 +9,6 @@ use smithay::utils::{Buffer, Logical, Rectangle, Size, Transform};
 use crate::titlebar::{draw_text, fill_rounded, layout_text, load_font, stroke_rounded};
 use crate::ui::{self, Palette};
 
-/// One visible configuration error.
 #[derive(Debug)]
 pub struct Overlay {
     buffer: MemoryRenderBuffer,
@@ -36,7 +30,7 @@ const MAX_LINES: usize = 24;
 const BODY_SIZE: f32 = 12.5;
 
 impl Overlay {
-    /// Builds a panel for `message` on an output of `output` size.
+
     #[must_use]
     pub fn new(message: String, output: Size<i32, Logical>, palette: Palette) -> Self {
         let width = (output.w as f32 * 0.78).round() as i32;
@@ -89,31 +83,26 @@ impl Overlay {
         }
     }
 
-    /// The panel rectangle in output coordinates.
     #[must_use]
     pub fn rect(&self) -> Rectangle<i32, Logical> {
         self.rect
     }
 
-    /// Shared-memory texture composited by the renderer.
     #[must_use]
     pub fn buffer(&self) -> &MemoryRenderBuffer {
         &self.buffer
     }
 
-    /// Texture size including any padding.
     #[must_use]
     pub fn texture_size(&self) -> Size<i32, Buffer> {
         self.texture_size
     }
 
-    /// How long the card has been visible.
     #[must_use]
     pub fn age(&self) -> Duration {
         self.opened.elapsed()
     }
 
-    /// The message text.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message

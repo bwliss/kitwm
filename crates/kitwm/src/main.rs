@@ -13,7 +13,7 @@ mod error_overlay;
 mod expression;
 mod fonts;
 mod genie;
-#[allow(dead_code)] // warp seam: consumed by the window_frame integration
+#[allow(dead_code)]
 mod genie_warp;
 mod grabs;
 mod input;
@@ -85,7 +85,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     state.config_path = config_path.clone();
 
-    // Safety: single-threaded startup before any client is spawned.
     unsafe {
         std::env::set_var("XDG_CURRENT_DESKTOP", "Kit");
         std::env::set_var("XDG_SESSION_TYPE", "wayland");
@@ -101,11 +100,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.start_python_config();
 
     if options.drm {
-        // Point children at this compositor, not the host session.
+
         unsafe {
             std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
         }
-        // Export socket path so detached/restarted shells keep IPC access.
+
         let _ = std::process::Command::new("dbus-update-activation-environment")
             .args(["--systemd", "WAYLAND_DISPLAY", "KIT_INSTANCE_SIGNATURE"])
             .stdin(std::process::Stdio::null())
@@ -115,9 +114,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return crate::drm::run_drm(&mut event_loop, &mut state);
     }
 
-    // Open an SDL3 Wayland/X11 window for the nested compositor. This must happen
-    // before WAYLAND_DISPLAY points at Kit's own socket so SDL connects to the
-    // host compositor, not the compositor that is creating it.
     crate::nested::init_nested(&mut event_loop, &mut state, options.window_size)?;
     unsafe {
         std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);

@@ -1,30 +1,4 @@
-//! kit-gtk-nocsd: LD_PRELOAD shim that keeps GTK windows in
-//! server-side-decoration mode under Kit.
-//!
-//! Kit draws its own titlebar (rounded top corners matching the
-//! window frame). GTK apps in client-side mode draw their own
-//! headerbar and round their top corners themselves, leaving
-//! transparent notches at the bar/content junction. This shim
-//! intercepts the decoration-related GTK calls so the app can
-//! never install a custom titlebar or re-enable decorations:
-//!
-//! * `gtk_window_set_decorated(w, ..)`    -> always `false`
-//! * `gtk_window_set_titlebar(w, ..)`     -> no-op
-//! * `gtk_window_set_decoration_layout`   -> no-op
-//! * `gtk_window_set_has_frame(w, ..)`    -> always `false` (GTK3)
-//! * `gdk_window_set_decorations(w, ..)`  -> always `0` (GDK3)
-//!
-//! The shim only engages when `KIT_GTK_NOCSD=1` is in the
-//! environment, which the compositor sets for spawned children
-//! only while titlebars are enabled in its configuration. With
-//! titlebars off (or no env), every hook is a transparent
-//! pass-through to the real GTK functions, so loading the library
-//! is harmless for non-GTK and CSD-desired processes alike.
-//!
-//! The compositor also forces server-side decoration at the
-//! protocol level for GTK app ids, so this preload is a second
-//! line of defence (apps that re-request CSD or install custom
-//! titlebars after realization), not the primary mechanism.
+//! kit-gtk-nocsd: LD_PRELOAD shim that keeps GTK windows in.
 
 #![allow(non_snake_case)]
 
@@ -35,7 +9,6 @@ extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
-/// `RTLD_NEXT`: search after this object in the lookup scope.
 const RTLD_NEXT: *mut c_void = usize::MAX as *mut c_void;
 
 fn enabled() -> bool {
@@ -51,10 +24,6 @@ fn enabled() -> bool {
     preload_allowed() && titlebar_flag_on()
 }
 
-/// Whether the user's preload rules allow injecting the shim into this
-/// process. Rules are matched against the executable basename, in order;
-/// later matches win and the default is enabled. The decision is cached
-/// once per process (configuration reloads affect newly spawned processes).
 fn preload_allowed() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
     *ALLOWED.get_or_init(|| {
@@ -109,13 +78,6 @@ fn preload_decision(exec_name: &str, rules: &str) -> bool {
     allowed
 }
 
-/// Live titlebar state, written by the compositor on every config
-/// apply ("1"/"0" in `$KIT_TITLEBAR_FLAG` or
-/// `$XDG_RUNTIME_DIR/kit-titlebars.enabled`). Rechecked by mtime
-/// on every hook call so toggling titlebars in the compositor
-/// enables/disables this shim for already-running apps without a
-/// restart. Missing flag file means "enabled" (the spawn-time env
-/// gate already decided).
 fn titlebar_flag_on() -> bool {
     use std::sync::Mutex;
     static CACHE: OnceLock<Mutex<Option<(std::time::SystemTime, bool)>>> = OnceLock::new();
@@ -161,15 +123,11 @@ type GType = usize;
 type TypeIsAFn = unsafe extern "C" fn(GType, GType) -> c_int;
 type GetTypeFn = unsafe extern "C" fn() -> GType;
 
-// libadwaita windows keep their own titlebar pointer and check it
-// against gtk_window_get_titlebar() while allocating, so reporting
-// no titlebar aborts the app. pass the real calls through for
-// them; the present hook still hides the widget by visibility.
 fn is_adwaita_window(obj: *const c_void) -> bool {
     if obj.is_null() {
         return false;
     }
-    // GTypeInstance starts with g_class, GTypeClass with g_type.
+
     let dyn_type = unsafe {
         let class = *(obj as *const *const usize);
         if class.is_null() {
@@ -187,9 +145,7 @@ fn is_adwaita_window(obj: *const c_void) -> bool {
         *guard
     };
     if found.is_none() {
-        // libadwaita may load after the first plain window, so a
-        // failed lookup is retried instead of cached. resolved
-        // outside the lock: get_type calls into libadwaita.
+
         let window_ty = real::<GetTypeFn>("adw_window_get_type").map(|f| unsafe { f() });
         let app_ty =
             real::<GetTypeFn>("adw_application_window_get_type").map(|f| unsafe { f() });
@@ -233,12 +189,7 @@ fn cached<F: Copy + Send + Sync + 'static>(cell: &'static OnceLock<Option<F>>, n
 #[no_mangle]
 pub extern "C" fn gtk_window_set_decorated(window: *mut GtkWindow, decorated: bool) {
     static REAL: OnceLock<Option<SetBoolFn>> = OnceLock::new();
-    // While titlebars are on, swallow the call WITHOUT touching
-    // the property: forcing decorated=false would persist in GTK
-    // state and prevent its own headerbar returning when the
-    // compositor later switches back to client-side decorations.
-    // The hidden titlebar widget (present hook) plus the
-    // compositor's server-side mode hide the header meanwhile.
+
     if enabled() {
         return;
     }
@@ -251,7 +202,7 @@ pub extern "C" fn gtk_window_set_decorated(window: *mut GtkWindow, decorated: bo
 pub extern "C" fn gtk_window_set_titlebar(window: *mut GtkWindow, titlebar: *mut GtkWidget) {
     static REAL: OnceLock<Option<SetTitlebarFn>> = OnceLock::new();
     if enabled() && !is_adwaita_window(window as *const c_void) {
-        // Kit draws the titlebar; the app's custom one is dropped.
+
         return;
     }
     if let Some(f) = cached(&REAL, "gtk_window_set_titlebar") {
@@ -273,7 +224,6 @@ pub extern "C" fn gtk_window_set_decoration_layout(
     }
 }
 
-/// GTK3 only; the symbol simply never resolves under GTK4.
 #[no_mangle]
 pub extern "C" fn gtk_window_set_has_frame(window: *mut GtkWindow, has_frame: bool) {
     static REAL: OnceLock<Option<SetBoolFn>> = OnceLock::new();
@@ -285,7 +235,6 @@ pub extern "C" fn gtk_window_set_has_frame(window: *mut GtkWindow, has_frame: bo
     }
 }
 
-/// GDK3 only, same as above.
 #[no_mangle]
 pub extern "C" fn gdk_window_set_decorations(window: *mut c_void, decorations: c_int) {
     static REAL: OnceLock<Option<GdkSetDecorationsFn>> = OnceLock::new();
@@ -297,10 +246,6 @@ pub extern "C" fn gdk_window_set_decorations(window: *mut c_void, decorations: c
     }
 }
 
-/// Intercepts property sets: GtkBuilder and internal GTK code set
-/// `titlebar`/`decorated` via `g_object_set_property`, bypassing
-/// the exported setters above. `titlebar` sets are dropped and
-/// `decorated` is forced false for window objects.
 #[no_mangle]
 pub extern "C" fn g_object_set_property(
     object: *mut GObject,
@@ -336,8 +281,6 @@ pub extern "C" fn g_object_set_property(
     }
 }
 
-/// With the shim active, windows report no titlebar widget:
-/// GTK then builds no headerbar area of its own.
 #[no_mangle]
 pub extern "C" fn gtk_window_get_titlebar(window: *mut GtkWindow) -> *mut GtkWidget {
     static REAL: OnceLock<Option<GetTitlebarFn>> = OnceLock::new();
@@ -353,13 +296,6 @@ pub extern "C" fn gtk_window_get_titlebar(window: *mut GtkWindow) -> *mut GtkWid
 type PresentFn = unsafe extern "C" fn(*mut GtkWidget);
 type GetTitlebarFn2 = unsafe extern "C" fn(*mut GtkWindow) -> *mut GtkWidget;
 
-/// Strips the titlebar at present time. Template-built windows
-/// install their headerbar through libgtk-internal calls that
-/// bypass PLT interposition (libgtk is linked SYMBOLIC), but
-/// `gtk_window_present` is app-called, so this hook always runs:
-/// after the real present, drop any titlebar widget the app
-/// installed and force undecorated. GTK then respects the
-/// compositor's server-side decoration mode.
 #[no_mangle]
 pub extern "C" fn gtk_window_present(window: *mut GtkWindow) {
     static REAL: OnceLock<Option<PresentFn>> = OnceLock::new();
@@ -371,10 +307,7 @@ pub extern "C" fn gtk_window_present(window: *mut GtkWindow) {
     }
     register_window(window);
     ensure_square_css();
-    // Strip BEFORE presenting: by present time GTK has already
-    // shaped the window surface (rounded top corners baked into
-    // its alpha). Dropping the titlebar first lets GTK build the
-    // frame square-topped; Kit's clip supplies the rounding.
+
     strip_titlebar(window);
     if let Some(f) = cached(&REAL, "gtk_window_present") {
         unsafe { f(window as *mut GtkWidget) };
@@ -393,11 +326,7 @@ fn strip_titlebar(window: *mut GtkWindow) {
                 atomical::logging::set_level(atomical::LogLevel::Diag);
                 atomical::log_diag!("kit-gtk-nocsd: hiding titlebar at present");
             }
-            // Hide, do not detach: detaching frees the app's
-            // headerbar widget, and GTK may crash when a later
-            // decoration-mode switch (titlebars toggled off, back
-            // to CSD) tries to show it again. Hidden, GTK re-shows
-            // it itself when decorations return.
+
             static SET_VISIBLE: OnceLock<Option<unsafe extern "C" fn(*mut GtkWidget, bool)>> =
                 OnceLock::new();
             if let Some(f) = cached(&SET_VISIBLE, "gtk_widget_set_visible") {
@@ -406,21 +335,9 @@ fn strip_titlebar(window: *mut GtkWindow) {
         }
     }
     let _ = &SET_TB;
-    // NOTE: deliberately do NOT call gtk_window_set_decorated(false)
-    // here: that persists in GTK state and blocks its own headerbar
-    // when the compositor switches back to CSD (titlebars off).
-    // Hiding the widget + SSD mode is sufficient while active.
+
     let _ = &SET_DEC;
 }
-
-// ---------------------------------------------------------------------------
-// Live restore: when the compositor flips titlebars off, GTK must
-// re-show the titlebar widget we hid. GTK only syncs titlebar
-// visibility on realize/decorated changes, not on compositor mode
-// switches, so a watcher thread notices the flag flip and schedules
-// an idle callback on the GTK main thread to restore visibility.
-// Windows are tracked with GObject weak refs (freed windows remove
-// themselves; no dangling pointers).
 
 type WeakNotifyFn = unsafe extern "C" fn(*mut c_void, *mut GObject);
 
@@ -453,8 +370,7 @@ fn register_window(window: *mut GtkWindow) {
         OnceLock::new();
     let weak_ref = WEAK_REF.get_or_init(|| real("g_object_weak_ref"));
     if let Some(f) = weak_ref {
-        // Re-registering the same notify is harmless (removal is
-        // by identity in the callback above).
+
         unsafe { f(window as *mut GObject, on_window_weak_ref, std::ptr::null_mut()) };
     }
     start_watcher();
@@ -478,7 +394,7 @@ fn watcher_loop() {
                 atomical::logging::set_level(atomical::LogLevel::Diag);
                 atomical::log_diag!("kit-gtk-nocsd: flag transition -> {now}");
             }
-            // Schedule visibility sync on the GTK main thread.
+
             static IDLE_ADD: OnceLock<
                 Option<unsafe extern "C" fn(i32, unsafe extern "C" fn(*mut c_void) -> i32, *mut c_void, Option<unsafe extern "C" fn(*mut c_void)>) -> u32>,
             > = OnceLock::new();
@@ -486,7 +402,7 @@ fn watcher_loop() {
             if let Some(f) = add {
                 unsafe {
                     f(
-                        200, // G_PRIORITY_DEFAULT_IDLE
+                        200,
                         sync_titlebar_visibility,
                         if now { std::ptr::null_mut() } else { 1usize as *mut c_void },
                         None,
@@ -498,9 +414,6 @@ fn watcher_loop() {
     }
 }
 
-/// Idle callback (GTK main thread): show titlebars when the flag
-/// is off (data = 1), hide them when on (data = NULL). Runs once
-/// per flag transition.
 unsafe extern "C" fn sync_titlebar_visibility(data: *mut c_void) -> i32 {
     let show = !data.is_null();
     static GET_TB: OnceLock<Option<GetTitlebarFn2>> = OnceLock::new();
@@ -531,22 +444,16 @@ unsafe extern "C" fn sync_titlebar_visibility(data: *mut c_void) -> i32 {
             unsafe { set_visible(tb, show) };
         }
     }
-    0 // G_SOURCE_REMOVE
+    0
 }
 
-/// Forces GTK's own window corners square via a CSS override.
-/// GTK clips its surface to the theme's `border-radius` on the
-/// window node regardless of decoration mode, leaving transparent
-/// notches at the bar/content junction that no compositor clip can
-/// fill. A priority-900 provider zeroes the radius; applied once
-/// per process from the present hook (main thread, display ready).
 fn ensure_square_css() {
     static DONE: OnceLock<()> = OnceLock::new();
     if DONE.get().is_some() {
         return;
     }
     type CssNewFn = unsafe extern "C" fn() -> *mut c_void;
-    // GTK3 takes a trailing GError**; GTK4 dropped it.
+
     type CssLoadFn3 = unsafe extern "C" fn(*mut c_void, *const c_char, isize, *mut c_void);
     type CssLoadFn4 = unsafe extern "C" fn(*mut c_void, *const c_char, isize);
     type GetMajorFn = unsafe extern "C" fn() -> u32;
@@ -588,8 +495,7 @@ fn ensure_square_css() {
     if display.is_null() {
         return;
     }
-    // GTK4: per-display providers. GTK3: per-screen (display fn
-    // also exists there, but add_provider_for_screen is the API).
+
     if gtk_major >= 4 {
         if let Some(add) = real::<AddForDisplayFn>("gtk_style_context_add_provider_for_display") {
             unsafe { add(display, provider, 900) };

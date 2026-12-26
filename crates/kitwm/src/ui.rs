@@ -1,65 +1,58 @@
-//! Shared Material 3 Expressive drawing for compositor-owned surfaces.
-//!
-//! Kit's configuration card and emergency lock prompt are not client windows;
-//! they are painted directly into shared-memory textures. This module keeps the
-//! palette, the cookie contour used by Material 3 Expressive accents, and the
-//! small icon primitives in one place so the two surfaces stay coherent.
+//! Shared Material 3 Expressive drawing for compositor-owned.
 
 use fontdue::Font;
 
 use crate::titlebar::{blend, pixel_index, premultiply};
 
-/// Material 3 dark surface roles used by the built-in cards.
 pub const SURFACE: [f32; 3] = [0.114, 0.106, 0.125];
-/// Slightly raised surface container.
+
 pub const SURFACE_CONTAINER: [f32; 3] = [0.16, 0.15, 0.18];
-/// Highest surface container, used for text fields.
+
 pub const SURFACE_CONTAINER_HIGH: [f32; 3] = [0.21, 0.20, 0.24];
-/// Primary content colour.
+
 pub const ON_SURFACE: [f32; 3] = [0.91, 0.89, 0.93];
-/// Secondary content colour.
+
 pub const ON_SURFACE_VARIANT: [f32; 3] = [0.79, 0.77, 0.83];
-/// Outlines and separators.
+
 pub const OUTLINE: [f32; 3] = [0.58, 0.56, 0.62];
-/// Primary accent.
+
 pub const PRIMARY: [f32; 3] = [0.82, 0.74, 1.0];
-/// Primary container.
+
 pub const PRIMARY_CONTAINER: [f32; 3] = [0.31, 0.22, 0.55];
-/// Content on the primary container.
+
 pub const ON_PRIMARY_CONTAINER: [f32; 3] = [0.94, 0.89, 1.0];
-/// Error accent.
+
 pub const ERROR: [f32; 3] = [1.0, 0.70, 0.67];
-/// Error container.
+
 pub const ERROR_CONTAINER: [f32; 3] = [0.42, 0.06, 0.08];
-/// Content on the error container.
+
 pub const ON_ERROR_CONTAINER: [f32; 3] = [1.0, 0.87, 0.84];
 
-/// The configurable Material 3 role palette used by compositor-owned cards.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
-    /// Window/card surface.
+
     pub surface: [f32; 3],
-    /// Raised card surface.
+
     pub surface_container: [f32; 3],
-    /// Text-field surface.
+
     pub surface_container_high: [f32; 3],
-    /// Primary text and icons.
+
     pub on_surface: [f32; 3],
-    /// Supporting text.
+
     pub on_surface_variant: [f32; 3],
-    /// Outlines.
+
     pub outline: [f32; 3],
-    /// Primary accent.
+
     pub primary: [f32; 3],
-    /// Primary container.
+
     pub primary_container: [f32; 3],
-    /// Content on the primary container.
+
     pub on_primary_container: [f32; 3],
-    /// Error accent.
+
     pub error: [f32; 3],
-    /// Error container.
+
     pub error_container: [f32; 3],
-    /// Content on the error container.
+
     pub on_error_container: [f32; 3],
 }
 
@@ -83,7 +76,7 @@ impl Default for Palette {
 }
 
 impl Palette {
-    /// Builds a palette from the live configuration.
+
     #[must_use]
     pub fn from_settings(ui: &crate::settings::Ui) -> Self {
         Self {
@@ -103,12 +96,10 @@ impl Palette {
     }
 }
 
-/// Number of shallow lobes on the Material 3 Expressive cookie.
 const COOKIE_LOBES: f32 = 12.0;
-/// Peak-to-peak radial variation as a fraction of the badge size.
+
 const COOKIE_AMPLITUDE: f32 = 0.025;
 
-/// Returns the cookie contour in pixels, relative to its centre.
 #[must_use]
 pub fn cookie_points(size: f32, rotation: f32) -> Vec<(f32, f32)> {
     let samples = 120;
@@ -156,7 +147,6 @@ fn distance_to_polygon(x: f32, y: f32, points: &[(f32, f32)]) -> f32 {
     best
 }
 
-/// Password-bead shape kinds (polar/sampled M3 shapes for CPU paint).
 pub const SHAPE_COOKIE4: u8 = 0;
 pub const SHAPE_COOKIE9: u8 = 1;
 pub const SHAPE_COOKIE12: u8 = 2;
@@ -165,8 +155,8 @@ pub const SHAPE_SOFT_BURST: u8 = 4;
 pub const SHAPE_PENTAGON: u8 = 5;
 pub const SHAPE_DIAMOND: u8 = 6;
 pub const SHAPE_OVAL: u8 = 7;
-/// The bead deck dealt to typed password characters.
-#[allow(dead_code)] // Preset order used by the optional bead-deck UI.
+
+#[allow(dead_code)]
 pub const BEAD_DECK: [u8; 8] = [
     SHAPE_COOKIE9,
     SHAPE_SOFT_BURST,
@@ -184,8 +174,6 @@ fn polygon_radius(relative: f32, sides: f32, theta: f32) -> f32 {
     relative * (std::f32::consts::FRAC_PI_2 / sides).cos() / local.cos().max(0.2)
 }
 
-/// Polar contour for a bead shape kind, morphed toward a circle by
-/// `melt` (0 = dealt shape, 1 = circle). Points are size-relative.
 #[must_use]
 pub fn shape_points(kind: u8, size: f32, rotation: f32, melt: f32) -> Vec<(f32, f32)> {
     let samples = 64;
@@ -213,8 +201,6 @@ pub fn shape_points(kind: u8, size: f32, rotation: f32, melt: f32) -> Vec<(f32, 
     points
 }
 
-/// Fills a polygon (centre-relative points) with distance-based
-/// anti-aliased coverage.
 pub fn fill_polygon(
     pixels: &mut [u8],
     stride: usize,
@@ -248,7 +234,6 @@ pub fn fill_polygon(
     }
 }
 
-/// Fills a Material 3 Expressive cookie centered in a square.
 pub fn fill_cookie(
     pixels: &mut [u8],
     stride: usize,
@@ -264,7 +249,6 @@ pub fn fill_cookie(
     );
 }
 
-/// Fills one password-bead shape, morphed toward a circle by `melt`.
 pub fn fill_shape(
     pixels: &mut [u8],
     stride: usize,
@@ -282,7 +266,6 @@ pub fn fill_shape(
     );
 }
 
-/// Draws a Material Symbols Rounded glyph centered in a square.
 pub fn draw_symbol(
     pixels: &mut [u8],
     stride: usize,
@@ -298,7 +281,6 @@ pub fn draw_symbol(
     );
 }
 
-/// Draws the configuration error icon from the Material Symbols face.
 pub fn draw_error_glyph(
     pixels: &mut [u8],
     stride: usize,
@@ -312,7 +294,6 @@ pub fn draw_error_glyph(
     );
 }
 
-/// Draws a filled lock, switching to `lock_open` while authentication runs.
 pub fn draw_lock_glyph(
     pixels: &mut [u8],
     stride: usize,
@@ -334,7 +315,6 @@ pub fn draw_lock_glyph(
     );
 }
 
-/// Places a cookie badge and returns its centre and size.
 #[must_use]
 pub fn badge_center(left: f32, top: f32, size: f32) -> (f32, f32) {
     (left + size * 0.5, top + size * 0.5)
@@ -355,7 +335,7 @@ mod tests {
             min = min.min(radius);
             max = max.max(radius);
         }
-        // Reference: 41.0 / 100 radius with 2.5 amplitude.
+
         assert!((max - min - 5.0).abs() < 1.0, "{min}..{max}");
     }
 

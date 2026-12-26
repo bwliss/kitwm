@@ -1,7 +1,4 @@
-//! Framed per-window export protocol (`kit_window_export_v1`): delivers
-//! unclipped RGBA window pixels (content + SSD titlebar + border + rounding)
-//! along with exact geometry, radii and shadow specs so clients can apply live
-//! compositor-matched blur through transparent regions.
+//! Framed per-window export protocol (`kit_window_export_v1`).
 
 use smithay::{
     reexports::wayland_server::{

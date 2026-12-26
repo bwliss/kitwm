@@ -25,11 +25,6 @@ fn first_exclusive_layer<T>(
     layers.into_iter().find(is_exclusive)
 }
 
-/// Sends the initial configure for a layer surface after its first commit.
-///
-/// Smithay deliberately does not send an initial configure from `arrange()`;
-/// the protocol requires it in response to the client's first commit, after
-/// the client has had a chance to set its size and anchors.
 pub fn handle_commit(space: &Space<Window>, surface: &WlSurface) {
     let Some(output) = space.outputs().find(|output| {
         layer_map_for_output(output)
@@ -100,9 +95,7 @@ impl WlrLayerShellHandler for Kitwm {
         surface: wl_surface::WlSurface,
         _configure: LayerSurfaceConfigure,
     ) {
-        // Exclusive overlays (screenshot/lock UI) get keyboard focus as
-        // soon as they are configured: waiting for the pointer to move
-        // meant Escape did nothing until a motion event arrived.
+
         use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
         if self.layer_keyboard_interactivity(&surface) == Some(KeyboardInteractivity::Exclusive)
             && let Some(keyboard) = self.seat.get_keyboard()
@@ -125,10 +118,7 @@ impl WlrLayerShellHandler for Kitwm {
             map.unmap_layer(&layer);
             map.arrange();
         }
-        // Restore focus to the highest remaining exclusive layer surface
-        // before falling back to the focused client. A screenshot overlay
-        // can be closed over an open launcher or notification centre; those
-        // surfaces remain mapped and must regain keyboard input.
+
         {
             use smithay::wayland::seat::WaylandFocus as _;
             let gone = surface.wl_surface().clone();

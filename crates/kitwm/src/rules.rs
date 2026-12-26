@@ -1,82 +1,9 @@
-//! Hyprland-style window rules and layout semantics (pure logic, no state).
-//!
-//! This module is the Phase-3 port described in `docs/rules-layouts.md`. It
-//! parses Hyprland `windowrule` v2 / `hl.window_rule` effect strings, matches
-//! windows, resolves the resulting effects last-wins per kind, and provides
-//! pure dwindle/master rectangle functions mirroring Hyprland's algorithms.
-//! The main agent wires it into `state.rs`/`settings.rs`/`kit-layout` later;
-//! nothing here touches live compositor state.
-//!
-//! # Matching: glob, not regex
-//!
-//! kitwm has no `regex` dependency (checked `crates/kitwm/Cargo.toml`; the
-//! workspace `Cargo.lock` has no direct `regex` crate for kitwm either), and
-//! this phase must not add dependencies. Hyprland matches with RE2
-//! `FullMatch` plus a `negative:` prefix
-//! (`references/hyprland/src/desktop/rule/matchEngine/RegexMatchEngine.cpp:6-17`).
-//! The port keeps those two semantics — full-string match and `negative:` —
-//! but the pattern language is a small glob: `*` (any sequence, also spelled
-//! `.*`), `?` and `.` (any single character), `\x` (literal `x`), and
-//! optional leading `^` / trailing `$` anchors (no-ops under full match).
-//! RE2 constructs with no glob meaning — character classes, alternation,
-//! groups, `+`, `{m,n}` quantifiers — are rejected at construction instead of
-//! silently matching literally. Matching is case-sensitive, like RE2; Kit's
-//! current exact rule match is case-insensitive (see the bug audit).
-//!
-//! # Effect strings
-//!
-//! [`parse_effect`] accepts one Hyprland effect: a name plus whitespace
-//! separated arguments, e.g. `float`, `size 800 600`, `workspace 3`,
-//! `tag web`, `idleinhibit focus`, `opacity 0.8`, `rounding 12`. Names use
-//! Hyprland's current underscore spellings with the legacy v1/v2 aliases
-//! (`dimaround`, `noanim`, `minsize`, `pos`, `sizewindow`, ...).
-//!
-//! Boolean effects take an optional argument. Empty means true ( Hyprland's
-//! exec-string form passes `"1"` for a bare word,
-//! `WindowRule.cpp:519-528`); `1/true/yes/on` and `0/false/no/off` are also
-//! accepted. Anything else is an error — deliberately stricter than
-//! Hyprland's `truthy()` helper, which never errors and treats garbage as
-//! false (`helpers/string/StringUtils.hpp:51-62`).
-//!
-//! # Size/move dimensions
-//!
-//! Hyprland parses `size`/`move`/`min_size`/`max_size` as an *expression*
-//! vec2: two whitespace-separated muParser expressions evaluated later with
-//! variables such as `monitor_w`/`window_w`
-//! (`helpers/math/Expression.cpp:31-47`,
-//! `layout/target/WindowTarget.cpp:441-468`). Kit has no muParser, so a
-//! component is stored as one of:
-//!
-//! * `Dim::Px(i32)` — a pixel literal (`800`),
-//! * `Dim::Percent(f32)` — `50%`, a percentage of the output work-area
-//!   length on that axis (legacy Hyprland rule syntax; Kit convenience),
-//! * `Dim::Expr(String)` — any other single token (letters, `_`, operators,
-//!   parentheses), kept verbatim for a future evaluator. `[`Dim::resolve`]`
-//!   returns `None` for it.
-//!
-//! Exactly two components are required, which is stricter than Hyprland
-//! (its right-hand side absorbs the rest of the string and only fails when
-//! evaluated). `size`/`min_size`/`max_size` reject negative pixel literals
-//! here rather than at apply time (Hyprland logs and drops `< 1` limits in
-//! `WindowRuleApplicator.cpp:243-246,273-276`).
-//!
-//! # Supported effects
-//!
-//! [`RuleEffect::supported`] reports whether Kit already has a field to
-//! honour the effect today (`settings::WindowStyle`, `view::ClientEntry`).
-//! Unsupported variants still parse and resolve, so configurations port
-//! losslessly and the integrator can log what it drops. See the doc table
-//! in `docs/rules-layouts.md`.
+//! Hyprland-style window rules and layout semantics (pure logic.
 
-// Not yet called from live code paths; the integrator wires it in.
 #![allow(dead_code)]
 
 use std::fmt;
 
-/// Error for malformed effect strings and match patterns.
-///
-/// Messages name the effect and the offending token, matching the style of
-/// `expression::Error` so the config overlay can show them verbatim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
     message: String,
@@ -100,21 +27,18 @@ impl std::error::Error for ParseError {}
 
 type Result<T> = std::result::Result<T, ParseError>;
 
-/// One size/position component: pixels, percent of the work area, or a raw
-/// Hyprland expression kept for a future evaluator.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Dim {
-    /// Absolute pixels.
+
     Px(i32),
-    /// Percentage (0..=100) of the output work-area length on that axis.
+
     Percent(f32),
-    /// Verbatim expression token (`monitor_w*0.5` shape), not evaluated.
+
     Expr(String),
 }
 
 impl Dim {
-    /// Resolves to pixels against a work-area length. `Expr` needs the
-    /// muParser-style evaluator Kit does not have yet and returns `None`.
+
     #[must_use]
     pub fn resolve(&self, work_area_len: i32) -> Option<i32> {
         match self {
@@ -127,174 +51,126 @@ impl Dim {
     }
 }
 
-/// A two-component size or position (`size`, `move`, `min_size`, `max_size`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Vec2Dim {
-    /// Horizontal component.
+
     pub x: Dim,
-    /// Vertical component.
+
     pub y: Dim,
 }
 
-/// A workspace destination from a `workspace` effect.
-///
-/// Hyprland takes a workspace *string* (number, `name:<name>`,
-/// `special:<name>`, relative forms). Relative (`+1`/`-1`) and `empty` forms
-/// are rejected here; Kit only has numbered tags today.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceRef {
-    /// Numbered workspace, 1-based as written.
+
     Id(i32),
-    /// Named workspace (`name:web`, or a bare non-numeric word).
+
     Name(String),
-    /// Special workspace; empty means the default scratchpad special.
+
     Special(String),
 }
 
-/// How a window inhibits idle, from an `idleinhibit`/`idle_inhibit` effect.
-/// Mirrors `parseIdleInhibitMode` (`WindowRule.cpp:83-94`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdleInhibitMode {
-    /// Never inhibit.
+
     None,
-    /// Always inhibit.
+
     Always,
-    /// Inhibit only while focused.
+
     Focus,
-    /// Inhibit only while fullscreen.
+
     Fullscreen,
 }
 
-/// Parsed `opacity` effect. One value fills all three alphas, as in
-/// Hyprland (`WindowRule.cpp:132-135`); `overridden[i]` marks values given
-/// the `override` keyword (index 0 = active, 1 = inactive, 2 = fullscreen).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OpacityRule {
-    /// Focused alpha, 0..=1.
+
     pub active: f32,
-    /// Unfocused alpha, 0..=1.
+
     pub inactive: f32,
-    /// Fullscreen alpha, 0..=1.
+
     pub fullscreen: f32,
-    /// Per-alpha `override` flags.
+
     pub overridden: [bool; 3],
 }
 
-/// Parsed `border_color` effect: up to 10 gradient stops per side plus an
-/// optional `<n>deg` angle per side, as in `parseBorderColorRule`
-/// (`WindowRule.cpp:141-210`), minus `whole_monitor` (rejected).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BorderColorRule {
-    /// Active (focused) gradient stops, straight RGB.
+
     pub active: Vec<[f32; 3]>,
-    /// Inactive gradient stops, straight RGB.
+
     pub inactive: Vec<[f32; 3]>,
-    /// Active gradient angle in degrees.
+
     pub active_angle_deg: Option<i32>,
-    /// Inactive gradient angle in degrees.
+
     pub inactive_angle_deg: Option<i32>,
 }
 
-/// Parsed `rounding` effect: corner radii clockwise from top-left,
-/// expanded from 1-4 integers like `Rounding::parse`
-/// (`config/shared/rounding/Rounding.cpp:23-49`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoundingRule {
-    /// `[top-left, top-right, bottom-right, bottom-left]`.
+
     pub corners: [i32; 4],
-    /// The legacy trailing `!` (`rounding! 12`): force the radius. Kit's
-    /// single-radius border treats it as a no-op marker.
+
     pub force: bool,
 }
 
-/// Parsed `fullscreen_state`/`fullscreenstate` effect
-/// (`WindowRule.cpp:61-81`): internal mode required, client mode optional.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FullscreenState {
-    /// Internal fullscreen mode.
+
     pub internal: i32,
-    /// Client fullscreen mode, if given.
+
     pub client: Option<i32>,
 }
 
-/// One Hyprland window-rule effect.
-///
-/// `Float`/`Tile` are separate variants because Hyprland has separate
-/// effect keys that both write the same static field
-/// (`WindowRuleApplicator.cpp:464-471`); resolution treats them as one kind.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RuleEffect {
-    /// `float` — start floating. Supported: `WindowStyle.floating`.
+
     Float,
-    /// `tile` — start tiled. Supported: `WindowStyle.floating = false`.
+
     Tile,
-    /// `fullscreen [bool]` — start fullscreen. Supported: `ClientEntry.fullscreen`.
+
     Fullscreen(bool),
-    /// `maximize [bool]` — start maximized. Supported: `ClientEntry.maximized`.
+
     Maximize(bool),
-    /// `fullscreen_state <internal> [client]`. Not supported: Kit has no
-    /// internal/client mode pair, only the two booleans above.
+
     FullscreenState(FullscreenState),
-    /// `pin [bool]` — keep on every workspace. Not supported: the closest
-    /// Kit field is `ClientEntry.global` (visible on every tag), which is
-    /// not the same contract.
+
     Pin(bool),
-    /// `noanim [bool]` — skip open/close animations. Supported:
-    /// `ClientEntry.noanimation`.
+
     NoAnim(bool),
-    /// `dimaround [bool]` / `dim_around`. Not supported: Kit has no
-    /// dim-around render path.
+
     DimAround(bool),
-    /// `idleinhibit <none|always|focus|fullscreen>`. Not supported as a
-    /// rule: Kit's idle-inhibit handling is client-protocol driven only.
+
     IdleInhibit(IdleInhibitMode),
-    /// `size <w> <h>` / legacy `sizewindow`. Supported for floating
-    /// windows via `ClientEntry.float_size`; the tiled "pseudo size"
-    /// meaning is not carried over.
+
     Size(Vec2Dim),
-    /// `min_size <w> <h>` / `minsize`. Not supported: no per-client
-    /// min/max size fields in Kit.
+
     MinSize(Vec2Dim),
-    /// `max_size <w> <h>` / `maxsize`. Not supported, see `MinSize`.
+
     MaxSize(Vec2Dim),
-    /// `move <x> <y>` / legacy `pos`. Not supported: Kit has no initial
-    /// placement field (closest is the remembered free position).
+
     Move(Vec2Dim),
-    /// `center [bool]`. Not supported: no center-on-map field.
+
     Center(bool),
-    /// `workspace <id|name:x|special:x>`. Supported for numbered ids
-    /// within the tag count (`ClientEntry.tags`); names map to Kit's
-    /// special-name plumbing only partially.
+
     Workspace(WorkspaceRef),
-    /// `monitor <name>`. Not supported: Kit is single-output today.
+
     Monitor(String),
-    /// `tag <tag>` — raw string kept, including Hyprland's `+tag` add,
-    /// `-tag` remove and `tag*` prefix-remove forms
-    /// (`WindowRuleApplicator.cpp:216-224`). Not supported: Kit client
-    /// tags are a workspace bitmask, not a string label set.
+
     Tag(String),
-    /// `opacity <a> [a [a]] [override...]`. Supported:
-    /// `WindowStyle.opacity` (active alpha; inactive/fullscreen alphas
-    /// have no per-rule field today).
+
     Opacity(OpacityRule),
-    /// `border_color <colors...> [angle]`. Supported into
-    /// `WindowStyle.border_color`/`border_gradient*`/`border_angle`;
-    /// `whole_monitor` is rejected at parse time.
+
     BorderColor(BorderColorRule),
-    /// `rounding[!] <1-4 non-negative ints, max 100>`. Supported into
-    /// `WindowStyle.border_radius` using the top-left corner; non-uniform
-    /// corners are lossy.
+
     Rounding(RoundingRule),
-    /// `border_size <px>`. Supported: `WindowStyle.border_width`.
+
     BorderSize(i32),
-    /// `noshadow [bool]`. Supported: `WindowStyle.shadow_enabled = !value`.
+
     NoShadow(bool),
 }
 
 impl RuleEffect {
-    /// Whether Kit already has a field that can honour this effect today.
-    /// Unsupported effects still parse and resolve; the integrator applies
-    /// what it can and logs the rest (see [`ResolvedEffects::unsupported`]).
+
     #[must_use]
     pub const fn supported(&self) -> bool {
         matches!(
@@ -314,7 +190,6 @@ impl RuleEffect {
         )
     }
 
-    /// Hyprland effect name, for logging dropped effects.
     #[must_use]
     pub const fn kind(&self) -> &'static str {
         match self {
@@ -344,13 +219,6 @@ impl RuleEffect {
     }
 }
 
-/// Parses one Hyprland window-rule effect string.
-///
-/// Accepts `name args...` with the legacy aliases documented on
-/// [`RuleEffect`]. Returns an error naming the effect and the bad token for
-/// unknown names, wrong argument counts, out-of-range values, and malformed
-/// numbers/colors. See the module docs for the deliberate divergences from
-/// Hyprland's never-error boolean and expression parsing.
 pub fn parse_effect(s: &str) -> Result<RuleEffect> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -416,8 +284,6 @@ pub fn parse_effect(s: &str) -> Result<RuleEffect> {
     }
 }
 
-/// Optional boolean argument: empty is true, as in Hyprland's exec-string
-/// form; otherwise exactly one of the truthy/falsy tokens.
 fn bool_arg(name: &str, rest: &str) -> Result<bool> {
     let mut tokens = rest.split_whitespace();
     match tokens.next() {
@@ -451,7 +317,7 @@ fn single_token<'a>(name: &str, rest: &'a str) -> Result<&'a str> {
 }
 
 fn parse_idle_inhibit(raw: &str) -> Result<IdleInhibitMode> {
-    // Hyprland: exact strings only, error otherwise (WindowRule.cpp:83-94).
+
     match raw {
         "none" => Ok(IdleInhibitMode::None),
         "always" => Ok(IdleInhibitMode::Always),
@@ -464,7 +330,7 @@ fn parse_idle_inhibit(raw: &str) -> Result<IdleInhibitMode> {
 }
 
 fn parse_fullscreen_state(rest: &str) -> Result<FullscreenState> {
-    // Hyprland: CVarList2 over whitespace (WindowRule.cpp:61-81).
+
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     if tokens.is_empty() || tokens.len() > 2 {
         return Err(ParseError::new(format!(
@@ -525,9 +391,7 @@ fn parse_dim(name: &str, token: &str, signed: bool) -> Result<Dim> {
         }
         return Ok(Dim::Px(value));
     }
-    // Expression token, kept verbatim. Restrict to the muParser-ish
-    // alphabet so obvious garbage (`800,600`, `foo;bar`) is a parse error
-    // instead of a late evaluation failure.
+
     let valid = token
         .chars()
         .next()
@@ -590,12 +454,7 @@ fn parse_workspace(token: &str) -> Result<WorkspaceRef> {
 }
 
 fn parse_opacity(rest: &str) -> Result<OpacityRule> {
-    // Modeled on parseOpacityRule (WindowRule.cpp:96-139): number tokens
-    // fill active/inactive/fullscreen in order, `override` flags the most
-    // recent value. Divergence: Hyprland's raw-string parser flags the
-    // *next* alpha after a number (its index is incremented before the
-    // override check), which reads as an off-by-one; here `override`
-    // applies to the value it follows, e.g. `opacity 0.8 override`.
+
     let mut alphas = [0.0f32; 3];
     let mut overridden = [false; 3];
     let mut count = 0usize;
@@ -647,12 +506,7 @@ fn parse_opacity(rest: &str) -> Result<OpacityRule> {
 }
 
 fn parse_border_color(rest: &str) -> Result<BorderColorRule> {
-    // Modeled on parseBorderColorRule (WindowRule.cpp:141-210), minus
-    // `whole_monitor`. Two bare colors mean active+inactive (line 148);
-    // otherwise colors before a `<n>deg` token are active, after it
-    // inactive. Colors must not contain spaces (`rgb(1,2,3)`, not
-    // `rgb(1, 2, 3)`) because tokenisation is whitespace-based, as in
-    // Hyprland's VarList.
+
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     if tokens.is_empty() {
         return Err(ParseError::new(
@@ -710,12 +564,6 @@ fn parse_border_color(rest: &str) -> Result<BorderColorRule> {
     Ok(rule)
 }
 
-/// Parses one Hyprland color token to straight RGB, following
-/// `ParserUtils::parseColor` (`config/shared/parserUtils/ParserUtils.cpp:23-132`):
-/// `#rgb`, `#rrggbb`, `#rrggbbaa`, `0xAARRGGBB`/`0xRRGGBB`, `rgb(...)` /
-/// `rgba(...)` (alpha ignored, matching Kit's serde color convention), and
-/// bare decimal numbers (low 24 bits as RRGGBB). Named colors do not exist
-/// in Hyprland and are rejected.
 fn parse_color(raw: &str, token: &str) -> Result<[f32; 3]> {
     fn byte(hex: &str) -> Result<u32> {
         u32::from_str_radix(hex, 16)
@@ -791,9 +639,7 @@ fn parse_color(raw: &str, token: &str) -> Result<[f32; 3]> {
 }
 
 fn parse_rounding(rest: &str, force: bool) -> Result<RoundingRule> {
-    // Modeled on Rounding::parse (Rounding.cpp:23-49) with the config-value
-    // cap of 100 (Rounding.hpp:14, WindowRuleEffectContainer.cpp:138).
-    // A leading '+' is stripped per component (Rounding.cpp:13-21).
+
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     if tokens.is_empty() || tokens.len() > 4 {
         return Err(ParseError::new(format!(
@@ -855,20 +701,16 @@ enum PatternToken {
     AnySeq,
 }
 
-/// A compiled full-match glob pattern (see the module docs for the
-/// language). Built by [`Pattern::new`], which rejects RE2 constructs the
-/// glob cannot express.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pattern {
-    /// Original pattern text, including any `negative:` prefix.
+
     source: String,
     negative: bool,
     tokens: Vec<PatternToken>,
 }
 
 impl Pattern {
-    /// Compiles a pattern. `negative:` inverts the match, as in Hyprland's
-    /// `CRegexMatchEngine` (`RegexMatchEngine.cpp:6-17`).
+
     pub fn new(pattern: &str) -> Result<Self> {
         let (negative, body) = match pattern.strip_prefix("negative:") {
             Some(rest) => (true, rest),
@@ -877,7 +719,7 @@ impl Pattern {
         let chars: Vec<char> = body.chars().collect();
         let mut tokens = Vec::new();
         let mut i = 0usize;
-        // Leading ^ / trailing $ are no-ops under full-match semantics.
+
         if chars.first() == Some(&'^') {
             i = 1;
         }
@@ -915,20 +757,16 @@ impl Pattern {
         })
     }
 
-    /// The original pattern text.
     #[must_use]
     pub fn source(&self) -> &str {
         &self.source
     }
 
-    /// Whether this pattern was `negative:`-prefixed.
     #[must_use]
     pub const fn is_negative(&self) -> bool {
         self.negative
     }
 
-    /// Full-string match, inverted for `negative:` patterns. Iterative
-    /// star-backtracking over tokens (same shape as `expression::glob_match`).
     #[must_use]
     pub fn matches(&self, text: &str) -> bool {
         let text: Vec<char> = text.chars().collect();
@@ -960,19 +798,16 @@ impl Pattern {
     }
 }
 
-/// Class + title matcher. Both present means both must match (AND), like
-/// Hyprland's per-property match engines returning false on the first miss
-/// (`WindowRule.cpp:392-493`). Absent fields match everything.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RuleMatcher {
-    /// App id / class pattern, if specified.
+
     pub class: Option<Pattern>,
-    /// Title pattern, if specified.
+
     pub title: Option<Pattern>,
 }
 
 impl RuleMatcher {
-    /// Builds a matcher from optional class/title patterns.
+
     pub fn new(class: Option<&str>, title: Option<&str>) -> Result<Self> {
         Ok(Self {
             class: class.map(Pattern::new).transpose()?,
@@ -980,7 +815,6 @@ impl RuleMatcher {
         })
     }
 
-    /// Whether both specified patterns match.
     #[must_use]
     pub fn matches(&self, class: &str, title: &str) -> bool {
         self.class.as_ref().is_none_or(|p| p.matches(class))
@@ -988,26 +822,20 @@ impl RuleMatcher {
     }
 }
 
-/// One window rule: a matcher plus effects applied in order when it hits.
-///
-/// `enabled = false` rules are skipped by [`apply_rules`]. Hyprland's named
-/// Lua rules replace a previous rule of the same name
-/// (`LuaBindingsConfigRules.cpp:1138-1147`); replacement policy belongs to
-/// the config layer, not this type.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowRule {
-    /// Optional rule name for config replacement/logging.
+
     pub name: Option<String>,
-    /// Disabled rules never match.
+
     pub enabled: bool,
-    /// Class/title matcher.
+
     pub matcher: RuleMatcher,
-    /// Effects in application order.
+
     pub effects: Vec<RuleEffect>,
 }
 
 impl WindowRule {
-    /// Creates an enabled rule with the given matcher and effects.
+
     #[must_use]
     pub fn new(matcher: RuleMatcher, effects: Vec<RuleEffect>) -> Self {
         Self {
@@ -1030,12 +858,6 @@ impl Default for WindowRule {
     }
 }
 
-/// Collects the effects of every matching rule, in rule order.
-///
-/// This is Hyprland's accumulation semantics: `readStaticRules` applies
-/// *all* matching rules in registration order, each overwriting the same
-/// fields (`WindowRuleApplicator.cpp:567-584`). It is deliberately unlike
-/// Kit's current first-match-wins `Settings::rule_for`.
 #[must_use]
 pub fn apply_rules(rules: &[WindowRule], class: &str, title: &str) -> Vec<RuleEffect> {
     let mut effects = Vec::new();
@@ -1047,61 +869,54 @@ pub fn apply_rules(rules: &[WindowRule], class: &str, title: &str) -> Vec<RuleEf
     effects
 }
 
-/// Effects after last-wins resolution by kind. Every field is `None` when
-/// no matching rule set it. `tags` is the exception: tag effects
-/// accumulate in order (Hyprland pushes each dynamic tag,
-/// `WindowRuleApplicator.cpp:216-225`), they do not overwrite.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResolvedEffects {
-    /// Floating state: `Float` sets true, `Tile` false; later wins.
+
     pub floating: Option<bool>,
-    /// Fullscreen state.
+
     pub fullscreen: Option<bool>,
-    /// Maximized state.
+
     pub maximize: Option<bool>,
-    /// Fullscreen mode pair, independent of the booleans above.
+
     pub fullscreen_state: Option<FullscreenState>,
-    /// Pin state.
+
     pub pin: Option<bool>,
-    /// No-animation state.
+
     pub no_anim: Option<bool>,
-    /// Dim-around state.
+
     pub dim_around: Option<bool>,
-    /// Idle-inhibit mode.
+
     pub idle_inhibit: Option<IdleInhibitMode>,
-    /// Requested size.
+
     pub size: Option<Vec2Dim>,
-    /// Minimum size.
+
     pub min_size: Option<Vec2Dim>,
-    /// Maximum size.
+
     pub max_size: Option<Vec2Dim>,
-    /// Requested position.
+
     pub position: Option<Vec2Dim>,
-    /// Center-on-map state.
+
     pub center: Option<bool>,
-    /// Workspace destination.
+
     pub workspace: Option<WorkspaceRef>,
-    /// Monitor destination.
+
     pub monitor: Option<String>,
-    /// Accumulated tag strings, raw (including any `+`/`-`/`*` forms).
+
     pub tags: Vec<String>,
-    /// Opacity alphas.
+
     pub opacity: Option<OpacityRule>,
-    /// Border colors/gradient.
+
     pub border_color: Option<BorderColorRule>,
-    /// Corner rounding.
+
     pub rounding: Option<RoundingRule>,
-    /// Border width.
+
     pub border_size: Option<i32>,
-    /// Shadow visibility (`NoShadow(v)` resolves to `!v`).
+
     pub shadow_enabled: Option<bool>,
-    /// Effects Kit cannot honour yet, in order, for logging.
+
     pub unsupported: Vec<RuleEffect>,
 }
 
-/// Resolves an ordered effect list last-wins per kind. `Float` and `Tile`
-/// are one kind; `Fullscreen`, `Maximize` and `FullscreenState` are three
-/// kinds (separate static fields in Hyprland). Tag effects accumulate.
 #[must_use]
 pub fn resolve(effects: &[RuleEffect]) -> ResolvedEffects {
     let mut resolved = ResolvedEffects::default();
@@ -1138,15 +953,7 @@ pub fn resolve(effects: &[RuleEffect]) -> ResolvedEffects {
 }
 
 impl ResolvedEffects {
-    /// Mirrors `settings::WindowStyle` field-for-field for the fields a
-    /// rule can reach today: floating, border width/radius/color/gradient/
-    /// angle, shadow visibility, and opacity. Everything else stays
-    /// `None` (untouched), exactly like a merged `WindowStyle`.
-    ///
-    /// Lossy corners, documented: the inactive border color has no solid
-    /// field in `WindowStyle`, so it maps to `border_gradient_unfocused`;
-    /// a multi-stop active gradient maps to `border_gradient` instead of
-    /// `border_color`; non-uniform rounding maps the top-left corner.
+
     #[must_use]
     pub fn window_style(&self) -> crate::settings::WindowStyle {
         let mut style = crate::settings::WindowStyle::default();
@@ -1172,70 +979,42 @@ impl ResolvedEffects {
     }
 }
 
-/// Pure Hyprland layout semantics: dwindle split decisions and master
-/// placement over integer rectangles.
-///
-/// These are ports to wire into `kit-layout` later (exact mapping in
-/// `docs/rules-layouts.md`); they intentionally mirror Hyprland's
-/// node-insertion behaviour rather than kit-layout's stateless rebuild:
-///
-/// * Dwindle (`layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp`): each
-///   new window splits the *newest* window's box; the split axis comes
-///   from `box.h * split_width_multiplier > box.w` (line 36, 149-150)
-///   unless `preserve_split` keeps the node's previous axis or
-///   `smart_split` picks the axis — and which side the new window lands
-///   on — from the cursor position (lines 182-212). The per-node split
-///   ratio is Hyprland's `default_split_ratio` in `0.1..=1.9` where the
-///   first child gets `length / 2 * ratio` (lines 47, 52), i.e. exactly
-///   twice a `0.05..=0.95` fraction.
-/// * Master (`layout/algorithm/tiled/master/MasterAlgorithm.cpp`): the
-///   master side gets `mfact` of the work area (clamped `0.05..=0.95` on
-///   resize, lines 370, 805). With `new_status = master` the new window
-///   becomes master and the old master is demoted *in place* (lines
-///   236-246) — stack order is otherwise unchanged.
-/// * Scrolling focus-neighbour behaviour is out of scope here; see the
-///   doc comment in `docs/rules-layouts.md`.
 pub mod layout_semantics {
-    /// An integer rectangle. `w`/`h` are expected non-negative; functions
-    /// here clamp them when splitting.
+
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct IRect {
-        /// Left edge.
+
         pub x: i32,
-        /// Top edge.
+
         pub y: i32,
-        /// Width.
+
         pub w: i32,
-        /// Height.
+
         pub h: i32,
     }
 
     impl IRect {
-        /// Creates a rectangle.
+
         #[must_use]
         pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
             Self { x, y, w, h }
         }
 
-        /// Right edge.
         #[must_use]
         pub const fn right(&self) -> i32 {
             self.x.saturating_add(self.w)
         }
 
-        /// Bottom edge.
         #[must_use]
         pub const fn bottom(&self) -> i32 {
             self.y.saturating_add(self.h)
         }
 
-        /// Area in pixels (0 for negative extents).
         #[must_use]
         pub fn area(&self) -> i64 {
             i64::from(self.w.max(0)) * i64::from(self.h.max(0))
         }
 
-        /// Whether the interiors overlap (touching edges do not count).
         #[must_use]
         pub const fn overlaps(&self, other: &Self) -> bool {
             self.x < other.right()
@@ -1245,23 +1024,20 @@ pub mod layout_semantics {
         }
     }
 
-    /// Outer/inner gaps, mirroring `kit_layout::Gaps` but integer.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct LayoutGaps {
-        /// Horizontal outer gap.
+
         pub outer_x: i32,
-        /// Vertical outer gap.
+
         pub outer_y: i32,
-        /// Horizontal inner gap (between side-by-side tiles).
+
         pub inner_x: i32,
-        /// Vertical inner gap (between stacked tiles).
+
         pub inner_y: i32,
     }
 
     impl LayoutGaps {
-        /// The area after outer gaps, each capped at half the axis so a
-        /// huge gap collapses the area instead of inverting it (same rule
-        /// as `kit_layout::util::tiled_area`).
+
         #[must_use]
         pub fn apply_outer(&self, area: IRect) -> IRect {
             let ox = self.outer_x.max(0).min(area.w.max(0) / 2);
@@ -1275,35 +1051,25 @@ pub mod layout_semantics {
         }
     }
 
-    /// Which way one dwindle box splits. `SideBySide` is Hyprland
-    /// `splitTop = false` (children left/right); `TopBottom` is
-    /// `splitTop = true`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SplitAxis {
-        /// Children placed left and right.
+
         SideBySide,
-        /// Children placed top and bottom.
+
         TopBottom,
     }
 
-    /// Hyprland dwindle options (`dwindle:` config group).
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct DwindleOptions {
-        /// Per-node split ratio in Hyprland units `0.1..=1.9` (default
-        /// 1.0 = halves). The first child gets `length / 2 * ratio`.
+
         pub split_ratio: f32,
-        /// Aspect multiplier for auto splits (default 1.0, Hyprland range
-        /// `0.1..=3.0`): split top/bottom when `h * multiplier > w`.
+
         pub split_width_multiplier: f32,
-        /// Keep a node's previous split axis regardless of its new aspect
-        /// (`dwindle:preserve_split`).
+
         pub preserve_split: bool,
-        /// Choose axis and side from the cursor position
-        /// (`dwindle:smart_split`); needs per-split cursors, see
-        /// [`dwindle_rects_with_axes`].
+
         pub smart_split: bool,
-        /// Forced axis for every split (`dwindle:force_split` man-machine
-        /// forms), if set.
+
         pub force_axis: Option<SplitAxis>,
     }
 
@@ -1319,8 +1085,6 @@ pub mod layout_semantics {
         }
     }
 
-    /// The split ratio as a `0.05..=0.95` fraction — the form kit-layout's
-    /// `LayoutOptions::dwindle_split_ratio` uses.
     #[must_use]
     pub fn dwindle_fraction(opts: &DwindleOptions) -> f32 {
         let ratio = if opts.split_ratio.is_finite() {
@@ -1331,11 +1095,6 @@ pub mod layout_semantics {
         ratio / 2.0
     }
 
-    /// Picks the split axis for one box: forced axis first, then the
-    /// preserved previous axis, then the aspect rule
-    /// `h * split_width_multiplier > w` selects top/bottom
-    /// (`DwindleAlgorithm.cpp:36,149-150`). Note the strict `>`: a square
-    /// box at multiplier 1 splits side-by-side.
     #[must_use]
     pub fn dwindle_axis(
         area: IRect,
@@ -1362,13 +1121,6 @@ pub mod layout_semantics {
         }
     }
 
-    /// Hyprland `smart_split` decision for a box and an absolute cursor
-    /// point (`DwindleAlgorithm.cpp:182-212`): the cursor's offset from the
-    /// box centre, compared against the box proportions, picks both the
-    /// axis and whether the *new* window becomes the first child.
-    ///
-    /// Returns `(axis, new_window_is_first)`. A cursor exactly on the
-    /// centre falls back to the aspect rule with the existing window first.
     #[must_use]
     pub fn smart_split(area: IRect, cursor: (i32, i32)) -> (SplitAxis, bool) {
         let w = area.w.max(0);
@@ -1383,8 +1135,7 @@ pub mod layout_semantics {
             };
             return (axis, false);
         }
-        // |slope| < h/w means the cursor is mostly left/right of centre.
-        // dx == 0 gives an infinite slope, i.e. the vertical branch.
+
         let horizontal = if dx == 0 {
             false
         } else {
@@ -1403,11 +1154,6 @@ pub mod layout_semantics {
         }
     }
 
-    /// Splits `len` into `(first, gap_used, second)` at `fraction`
-    /// (0..=1) of the gap-reduced length. The whole inner gap sits between
-    /// the children — kit-layout's model (`util::split_pair`), which
-    /// differs from Hyprland's gap handling (gaps are applied by the Space
-    /// around the work area, nodes fill it exactly) by at most half a gap.
     fn split_len(len: i32, gap: i32, fraction: f64) -> (i32, i32, i32) {
         let len = len.max(0);
         let gap_used = gap.max(0).min(len);
@@ -1446,16 +1192,6 @@ pub mod layout_semantics {
         }
     }
 
-    /// Dwindle rectangles in input order, plus the split axis chosen at
-    /// each step (for `preserve_split` history on the next call).
-    ///
-    /// `cursors[i]` is the absolute cursor used for split `i` (the split
-    /// that opens window `i + 1`) when `opts.smart_split`; missing entries
-    /// fall back to [`dwindle_axis`]. `previous[i]` is the axis split `i`
-    /// used last time, honoured only with `preserve_split`. Note that
-    /// Hyprland's tree keeps node identity across closes, so its preserved
-    /// axes survive removals; this list-order port renumbers steps, which
-    /// the integrator must accept or replace with a persistent tree.
     #[must_use]
     pub fn dwindle_rects_with_axes(
         area: IRect,
@@ -1504,8 +1240,6 @@ pub mod layout_semantics {
         (rects, axes)
     }
 
-    /// Dwindle rectangles in input (arrival) order. See
-    /// [`dwindle_rects_with_axes`].
     #[must_use]
     pub fn dwindle_rects(
         area: IRect,
@@ -1517,22 +1251,15 @@ pub mod layout_semantics {
         dwindle_rects_with_axes(area, count, opts, gaps, cursors, &[]).0
     }
 
-    /// Hyprland master options (`master:` config group).
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct MasterOptions {
-        /// Fraction of the main axis given to the master side, clamped to
-        /// `0.05..=0.95` (Hyprland's resize clamp,
-        /// `MasterAlgorithm.cpp:370,805`; the raw config value allows
-        /// `0..=1`, `ConfigValues.cpp:813`). Kit clamps `0.1..=0.9` today.
+
         pub mfact: f32,
-        /// Number of master slots. Hyprland normally keeps one master
-        /// (`addmaster` can add more); 0 puts every window in the stack.
+
         pub master_count: usize,
-        /// New windows become master (`new_status = master`), demoting the
-        /// old master in place. Hyprland's default is `slave` (false).
+
         pub new_is_master: bool,
-        /// Masters in a row on top (`orientation = top/bottom`) instead of
-        /// a column on the left.
+
         pub vertical: bool,
     }
 
@@ -1547,11 +1274,6 @@ pub mod layout_semantics {
         }
     }
 
-    /// Tiling order for `count` windows given in arrival order (oldest
-    /// first). With `new_is_master`, the newest window leads and the rest
-    /// keep arrival order — the old master is demoted in place, not moved
-    /// to the end of the stack (`MasterAlgorithm.cpp:236-246`). Contrast
-    /// kit-layout, which reverses the whole list.
     #[must_use]
     pub fn master_order(count: usize, new_is_master: bool) -> Vec<usize> {
         let mut order: Vec<usize> = (0..count).collect();
@@ -1561,9 +1283,6 @@ pub mod layout_semantics {
         order
     }
 
-    /// Evenly slices the cross axis `count` ways with `gap` between
-    /// slices; remainder pixels go to the earliest slices so the slices
-    /// plus gaps cover `total` exactly.
     fn linear_slices(total: i32, count: usize, gap: i32) -> Vec<(i32, i32)> {
         if count == 0 {
             return Vec::new();
@@ -1589,10 +1308,6 @@ pub mod layout_semantics {
         slices
     }
 
-    /// Master-layout rectangles in *arrival* order (oldest first), applying
-    /// [`master_order`] internally. The first `master_count` windows in
-    /// tiling order are masters; the rest stack. A single window — or all
-    /// windows being masters — fills the gapped area.
     #[must_use]
     pub fn master_rects(
         area: IRect,
@@ -1674,8 +1389,6 @@ mod tests {
     use super::layout_semantics::*;
     use super::*;
 
-    // --- parse_effect: booleans ---
-
     #[test]
     fn parses_bare_and_valued_booleans() {
         assert_eq!(parse_effect("float").unwrap(), RuleEffect::Float);
@@ -1724,8 +1437,6 @@ mod tests {
         assert!(parse_effect("frobnicate").is_err());
         assert!(parse_effect("float!").is_err());
     }
-
-    // --- parse_effect: dimensions ---
 
     #[test]
     fn parses_size_move_and_limits() {
@@ -1792,8 +1503,6 @@ mod tests {
         assert_eq!(Dim::Percent(33.3).resolve(1000), Some(333));
         assert_eq!(Dim::Expr("monitor_w/2".to_owned()).resolve(1000), None);
     }
-
-    // --- parse_effect: workspace/tag/idle/fullscreen_state ---
 
     #[test]
     fn parses_workspace_forms() {
@@ -1869,8 +1578,6 @@ mod tests {
         assert!(parse_effect("fullscreen_state x").is_err());
         assert!(parse_effect("fullscreen_state 1 2 3").is_err());
     }
-
-    // --- parse_effect: opacity/border color/rounding/border size ---
 
     #[test]
     fn parses_opacity_forms() {
@@ -2028,8 +1735,6 @@ mod tests {
         assert!(parse_effect("border_size -1").is_err());
     }
 
-    // --- matcher ---
-
     #[test]
     fn matcher_is_full_match_and_case_sensitive() {
         let firefox = Pattern::new("firefox").unwrap();
@@ -2080,8 +1785,6 @@ mod tests {
         let empty = RuleMatcher::default();
         assert!(empty.matches("anything", "at all"));
     }
-
-    // --- apply_rules + resolve ---
 
     #[test]
     fn empty_rule_list_resolves_to_nothing() {
@@ -2149,7 +1852,7 @@ mod tests {
                 y: Dim::Px(200)
             })
         );
-        // Tags accumulate, they do not overwrite.
+
         assert_eq!(resolved.tags, vec!["a".to_owned(), "b".to_owned()]);
         assert_eq!(resolved.shadow_enabled, Some(true));
     }
@@ -2194,12 +1897,10 @@ mod tests {
         assert_eq!(style.border_color, Some([1.0, 0.0, 0.0]));
         assert_eq!(style.border_gradient_unfocused, Some(vec![[0.0, 1.0, 0.0]]));
         assert_eq!(style.shadow_enabled, Some(false));
-        // Untouched fields stay unset.
+
         assert_eq!(style.game_mode, None);
         assert_eq!(style.titlebar, None);
     }
-
-    // --- layout: dwindle ---
 
     fn assert_non_overlapping_inside(rects: &[IRect], area: IRect) {
         for (i, a) in rects.iter().enumerate() {
@@ -2249,12 +1950,11 @@ mod tests {
     fn dwindle_two_windows_split_by_ratio() {
         let area = IRect::new(0, 0, 100, 80);
         let gaps = LayoutGaps::default();
-        // 100x80: h*1 > w is false, so side-by-side at ratio 1.0 (halves).
+
         let rects = dwindle_rects(area, 2, &DwindleOptions::default(), &gaps, &[]);
         assert_eq!(rects[0], IRect::new(0, 0, 50, 80));
         assert_eq!(rects[1], IRect::new(50, 0, 50, 80));
 
-        // Hyprland ratio 1.9 clamps to a 0.95 fraction.
         let opts = DwindleOptions {
             split_ratio: 1.9,
             ..DwindleOptions::default()
@@ -2263,7 +1963,6 @@ mod tests {
         assert_eq!(rects[0].w, 95);
         assert_eq!(rects[1], IRect::new(95, 0, 5, 80));
 
-        // Tall area splits top/bottom.
         let tall = IRect::new(0, 0, 40, 100);
         let rects = dwindle_rects(tall, 2, &DwindleOptions::default(), &gaps, &[]);
         assert_eq!(rects[0], IRect::new(0, 0, 40, 50));
@@ -2283,26 +1982,25 @@ mod tests {
 
         let three = dwindle_rects(area, 3, &opts, &gaps, &[]);
         assert_non_overlapping_inside(&three, area);
-        // 100x80 -> side split (48 + 4 gap + 48); 48x80 -> top/bottom.
+
         assert_eq!(three[0], IRect::new(0, 0, 48, 80));
         assert_eq!(three[1], IRect::new(52, 0, 48, 38));
         assert_eq!(three[2], IRect::new(52, 42, 48, 38));
-        // Cover: 8000 - gap strips (4*80 + 48*4) = 7488.
+
         assert_eq!(three.iter().map(IRect::area).sum::<i64>(), 7488);
 
         let four = dwindle_rects(area, 4, &opts, &gaps, &[]);
         assert_non_overlapping_inside(&four, area);
-        // Fourth window splits the 48x38 box side-by-side: (48-4)/2 = 22.
+
         assert_eq!(four[2], IRect::new(52, 42, 22, 38));
         assert_eq!(four[3], IRect::new(78, 42, 22, 38));
-        // 8000 - (4*80 + 48*4 + 4*38) = 7336.
+
         assert_eq!(four.iter().map(IRect::area).sum::<i64>(), 7336);
     }
 
     #[test]
     fn dwindle_preserve_split_keeps_previous_axis() {
-        // Square area: first split side-by-side (strict >), leaving a
-        // 50x100 box whose aspect would now choose top/bottom.
+
         let area = IRect::new(0, 0, 100, 100);
         let gaps = LayoutGaps::default();
         let square = IRect::new(0, 0, 100, 100);
@@ -2338,7 +2036,6 @@ mod tests {
         assert_eq!(rects[2], IRect::new(75, 0, 25, 100));
         assert_non_overlapping_inside(&rects, area);
 
-        // Without preserve, the same box splits top/bottom.
         let (rects, axes) =
             dwindle_rects_with_axes(area, 3, &DwindleOptions::default(), &gaps, &[], &[]);
         assert_eq!(axes, vec![SplitAxis::SideBySide, SplitAxis::TopBottom]);
@@ -2348,15 +2045,15 @@ mod tests {
     #[test]
     fn smart_split_picks_axis_and_side_from_cursor() {
         let area = IRect::new(0, 0, 100, 100);
-        // Right of centre, shallow slope: side-by-side, new window second.
+
         assert_eq!(smart_split(area, (90, 55)), (SplitAxis::SideBySide, false));
-        // Left of centre: side-by-side, new window first.
+
         assert_eq!(smart_split(area, (10, 55)), (SplitAxis::SideBySide, true));
-        // Below centre, steep slope: top/bottom, new window second.
+
         assert_eq!(smart_split(area, (55, 90)), (SplitAxis::TopBottom, false));
-        // Above centre: top/bottom, new window first.
+
         assert_eq!(smart_split(area, (55, 10)), (SplitAxis::TopBottom, true));
-        // Exactly on centre: aspect fallback (square -> side-by-side).
+
         assert_eq!(smart_split(area, (50, 50)), (SplitAxis::SideBySide, false));
     }
 
@@ -2367,8 +2064,7 @@ mod tests {
             smart_split: true,
             ..DwindleOptions::default()
         };
-        // Cursor left of centre when the second window opens: the new
-        // window takes the left half.
+
         let rects = dwindle_rects(area, 2, &opts, &LayoutGaps::default(), &[(10, 40)]);
         assert_eq!(rects[0], IRect::new(50, 0, 50, 80));
         assert_eq!(rects[1], IRect::new(0, 0, 50, 80));
@@ -2390,8 +2086,6 @@ mod tests {
         assert_eq!(rects[0], IRect::new(0, 0, 100, 40));
         assert_eq!(rects[1], IRect::new(0, 40, 100, 40));
     }
-
-    // --- layout: master ---
 
     #[test]
     fn master_first_window_gets_mfact_of_width() {
@@ -2419,8 +2113,7 @@ mod tests {
             new_is_master: true,
             ..MasterOptions::default()
         };
-        // Arrival order [0,1,2]: window 2 is the newest master (600 wide,
-        // left); windows 0 and 1 stack in their original order.
+
         let rects = master_rects(area, 3, &opts, &LayoutGaps::default());
         assert_eq!(rects[2], IRect::new(0, 0, 600, 600));
         assert_eq!(rects[0], IRect::new(600, 0, 400, 300));
@@ -2435,7 +2128,7 @@ mod tests {
             ..MasterOptions::default()
         };
         let rects = master_rects(area, 2, &opts, &LayoutGaps::default());
-        assert_eq!(rects[0].w, 950); // clamped to 0.95
+        assert_eq!(rects[0].w, 950);
 
         let opts = MasterOptions {
             master_count: 0,
@@ -2475,7 +2168,7 @@ mod tests {
             ..MasterOptions::default()
         };
         let rects = master_rects(area, 3, &opts, &gaps);
-        // Main axis height 600: master (600-10)*0.5 = 295, gap 10, stack 295.
+
         assert_eq!(rects[0], IRect::new(0, 0, 800, 295));
         assert_eq!(rects[1], IRect::new(0, 305, 400, 295));
         assert_eq!(rects[2], IRect::new(400, 305, 400, 295));

@@ -1,31 +1,24 @@
 //! XCursor theme loading for compositor-drawn cursors.
-//!
-//! Only the compositor's fallback cursor comes from here. A client that
-//! publishes a cursor surface (GTK, Qt, games) keeps its own image; Kit draws
-//! that surface unchanged.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// One decoded cursor image. `pixels` are little-endian ARGB bytes, which map
-/// to Smithay's `Fourcc::Argb8888` without conversion.
 #[derive(Clone, Debug)]
 pub struct Image {
-    /// Pixel width.
+
     pub width: i32,
-    /// Pixel height.
+
     pub height: i32,
-    /// Hotspot x from the top-left.
+
     pub xhot: i32,
-    /// Hotspot y from the top-left.
+
     pub yhot: i32,
-    /// Nominal size declared by the theme.
+
     pub nominal: u32,
-    /// ARGB pixels, top-down.
+
     pub pixels: Vec<u8>,
 }
 
-/// A resolved XCursor theme.
 #[derive(Clone, Debug)]
 pub struct Theme {
     directory: PathBuf,
@@ -34,8 +27,7 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// Resolves a theme by name, following `Inherits` and falling back to the
-    /// `default` theme.
+
     #[must_use]
     pub fn load(name: &str) -> Option<Self> {
         let directory = find_theme(name)?;
@@ -47,8 +39,6 @@ impl Theme {
         })
     }
 
-    /// Loads a cursor by its XCursor name, choosing the image closest to
-    /// `size`. Falls back through inherited themes and `default`.
     pub fn cursor(&mut self, name: &str, size: u32) -> Option<Image> {
         let key = (name.to_ascii_lowercase(), size);
         if let Some(cached) = self.cache.get(&key) {
@@ -151,7 +141,6 @@ fn read_cursor(directory: &Path, name: &str, size: u32) -> Option<Image> {
     parse(&data, size)
 }
 
-/// Parses an XCursor file and returns the image nearest to `size`.
 #[must_use]
 pub fn parse(data: &[u8], size: u32) -> Option<Image> {
     if data.len() < 16 || &data[..4] != b"Xcur" {
@@ -168,8 +157,7 @@ pub fn parse(data: &[u8], size: u32) -> Option<Image> {
         let kind = read_u32(data, toc)?;
         let subtype = read_u32(data, toc + 4)?;
         let position = read_u32(data, toc + 8)? as usize;
-        // 0xfffd0002 is a still image. Animated cursors are intentionally
-        // ignored; a static cursor is better than a flickering one.
+
         if kind != 0xfffd_0002 {
             continue;
         }
@@ -217,7 +205,6 @@ fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
-/// Maps a Smithay/Winit cursor icon to the conventional XCursor name.
 #[must_use]
 pub fn icon_name(icon: smithay::input::pointer::CursorIcon) -> &'static str {
     use smithay::input::pointer::CursorIcon as Icon;
@@ -275,7 +262,7 @@ mod tests {
         data.extend_from_slice(&0xfffd_0002u32.to_le_bytes());
         data.extend_from_slice(&nominal.to_le_bytes());
         data.extend_from_slice(&28u32.to_le_bytes());
-        // Chunk header.
+
         data.extend_from_slice(&36u32.to_le_bytes());
         data.extend_from_slice(&0xfffd_0002u32.to_le_bytes());
         data.extend_from_slice(&nominal.to_le_bytes());

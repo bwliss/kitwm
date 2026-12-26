@@ -1,4 +1,4 @@
-//! Prints which fonts fontdb finds and what a titlebar query resolves to.
+//! Prints which fonts fontdb finds and what a titlebar query.
 
 fn main() {
     let mut database = fontdb::Database::new();

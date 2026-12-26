@@ -2,7 +2,6 @@
 
 use crate::{Gaps, MAX_COORD, Rect};
 
-/// Returns a finite value clamped to `-MAX_COORD..=MAX_COORD`.
 pub(crate) fn sanitize(value: f64) -> f64 {
     if value.is_finite() {
         value.clamp(-MAX_COORD, MAX_COORD)
@@ -11,12 +10,10 @@ pub(crate) fn sanitize(value: f64) -> f64 {
     }
 }
 
-/// Returns a finite, non-negative value clamped to `0..=MAX_COORD`.
 pub(crate) fn sanitize_non_negative(value: f64) -> f64 {
     sanitize(value).max(0.0)
 }
 
-/// Returns `value` clamped to `min..=max`, or `fallback` when it is not finite.
 pub(crate) fn sanitize_factor(value: f64, fallback: f64, min: f64, max: f64) -> f64 {
     if value.is_finite() {
         value.clamp(min, max)
@@ -25,10 +22,6 @@ pub(crate) fn sanitize_factor(value: f64, fallback: f64, min: f64, max: f64) -> 
     }
 }
 
-/// Smallest integer whose square is at least `n`.
-///
-/// Returns zero for `n == 0`. Computed with integer corrections around a
-/// floating-point estimate so large counts stay exact.
 pub(crate) fn ceil_sqrt(n: usize) -> usize {
     if n <= 1 {
         return n;
@@ -52,19 +45,11 @@ pub(crate) fn ceil_sqrt(n: usize) -> usize {
     root
 }
 
-/// Converts a count to `f64`.
-///
-/// Layout counts are small (client counts on one monitor), so the precision
-/// loss is irrelevant to geometry.
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn as_f64(value: usize) -> f64 {
     value as f64
 }
 
-/// Applies outer gaps to a usable area.
-///
-/// The gaps are capped at half of each dimension so an oversized gap collapses
-/// the area to zero instead of inverting it or pushing it outside the monitor.
 pub(crate) fn tiled_area(area: Rect, gaps: &Gaps) -> Rect {
     let area = area.sanitized();
     let horizontal = sanitize_non_negative(gaps.outer_horizontal).min(area.w / 2.0);
@@ -78,11 +63,6 @@ pub(crate) fn tiled_area(area: Rect, gaps: &Gaps) -> Rect {
     .sanitized()
 }
 
-/// Splits `total` into `count` equal slices separated by `gap`.
-///
-/// Returns `(offset, length)` pairs measured from the start of the axis. The
-/// gap is capped so the slices and gaps never exceed `total`; with a huge gap
-/// every slice is zero-sized and the offsets remain inside the axis.
 #[allow(clippy::cast_precision_loss)]
 pub(crate) fn linear_slices(total: f64, count: usize, gap: f64) -> Vec<(f64, f64)> {
     if count == 0 {
@@ -111,10 +91,6 @@ pub(crate) fn linear_slices(total: f64, count: usize, gap: f64) -> Vec<(f64, f64
     slices
 }
 
-/// Splits one axis into two regions separated by `gap`.
-///
-/// Returns `(first, gap_used, second)`. `factor` is clamped to `0..=1`; a
-/// non-finite factor becomes `0.5`.
 pub(crate) fn split_pair(total: f64, gap: f64, factor: f64) -> (f64, f64, f64) {
     let total = sanitize_non_negative(total);
     let gap = sanitize_non_negative(gap).min(total);

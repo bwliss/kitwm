@@ -1,43 +1,37 @@
 //! Config-driven keyboard bindings.
-//!
-//! The Python configuration sends modifier names, an XKB keysym name, a
-//! dispatcher and its arguments. This module compiles them into a lookup keyed
-//! by modifier state and keysym.
 
 use smithay::input::keyboard::{Keysym, ModifiersState, xkb};
 
 use crate::settings::BindingConfig;
 
-/// One parsed key binding.
 #[derive(Clone, Debug)]
 pub struct Binding {
-    /// Modifier state required by the binding.
+
     pub modifiers: Modifiers,
-    /// Key symbol.
+
     pub key: Keysym,
-    /// Dispatcher name.
+
     pub action: String,
-    /// Dispatcher arguments.
+
     pub args: Vec<String>,
-    /// Key mode this binding belongs to (`None`/`common` always match).
+
     pub mode: Option<String>,
 }
 
-/// Modifier booleans matching Smithay's state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modifiers {
-    /// Super/Logo.
+
     pub logo: bool,
-    /// Alt.
+
     pub alt: bool,
-    /// Control.
+
     pub ctrl: bool,
-    /// Shift.
+
     pub shift: bool,
 }
 
 impl Modifiers {
-    /// Whether this binding's modifiers are exactly the active set.
+
     #[must_use]
     pub const fn matches(self, active: &ModifiersState) -> bool {
         self.logo == active.logo
@@ -61,7 +55,6 @@ impl Modifiers {
     }
 }
 
-/// A compiled binding table.
 #[derive(Clone, Debug, Default)]
 pub struct Keymap {
     bindings: Vec<Binding>,
@@ -69,7 +62,7 @@ pub struct Keymap {
 }
 
 impl Keymap {
-    /// Compiles the Python configuration's binding list.
+
     #[must_use]
     pub fn from_bindings(bindings: &[BindingConfig]) -> Self {
         let mut keymap = Self::default();
@@ -83,29 +76,24 @@ impl Keymap {
         keymap
     }
 
-    /// Number of bindings in the table.
     #[must_use]
     pub fn len(&self) -> usize {
         self.bindings.len()
     }
 
-    /// Whether the table is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
     }
 
-    /// Number of lines that could not be compiled.
     #[must_use]
     pub fn skipped(&self) -> usize {
         self.skipped
     }
 
-    /// Finds the binding for a modifier state and keysym.
     #[must_use]
     pub fn lookup(&self, modifiers: &ModifiersState, sym: Keysym, mode: &str) -> Option<&Binding> {
-        // Last match wins (mango semantics): later config binds, and
-        // Lucid's appended overrides, replace earlier ones.
+
         self.bindings.iter().rev().find(|binding| {
             binding.modifiers.matches(modifiers)
                 && binding.key.raw() == sym.raw()

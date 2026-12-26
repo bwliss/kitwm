@@ -14,16 +14,14 @@ use calloop::channel::Sender as LoopSender;
 
 use crate::protocol::Request;
 
-/// One request delivered to the compositor loop.
 #[derive(Debug)]
 pub struct Message {
-    /// Parsed request.
+
     pub request: Request,
-    /// Reply channel; the loop sends one response string.
+
     pub reply: std::sync::mpsc::SyncSender<String>,
 }
 
-/// A running IPC server.
 #[derive(Debug)]
 pub struct Server {
     path: PathBuf,
@@ -32,14 +30,13 @@ pub struct Server {
     events: EventBus,
 }
 
-/// Fan-out channel for compositor events such as `watch genie` completions.
 #[derive(Clone, Debug, Default)]
 pub struct EventBus {
     subscribers: Arc<Mutex<Vec<SyncSender<String>>>>,
 }
 
 impl EventBus {
-    /// Registers a subscriber. Dropping the receiver unregisters it lazily.
+
     #[must_use]
     pub fn subscribe(&self) -> Receiver<String> {
         let (sender, receiver) = std::sync::mpsc::sync_channel(64);
@@ -47,7 +44,6 @@ impl EventBus {
         receiver
     }
 
-    /// Sends one JSON line to every live subscriber.
     pub fn publish(&self, message: String) {
         let mut subscribers = self.subscribers.lock().unwrap();
         subscribers.retain(|sender| sender.try_send(message.clone()).is_ok());
@@ -55,7 +51,7 @@ impl EventBus {
 }
 
 impl Server {
-    /// Starts listening on `path` and forwarding requests to `requests`.
+
     pub fn start(path: PathBuf, requests: LoopSender<Message>) -> io::Result<Self> {
         let listener = bind(&path)?;
         listener.set_nonblocking(true)?;
@@ -75,13 +71,11 @@ impl Server {
         })
     }
 
-    /// The socket path.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Event bus for push subscriptions.
     #[must_use]
     pub fn events(&self) -> EventBus {
         self.events.clone()
@@ -105,8 +99,7 @@ fn bind(path: &Path) -> io::Result<UnixListener> {
     }
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
-    // Input injection and dispatchers are user-permissioned: only the
-    // owning user may connect to the IPC socket.
+
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     Ok(listener)
 }
@@ -120,8 +113,7 @@ fn accept_loop(
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                // A watch connection can stay open indefinitely; never let it
-                // block ordinary requests (or other watches).
+
                 let requests = requests.clone();
                 let events = events.clone();
                 let _ = atomical::spawn_named("kit-ipc-client", move || {
@@ -158,9 +150,7 @@ fn handle_client(
     };
 
     if let Request::Watch { sub, args } = request {
-        // Watches only write after the one request line. Non-blocking reads
-        // let them notice a closed subscriber (peek EOF) instead of leaking a
-        // thread polling the compositor forever.
+
         stream.set_nonblocking(true)?;
         if sub == "genie" {
             return watch_genie(stream, events);
@@ -193,8 +183,6 @@ fn handle_client(
     write_json(&mut stream, &response)
 }
 
-/// Streams genie completion events, the same event shape mango's dock shells
-/// consume: `{"event":"done","id":...,"appid":...,"restore":...}`.
 fn watch_genie(mut stream: UnixStream, events: &EventBus) -> io::Result<()> {
     let receiver = events.subscribe();
     loop {
@@ -213,10 +201,6 @@ fn watch_genie(mut stream: UnixStream, events: &EventBus) -> io::Result<()> {
     }
 }
 
-/// Keeps a watch subscription alive by re-sending the corresponding `get`
-/// query whenever the compositor pings the event bus (state changed), and
-/// at a 500ms fallback cadence otherwise. Identical payloads are suppressed
-/// so bars only see real changes.
 fn watch_client(
     stream: UnixStream,
     requests: &LoopSender<Message>,
@@ -234,8 +218,6 @@ fn watch_client(
     )
 }
 
-/// Like [`watch_client`], with an explicit requery cadence for low-latency
-/// streams such as `watch pointer` (cursor position for shell animations).
 fn watch_client_interval(
     mut stream: UnixStream,
     requests: &LoopSender<Message>,
@@ -283,7 +265,6 @@ fn watch_client_interval(
     }
 }
 
-/// Whether the subscriber has closed its end (non-blocking read).
 fn peer_closed(stream: &mut UnixStream) -> bool {
     let mut byte = [0_u8; 1];
     match stream.read(&mut byte) {

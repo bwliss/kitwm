@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Zero-IPC user keybind loading and background media/brightness dispatch.
+//! Zero-IPC user keybind loading and background media/brightness.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,7 +12,6 @@ use smithay::input::keyboard::Keysym;
 use crate::settings::BindingConfig;
 use crate::state::Kitwm;
 
-/// Default path for user-managed keybinds written by Configure System.
 pub fn user_keybinds_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join(".config/bwliss/keybinds.json"))
@@ -40,8 +39,6 @@ pub struct UserKeybindEntry {
     pub mode: Option<String>,
 }
 
-/// Reads `~/.config/bwliss/keybinds.json` and layers its bindings onto `base`.
-/// Returns `(press_bindings, release_overrides)`.
 pub fn merge_user_keybinds(
     base: &[BindingConfig],
     base_bindrs: &[BindingConfig],
@@ -176,7 +173,6 @@ fn classify_media_action(action: &str, args: &[String]) -> Option<MediaAction> {
     None
 }
 
-/// Returns true for bindings that should repeat cleanly when held down.
 pub fn is_repeatable_binding(action: &str, args: &[String], sym: Keysym) -> bool {
     if matches!(
         classify_media_action(action, args),
@@ -186,10 +182,10 @@ pub fn is_repeatable_binding(action: &str, args: &[String], sym: Keysym) -> bool
     }
     matches!(
         sym.raw(),
-        0x1008_ff02 // XF86MonBrightnessUp
-            | 0x1008_ff03 // XF86MonBrightnessDown
-            | 0x1008_ff13 // XF86AudioRaiseVolume
-            | 0x1008_ff11 // XF86AudioLowerVolume
+        0x1008_ff02
+            | 0x1008_ff03
+            | 0x1008_ff13
+            | 0x1008_ff11
     )
 }
 
@@ -226,8 +222,6 @@ struct HeldMediaRepeat {
 
 static HELD_MEDIA_REPEAT: Mutex<Option<HeldMediaRepeat>> = Mutex::new(None);
 
-/// Starts (or refreshes) compositor-side auto-repeat for held media keys.
-/// Some laptop ECs emit only a single Pressed event for volume keys (`fn+f2`/`fn+f3`).
 pub fn note_media_key_pressed(raw_sym: u32, action: &str, args: &[String], is_repeat: bool) {
     if !matches!(
         classify_media_action(action, args),
@@ -269,7 +263,6 @@ pub fn media_repeat_active() -> bool {
         .is_ok_and(|guard| guard.is_some())
 }
 
-/// Fires held volume/brightness key repeats after a 350ms initial delay.
 pub fn poll_media_repeat(state: &mut Kitwm) {
     const INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(350);
     const REPEAT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(65);
@@ -292,8 +285,6 @@ pub fn poll_media_repeat(state: &mut Kitwm) {
     let _ = try_dispatch_media_key(state, &fire.0, &fire.1);
 }
 
-/// Handles brightness/volume/mute binds asynchronously without `sh -c` or
-/// `LD_PRELOAD`, publishing instant optimistic OSD events via `libatomical`.
 pub fn try_dispatch_media_key(state: &mut Kitwm, action: &str, args: &[String]) -> bool {
     let Some(media) = classify_media_action(action, args) else {
         return false;
@@ -379,7 +370,7 @@ fn spawn_audio_worker(
                 break;
             }
             if delta != 0 {
-                // Unmute on both volume increase and decrease.
+
                 let _ = Command::new("wpctl")
                     .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
                     .stdin(Stdio::null())
@@ -445,8 +436,7 @@ fn spawn_audio_worker(
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
-                    // Only push settled volume echo when no newer delta arrived
-                    // mid-flight, preventing OSD oscillation during key-hold.
+
                     if MEDIA_QUEUE.vol_seq.load(Ordering::Acquire) == seq
                         && MEDIA_QUEUE.vol_delta.load(Ordering::Acquire) == 0
                     {
@@ -507,8 +497,7 @@ fn spawn_brightness_worker(
             if let Ok(out) = output {
                 let text = String::from_utf8_lossy(&out.stdout);
                 if let Some(pct) = parse_brightnessctl_percent(&text) {
-                    // Only push settled brightness echo when no newer delta
-                    // arrived mid-flight, preventing OSD oscillation on hold.
+
                     if MEDIA_QUEUE.bright_seq.load(Ordering::Acquire) == seq
                         && MEDIA_QUEUE.bright_delta.load(Ordering::Acquire) == 0
                     {

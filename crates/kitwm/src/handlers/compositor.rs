@@ -29,9 +29,7 @@ impl CompositorHandler for Kitwm {
         if let Some(state) = client.get_data::<ClientState>() {
             return &state.compositor_state;
         }
-        // Unknown clients must not take the compositor down. This is a
-        // conservative fallback; known Wayland and XWayland clients use their
-        // own state above.
+
         static FALLBACK: std::sync::OnceLock<CompositorClientState> = std::sync::OnceLock::new();
         FALLBACK.get_or_init(CompositorClientState::default)
     }

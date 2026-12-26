@@ -1,50 +1,25 @@
-//! Animation tree: Hyprland leaf configs, curves, and goal/current variables.
-//!
-//! This mirrors Hyprland's animation system in the reference clone:
-//! `src/config/shared/animation/AnimationTree.cpp` (leaf tree and parents),
-//! `src/desktop/view/animationControllers/WindowAnimationController.cpp`
-//! (popin/slide/gnomed style application), and
-//! `src/desktop/view/types/GeometricMovableAnimated.cpp` (the
-//! goal/current model: `move`/`resize` set the goal, rendering reads the
-//! current value, variables chase their goal and retarget mid-flight).
-//!
-//! Seeded defaults come from the user's own Hyprland config,
-//! `~/.config/hypr/custom/general.lua` lines 121-149 (curves at 121-125,
-//! leaves at 127-149). Hyprland's speed conversion is `ms = speed * 100`.
-//!
-//! Time is injected: every evaluation takes an `Instant` from the caller,
-//! so a whole presented frame samples one consistent progress value and
-//! tests never sleep. Nothing here calls `Instant::now()`.
-//!
-//! Completion is pull-based, like the frozen frame progress in
-//! `workspace.rs`: `AnimatedVar::tick` returns `true` exactly once, on the
-//! tick that settles the variable, and `AnimationManager::tick_all`
-//! collects those completions per frame. No closures are stored, so
-//! variables stay `Clone` and `Send` like the old `MoveAnim`.
+//! Animation tree: Hyprland leaf configs, curves, and goal/current.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Two-dimensional float vector (Hyprland's `Vector2D` role).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
-    /// Horizontal component.
+
     pub x: f32,
-    /// Vertical component.
+
     pub y: f32,
 }
 
 impl Vec2 {
-    /// The zero vector.
+
     pub const ZERO: Self = Self { x: 0.0, y: 0.0 };
 
-    /// Builds a vector.
     #[must_use]
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
 
-    /// Component-wise linear interpolation.
     #[must_use]
     pub fn lerp(a: Self, b: Self, t: f32) -> Self {
         Self::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
@@ -71,76 +46,53 @@ impl std::ops::Sub for Vec2 {
     }
 }
 
-/// MD3 Expressive curve from the user's config: slight overshoot on entry
-/// (`y2 = 1.12`, so eased progress exceeds 1 mid-flight).
 pub const MD3_EXPRESSIVE: [f32; 4] = [0.05, 0.9, 0.1, 1.12];
-/// MD3 decelerate curve from the user's config.
+
 pub const MD3_DECEL: [f32; 4] = [0.05, 0.7, 0.1, 1.0];
-/// MD3 accelerate curve from the user's config.
+
 pub const MD3_ACCEL: [f32; 4] = [0.3, 0.0, 0.8, 0.15];
-/// Fast-decel curve from the user's config (identical points to MD3 decel).
+
 pub const FAST_DECEL: [f32; 4] = [0.05, 0.7, 0.1, 1.0];
-/// Hyprland's built-in `default` bezier.
+
 pub const CURVE_DEFAULT: [f32; 4] = [0.25, 0.1, 0.25, 1.0];
-/// Identity curve.
-#[allow(dead_code)] // Reserved for config curves exposed by the animation API.
+
+#[allow(dead_code)]
 pub const CURVE_LINEAR: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
-/// Springs follow the damped harmonic oscillator
-/// `mass * x'' + damping * x' + stiffness * (x - goal) = 0`, the same
-/// equation hyprutils integrates for its `SSpringCurve` values
-/// (Hyprland only names the three fields; see the `hl.curve` spring
-/// parser in `LuaBindingsConfigRules.cpp`, which enforces each >= 0.5).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpringParams {
-    /// Spring constant `k`.
+
     pub stiffness: f32,
-    /// Damping coefficient `c`.
+
     pub damping: f32,
-    /// Mass `m`.
+
     pub mass: f32,
 }
 
 impl SpringParams {
-    /// The user's `spring_reflow`: mass 1, stiffness 190, dampening 21.
-    ///
-    /// Derivation: natural frequency `omega0 = sqrt(k/m) = sqrt(190)`
-    /// is about 13.78 rad/s, damping ratio
-    /// `zeta = c / (2 * sqrt(k*m)) = 21 / 27.57` is about 0.76, so the
-    /// spring is underdamped with decay envelope `exp(-10.5 t)`
-    /// (95 ms time constant) and roughly 2.5% overshoot
-    /// (`exp(-pi*zeta/sqrt(1-zeta^2))` is about 0.025). A window closing
-    /// with `popin 50%` therefore shrinks to half size, overshoots the
-    /// half-size target by about 2.5% of the travel, and settles in
-    /// roughly half a second. The leaf's speed (100, nominally 10 s)
-    /// does not drive a spring; the physics does.
+
     pub const SPRING_REFLOW: Self = Self {
         stiffness: 190.0,
         damping: 21.0,
         mass: 1.0,
     };
 
-    /// Natural frequency `sqrt(stiffness / mass)` in rad/s.
     #[must_use]
     pub fn omega0(&self) -> f32 {
         (self.stiffness / self.mass).sqrt()
     }
 
-    /// Damping ratio `damping / (2 * sqrt(stiffness * mass))`.
-    /// Below 1 is underdamped (overshoots), 1 is critical, above 1 is
-    /// overdamped (creeps to the goal without overshoot).
     #[must_use]
     pub fn zeta(&self) -> f32 {
         self.damping / (2.0 * (self.stiffness * self.mass).sqrt())
     }
 }
 
-/// Internal f64 spring constants derived from sanitized parameters.
 struct SpringMath {
     omega: f64,
-    /// Damping ratio.
+
     zeta: f64,
-    /// Decay rate `zeta * omega` (equals `damping / (2 * mass)`).
+
     alpha: f64,
 }
 
@@ -171,9 +123,6 @@ fn sanitized_positive(value: f64, fallback: f64) -> f64 {
     }
 }
 
-/// Closed-form displacement `d(t) = x(t) - goal` and velocity for one
-/// scalar spring component starting at displacement `d0` with velocity
-/// `v0`. Handles underdamped, critically damped, and overdamped cases.
 fn spring_segment_scalar(math: &SpringMath, d0: f64, v0: f64, t: f64) -> (f64, f64) {
     if !(t > 0.0) || !t.is_finite() {
         return if t.is_finite() { (d0, v0) } else { (0.0, 0.0) };
@@ -212,10 +161,6 @@ fn spring_segment_scalar(math: &SpringMath, d0: f64, v0: f64, t: f64) -> (f64, f
     }
 }
 
-/// Unit spring step response: value and velocity (per second) of a spring
-/// starting at 0 at rest and targeting 1. Snaps to exactly `(1, 0)` once
-/// both displacement from the goal and velocity are tiny, so callers can
-/// treat `value == 1.0` as settled.
 #[must_use]
 pub fn spring_unit(params: SpringParams, t_secs: f32) -> (f32, f32) {
     if t_secs.is_nan() || t_secs <= 0.0 {
@@ -229,14 +174,11 @@ pub fn spring_unit(params: SpringParams, t_secs: f32) -> (f32, f32) {
     (1.0 + d as f32, v as f32)
 }
 
-/// Unit spring step response value at `t_secs` (0 at rest, 1 settled,
-/// overshoot above 1 when underdamped).
 #[must_use]
 pub fn spring_step(params: SpringParams, t_secs: f32) -> f32 {
     spring_unit(params, t_secs).0
 }
 
-/// Cubic bezier component with fixed endpoints 0 and 1.
 fn cubic(t: f64, c1: f64, c2: f64) -> f64 {
     let mt = 1.0 - t;
     3.0 * mt * mt * t * c1 + 3.0 * mt * t * t * c2 + t * t * t
@@ -247,16 +189,6 @@ fn cubic_derivative(t: f64, c1: f64, c2: f64) -> f64 {
     3.0 * mt * mt * c1 + 6.0 * mt * t * (c2 - c1) + 3.0 * t * t * (1.0 - c2)
 }
 
-/// Evaluates a CSS cubic-bezier `y(x)` with endpoints `(0, 0)` and
-/// `(1, 1)`, solving `x(t) = x` by Newton iteration guarded by a
-/// bisection bracket. Control `y` values outside `[0, 1]` are honoured,
-/// so overshoot curves (the user's `md3_expressive`, `y2 = 1.12`) rise
-/// above 1 mid-flight and return to exactly 1 at `x = 1`; callers that
-/// cannot represent overshoot (alpha, sizes) clamp the result. The
-/// bracket assumes `x(t)` is monotonic, which holds for CSS-valid
-/// control points with `x1, x2` in `[0, 1]`. Non-finite curve input
-/// falls back to linear, matching `workspace::bezier`. Input `x` is
-/// clamped to `[0, 1]`.
 #[must_use]
 pub fn bezier_y(curve: [f32; 4], x: f32) -> f32 {
     let [x1, y1, x2, y2] = curve.map(f64::from);
@@ -298,21 +230,16 @@ pub fn bezier_y(curve: [f32; 4], x: f32) -> f32 {
     cubic(t, y1, y2) as f32
 }
 
-/// An animation curve: a cubic bezier, or a physical spring.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CurveKind {
-    /// CSS cubic-bezier control points `(x1, y1, x2, y2)`.
+
     Bezier([f32; 4]),
-    /// Damped harmonic oscillator; duration is ignored, the spring
-    /// settles on its own physics (see `SpringParams::SPRING_REFLOW`).
+
     Spring(SpringParams),
 }
 
 impl CurveKind {
-    /// Eased progress for a segment `elapsed` into a nominal `duration`.
-    /// Beziers map `elapsed / duration` through the curve (unclamped, so
-    /// overshoot passes through). Springs evaluate the unit step at the
-    /// elapsed seconds, ignoring `duration`.
+
     #[must_use]
     pub fn eval_progress(&self, elapsed: Duration, duration: Duration) -> f32 {
         match self {
@@ -327,18 +254,11 @@ impl CurveKind {
         }
     }
 
-    /// Whether this curve is a spring.
     #[must_use]
     pub const fn is_spring(&self) -> bool {
         matches!(self, Self::Spring(_))
     }
 
-    /// How long this curve takes to finish from rest: the nominal
-    /// duration for beziers; for springs, an analytic settle estimate
-    /// from the decay envelope (`exp(-zeta*omega*t)` reaching 0.1% —
-    /// the same tolerance `spring_segment_scalar` snaps at), capped
-    /// at 10s. Used wherever a wall-clock duration gates completion
-    /// (ghost expiry, frame-needed checks, transition expiry).
     #[must_use]
     pub fn settle_duration(&self, nominal: Duration) -> Duration {
         match self {
@@ -358,9 +278,6 @@ impl CurveKind {
         }
     }
 
-    /// Whether a segment `elapsed` into a nominal `duration` has
-    /// finished: beziers end at the duration; springs end when the
-    /// closed-form step response has snapped to exactly `(1, 0)`.
     #[must_use]
     pub fn is_settled_at(&self, elapsed: Duration, duration: Duration) -> bool {
         match self {
@@ -373,10 +290,8 @@ impl CurveKind {
     }
 }
 
-/// Looks up a named curve from the user's config plus Hyprland's
-/// built-ins. Spring names may carry Hyprland's `spring:` prefix.
 #[must_use]
-#[allow(dead_code)] // Kept for named animation-curve configuration.
+#[allow(dead_code)]
 pub fn named_curve(name: &str) -> Option<CurveKind> {
     let spring_name = name.strip_prefix("spring:").unwrap_or(name);
     match spring_name {
@@ -385,9 +300,7 @@ pub fn named_curve(name: &str) -> Option<CurveKind> {
         "md3_accel" => Some(CurveKind::Bezier(MD3_ACCEL)),
         "fast_decel" => Some(CurveKind::Bezier(FAST_DECEL)),
         "spring_reflow" if name.starts_with("spring:") || name == "spring_reflow" => {
-            // A bare spring name resolves only when the caller asked for
-            // a spring by that name; bezier lookup by the same string is
-            // the caller's distinction to make.
+
             Some(CurveKind::Spring(SpringParams::SPRING_REFLOW))
         }
         "default" => Some(CurveKind::Bezier(CURVE_DEFAULT)),
@@ -396,8 +309,6 @@ pub fn named_curve(name: &str) -> Option<CurveKind> {
     }
 }
 
-/// Converts a Hyprland animation speed to milliseconds (`speed * 100`).
-/// Non-finite or negative speeds convert to 0.
 #[must_use]
 pub fn speed_to_ms(speed: f32) -> u64 {
     if speed.is_finite() && speed > 0.0 {
@@ -407,51 +318,38 @@ pub fn speed_to_ms(speed: f32) -> u64 {
     }
 }
 
-/// Direction named by a `slide <edge>` window/layer style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlideDir {
-    /// Nearest edge (Hyprland picks by proximity to the monitor box).
+
     Auto,
-    /// Top edge.
+
     Top,
-    /// Bottom edge.
+
     Bottom,
-    /// Left edge.
+
     Left,
-    /// Right edge.
+
     Right,
 }
 
-/// Parsed animation style string, e.g. `popin 85%`, `slidefade 20%`,
-/// `popin 50% fade 50%`, `slide bottom`, `fade`, `gnomed`.
-///
-/// Parsing is sequential over whitespace tokens and never fails:
-/// unknown tokens are ignored (Hyprland validates styles at config
-/// load; this parser instead degrades to plain behaviour). A keyword
-/// consumes a following `<number>%` token as its fraction; a bare
-/// keyword gets Hyprland's defaults: `popin` alone means 0% (its
-/// percentage extractor finds no `%` and returns 0, then the popin
-/// size clamps to 5 px), while `fade` and `slidefade` alone mean 100%.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AnimStyle {
-    /// Pop-in minimum size fraction (`popin 85%` -> 0.85).
+
     pub popin: Option<f32>,
-    /// Fade travel fraction (`fade 50%` -> 0.5): alpha moves only this
-    /// far across the animation (see `fade_in_alpha`/`fade_out_alpha`).
+
     pub fade: Option<f32>,
-    /// Workspace slide travel fraction (`slidefade 20%` -> 0.2 of the
-    /// output extent plus gaps).
+
     pub slidefade: Option<f32>,
-    /// Whether the slidefade travels vertically (`slidefadevert`).
+
     pub slidefade_vertical: bool,
-    /// Edge named by a window/layer `slide` style, if any.
+
     pub slide: Option<SlideDir>,
-    /// Gnome-style squash-to-centre-bottom style (`gnomed`/`gnome`).
+
     pub gnomed: bool,
 }
 
 impl AnimStyle {
-    /// Parses a style string. Matching is case-insensitive.
+
     #[must_use]
     pub fn parse(style: &str) -> Self {
         let tokens: Vec<String> = style
@@ -462,7 +360,7 @@ impl AnimStyle {
         let mut index = 0;
         while index < tokens.len() {
             let token = tokens[index].as_str();
-            // Percent token following a keyword, consumed on match.
+
             let percent = |index: usize| -> Option<f32> {
                 tokens.get(index).and_then(|next| {
                     next.strip_suffix('%')
@@ -519,7 +417,6 @@ impl AnimStyle {
         parsed
     }
 
-    /// Whether no style behaviour is requested.
     #[must_use]
     pub const fn is_none(&self) -> bool {
         self.popin.is_none()
@@ -529,80 +426,56 @@ impl AnimStyle {
             && !self.gnomed
     }
 
-    /// Pop-in minimum size fraction, or 1.0 without a popin style.
     #[must_use]
     pub fn popin_fraction(&self) -> f32 {
         self.popin.unwrap_or(1.0)
     }
 
-    /// Pop-in scale at eased progress `p`: `min + (1 - min) * p`.
-    /// At `p = 0` this is the popin percentage (`popin 85%` -> 0.85);
-    /// overshoot progress above 1 scales past full size, which callers
-    /// clamp to a minimum of a few pixels.
     #[must_use]
     pub fn popin_scale(&self, eased: f32) -> f32 {
         popin_scale(self, eased)
     }
 
-    /// Alpha while fading in: starts at `1 - fade` and reaches 1.
-    /// Without a `fade` token this is just the eased progress.
     #[must_use]
     pub fn fade_in_alpha(&self, eased: f32) -> f32 {
         fade_in_alpha(self, eased)
     }
 
-    /// Alpha while fading out: starts at 1 and ends at `1 - fade`
-    /// (0 without a `fade` token). The window is gone at completion
-    /// regardless, so a partial fade simply pops out mid-opacity.
     #[must_use]
     pub fn fade_out_alpha(&self, eased: f32) -> f32 {
         fade_out_alpha(self, eased)
     }
 
-    /// Incoming-workspace slide offset along the travel axis:
-    /// `-fraction * extent * (1 - p) * direction`, matching
-    /// `workspace.rs` (`new_offset`). `direction` is +1 when moving to
-    /// a higher workspace index (outgoing travels left/up).
     #[must_use]
     pub fn slidefade_offset(&self, extent: f32, eased: f32, direction: f32) -> f32 {
         slidefade_offset(self, extent, eased, direction)
     }
 }
 
-/// Pop-in scale at eased progress `p` (see `AnimStyle::popin_scale`).
 #[must_use]
 pub fn popin_scale(style: &AnimStyle, eased: f32) -> f32 {
     let min = style.popin_fraction();
     min + (1.0 - min) * eased
 }
 
-/// Fade-in alpha at eased progress `p` (see `AnimStyle::fade_in_alpha`).
 #[must_use]
 pub fn fade_in_alpha(style: &AnimStyle, eased: f32) -> f32 {
     let fade = style.fade.unwrap_or(1.0);
     (1.0 - fade * (1.0 - eased)).clamp(0.0, 1.0)
 }
 
-/// Fade-out alpha at eased progress `p` (see `AnimStyle::fade_out_alpha`).
 #[must_use]
 pub fn fade_out_alpha(style: &AnimStyle, eased: f32) -> f32 {
     let fade = style.fade.unwrap_or(1.0);
     (1.0 - fade * eased).clamp(0.0, 1.0)
 }
 
-/// Incoming-workspace slide offset (see `AnimStyle::slidefade_offset`).
 #[must_use]
 pub fn slidefade_offset(style: &AnimStyle, extent: f32, eased: f32, direction: f32) -> f32 {
     let fraction = style.slidefade.unwrap_or(1.0);
     -fraction * extent * (1.0 - eased) * direction
 }
 
-/// Pop-in rectangle at eased progress `p`, mirroring Hyprland's
-/// `applyPopin` for windows: the end size is the goal size scaled by
-/// the popin fraction, clamped between 5 px and the goal size, and the
-/// end position centres that end box inside the goal box. Opening
-/// travels end -> goal; closing travels goal -> end. Overshoot
-/// progress above 1 travels correspondingly past the goal.
 #[must_use]
 pub fn popin_rect(
     goal_pos: Vec2,
@@ -632,85 +505,82 @@ pub fn popin_rect(
     }
 }
 
-/// One node of Hyprland's animation tree. Names are Hyprland's exact
-/// leaf spellings; `parent` follows `AnimationTree.cpp`, and a leaf
-/// without its own config inherits its nearest configured ancestor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Leaf {
-    /// Root leaf.
+
     Global,
-    /// Internal colour-transform fade leaf.
+
     InternalFadeCtm,
-    /// Window group.
+
     Windows,
-    /// Window open.
+
     WindowsIn,
-    /// Window close.
+
     WindowsOut,
-    /// Layout-driven window move/resize.
+
     WindowsMove,
-    /// Layer-surface group.
+
     Layers,
-    /// Layer open.
+
     LayersIn,
-    /// Layer close.
+
     LayersOut,
-    /// Fade group.
+
     Fade,
-    /// Fade-in.
+
     FadeIn,
-    /// Fade-out.
+
     FadeOut,
-    /// Workspace-switch fade.
+
     FadeSwitch,
-    /// Shadow fade.
+
     FadeShadow,
-    /// Glow fade.
+
     FadeGlow,
-    /// Dim fade.
+
     FadeDim,
-    /// Layer fade group.
+
     FadeLayers,
-    /// Layer fade-in.
+
     FadeLayersIn,
-    /// Layer fade-out.
+
     FadeLayersOut,
-    /// Popup fade group.
+
     FadePopups,
-    /// Popup fade-in.
+
     FadePopupsIn,
-    /// Popup fade-out.
+
     FadePopupsOut,
-    /// Display-power fade.
+
     FadeDpms,
-    /// Border colour animation.
+
     Border,
-    /// Border angle animation.
+
     BorderAngle,
-    /// Shadow angle animation.
+
     ShadowAngle,
-    /// Glow angle animation.
+
     GlowAngle,
-    /// Workspace group.
+
     Workspaces,
-    /// Workspace in.
+
     WorkspacesIn,
-    /// Workspace out.
+
     WorkspacesOut,
-    /// Special-workspace group.
+
     SpecialWorkspace,
-    /// Special-workspace in.
+
     SpecialWorkspaceIn,
-    /// Special-workspace out.
+
     SpecialWorkspaceOut,
-    /// Zoom factor (cursor zoom).
+
     ZoomFactor,
-    /// Monitor-added leaf.
+
     MonitorAdded,
 }
 
 impl Leaf {
-    /// Every leaf in tree order.
+
     pub const ALL: [Self; 35] = [
         Self::Global,
         Self::InternalFadeCtm,
@@ -749,7 +619,6 @@ impl Leaf {
         Self::MonitorAdded,
     ];
 
-    /// Hyprland's exact leaf name.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
@@ -791,7 +660,6 @@ impl Leaf {
         }
     }
 
-    /// Parent leaf in Hyprland's tree, or `None` at the roots.
     #[must_use]
     pub const fn parent(&self) -> Option<Self> {
         match self {
@@ -828,31 +696,28 @@ impl Leaf {
         }
     }
 
-    /// Leaf by Hyprland name.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|leaf| leaf.name() == name)
     }
 }
 
-/// Configuration for one animation leaf.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LeafConfig {
-    /// Leaf this config belongs to.
+
     pub leaf: Leaf,
-    /// Whether the leaf animates at all.
+
     pub enabled: bool,
-    /// Hyprland speed; nominal duration is `speed * 100` ms. Ignored
-    /// for spring curves (the physics settles the segment).
+
     pub speed: f32,
-    /// Easing curve.
+
     pub curve: CurveKind,
-    /// Parsed style string.
+
     pub style: AnimStyle,
 }
 
 impl LeafConfig {
-    /// Config without a style.
+
     #[must_use]
     pub const fn new(leaf: Leaf, enabled: bool, speed: f32, curve: CurveKind) -> Self {
         Self {
@@ -871,7 +736,6 @@ impl LeafConfig {
         }
     }
 
-    /// Config with a style string (parsed once here).
     #[must_use]
     pub fn with_style(
         leaf: Leaf,
@@ -886,39 +750,28 @@ impl LeafConfig {
         }
     }
 
-    /// Nominal duration in milliseconds (`speed * 100`).
     #[must_use]
     pub fn duration_ms(&self) -> u64 {
         speed_to_ms(self.speed)
     }
 
-    /// Nominal duration.
     #[must_use]
     pub fn duration(&self) -> Duration {
         Duration::from_millis(self.duration_ms())
     }
 
-    /// Whether animating on this leaf is instant: the leaf is disabled,
-    /// or it is a bezier leaf with zero duration. Spring leaves are
-    /// instant only when disabled.
     #[must_use]
     pub fn is_instant(&self) -> bool {
         !self.enabled || (matches!(self.curve, CurveKind::Bezier(_)) && self.duration_ms() == 0)
     }
 }
 
-/// A value type that can chase a goal under bezier and spring curves.
-/// `spring_segment` integrates the same oscillator per component;
-/// `is_settled` decides when a spring segment has arrived closely
-/// enough to snap exactly onto its goal.
 pub trait AnimValue: Copy + PartialEq + std::fmt::Debug {
-    /// Linear interpolation; `t` may overshoot outside `[0, 1]`.
+
     fn lerp(from: Self, to: Self, t: f32) -> Self;
-    /// The zero value (velocity and span computations).
+
     fn zero() -> Self;
-    /// Per-component spring segment: starting at `from` with velocity
-    /// `v0` (value units per second) at segment start, the value and
-    /// velocity `t_secs` later, chasing `goal`.
+
     fn spring_segment(
         from: Self,
         goal: Self,
@@ -926,8 +779,7 @@ pub trait AnimValue: Copy + PartialEq + std::fmt::Debug {
         t_secs: f32,
         params: SpringParams,
     ) -> (Self, Self);
-    /// Whether `current` is close enough to `goal` (with this
-    /// velocity) to snap onto the goal.
+
     fn is_settled(current: Self, goal: Self, velocity: Self) -> bool;
 }
 
@@ -995,22 +847,18 @@ impl AnimValue for Vec2 {
     }
 }
 
-/// One window's animated geometry: position, size, and alpha. A single
-/// segment chases all three so alpha, pop-in scale, and move share one
-/// clock (Hyprland uses separate variables per leaf; Kit's combined
-/// variable is the phase-2 integration simplification).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WindowGeom {
-    /// Top-left position.
+
     pub pos: Vec2,
-    /// Size.
+
     pub size: Vec2,
-    /// Opacity multiplier.
+
     pub alpha: f32,
 }
 
 impl WindowGeom {
-    /// Builds a geometry value.
+
     #[must_use]
     pub const fn new(pos: Vec2, size: Vec2, alpha: f32) -> Self {
         Self { pos, size, alpha }
@@ -1062,42 +910,30 @@ impl AnimValue for WindowGeom {
     }
 }
 
-/// Safety cap for spring segments: an undamped or near-undamped spring
-/// never satisfies the settle test, so segments force-settle after this
-/// long. The user's `spring_reflow` settles in well under a second; the
-/// cap only guards pathological parameters (and conveniently matches
-/// the nominal 10 s duration of a `speed = 100` spring leaf).
 pub const MAX_SPRING_SECS: f32 = 10.0;
 
-/// A goal/current animation variable for one leaf (Hyprland's
-/// `CGenericAnimatedVariable` semantics). `set_goal` retargets
-/// mid-flight from the *current* value — including the current spring
-/// velocity — so retargeting never jumps. `tick(now)` evaluates the
-/// segment closed-form at `now`; repeated ticks at the same instant are
-/// idempotent, letting one frame sample many readers consistently.
 #[derive(Clone, Debug)]
 pub struct AnimatedVar<T: AnimValue> {
-    /// Value rendered this frame.
+
     current: T,
-    /// Segment start value (the value when the goal was set).
+
     from: T,
-    /// Target value.
+
     goal: T,
-    /// Velocity at the last tick (springs only; zero for beziers).
+
     velocity: T,
-    /// Velocity frozen at segment start (spring segments need it for
-    /// the closed-form solution).
+
     segment_velocity: T,
-    /// Leaf configuration driving this variable.
+
     config: LeafConfig,
-    /// Segment start, when animating.
+
     started: Option<Instant>,
-    /// Whether a segment is still chasing its goal.
+
     animating: bool,
 }
 
 impl<T: AnimValue> AnimatedVar<T> {
-    /// A settled variable holding `value`.
+
     #[must_use]
     pub fn new(value: T, config: LeafConfig) -> Self {
         Self {
@@ -1112,8 +948,6 @@ impl<T: AnimValue> AnimatedVar<T> {
         }
     }
 
-    /// Snaps current and goal to `value`, cancelling any segment
-    /// (Hyprland's `setValueAndWarp`).
     pub fn warp(&mut self, value: T) {
         self.current = value;
         self.from = value;
@@ -1124,18 +958,12 @@ impl<T: AnimValue> AnimatedVar<T> {
         self.animating = false;
     }
 
-    /// Freezes the variable at its current value as the new goal.
     #[allow(dead_code)]
     pub fn cancel(&mut self) {
         let current = self.current;
         self.warp(current);
     }
 
-    /// Retargets the goal. Any in-flight segment is first materialized
-    /// at `now`, and the new segment starts from that current value
-    /// (and, for springs, its current velocity), so the rendered value
-    /// is continuous across the retarget. Instant leaves warp straight
-    /// to the goal.
     pub fn set_goal(&mut self, goal: T, now: Instant) {
         if self.config.is_instant() {
             self.warp(goal);
@@ -1155,9 +983,6 @@ impl<T: AnimValue> AnimatedVar<T> {
         self.animating = true;
     }
 
-    /// Advances the variable to `now`. Returns `true` exactly once:
-    /// on the tick that reaches the goal. Settled variables return
-    /// `false` and do not move.
     pub fn tick(&mut self, now: Instant) -> bool {
         if !self.animating {
             return false;
@@ -1207,48 +1032,38 @@ impl<T: AnimValue> AnimatedVar<T> {
         true
     }
 
-    /// Whether a segment is still chasing its goal.
     #[must_use]
     pub fn is_animating(&self) -> bool {
         self.animating
     }
 
-    /// Current (rendered) value.
     #[must_use]
     pub fn current(&self) -> T {
         self.current
     }
 
-    /// Target value.
     #[must_use]
     pub fn goal(&self) -> T {
         self.goal
     }
 
-    /// Segment start value.
     #[must_use]
     #[allow(dead_code)]
     pub fn from(&self) -> T {
         self.from
     }
 
-    /// Velocity at the last tick (springs only).
     #[must_use]
     #[allow(dead_code)]
     pub fn velocity(&self) -> T {
         self.velocity
     }
 
-    /// Leaf configuration driving this variable.
     #[must_use]
     pub const fn config(&self) -> &LeafConfig {
         &self.config
     }
 
-    /// Nominal eased progress of the current segment at `now`
-    /// (1.0 when settled). For spring segments this is the unit step
-    /// response from rest; a retargeted spring's actual value also
-    /// carries its inherited velocity.
     #[must_use]
     pub fn eased_progress(&self, now: Instant) -> f32 {
         if !self.animating {
@@ -1268,15 +1083,14 @@ impl<T: AnimValue> AnimatedVar<T> {
     }
 }
 
-/// A window geometry variable (position + size + alpha under one leaf).
 #[derive(Clone, Debug)]
 pub struct WindowAnimVar {
-    /// The underlying combined variable.
+
     inner: AnimatedVar<WindowGeom>,
 }
 
 impl WindowAnimVar {
-    /// A settled variable holding `geom`.
+
     #[must_use]
     pub fn new(geom: WindowGeom, config: LeafConfig) -> Self {
         Self {
@@ -1284,89 +1098,70 @@ impl WindowAnimVar {
         }
     }
 
-    /// Snaps to `geom`, cancelling any segment.
     pub fn warp(&mut self, geom: WindowGeom) {
         self.inner.warp(geom);
     }
 
-    /// Retargets to `geom` from the current value at `now`.
     pub fn set_goal(&mut self, geom: WindowGeom, now: Instant) {
         self.inner.set_goal(geom, now);
     }
 
-    /// Advances to `now`; `true` exactly once, when the goal is reached.
     pub fn tick(&mut self, now: Instant) -> bool {
         self.inner.tick(now)
     }
 
-    /// Whether a segment is still chasing its goal.
     #[must_use]
     pub fn is_animating(&self) -> bool {
         self.inner.is_animating()
     }
 
-    /// Current rendered geometry.
     #[must_use]
     pub fn current(&self) -> WindowGeom {
         self.inner.current()
     }
 
-    /// Target geometry.
     #[must_use]
     pub fn goal(&self) -> WindowGeom {
         self.inner.goal()
     }
 
-    /// Leaf configuration driving this variable.
     #[must_use]
     pub const fn config(&self) -> &LeafConfig {
         self.inner.config()
     }
 
-    /// Nominal eased progress of the current segment at `now`.
     #[must_use]
     pub fn eased_progress(&self, now: Instant) -> f32 {
         self.inner.eased_progress(now)
     }
 }
 
-/// Key of an active animation: a window id (Kit `ClientId` is `u64`)
-/// plus the leaf driving it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AnimKey {
-    /// Window/client id.
+
     pub window: u64,
-    /// Animation leaf.
+
     pub leaf: Leaf,
 }
 
 impl AnimKey {
-    /// Builds a key.
+
     #[must_use]
     pub const fn new(window: u64, leaf: Leaf) -> Self {
         Self { window, leaf }
     }
 }
 
-/// Owns per-leaf configurations and every in-flight window animation.
-///
-/// `tick_all(now)` is meant to be called once per presented frame: it
-/// advances each active variable to `now`, removes the ones that
-/// settled, and returns their keys as the completion signal (the
-/// caller then applies end-state effects such as unmapping a closing
-/// window). Disabled or zero-duration bezier leaves never enter the
-/// active set as animating segments: `begin` warps them to the goal.
 #[derive(Clone, Debug)]
 pub struct AnimationManager {
-    /// Explicitly configured leaves (ancestors consulted on lookup).
+
     configs: HashMap<Leaf, LeafConfig>,
-    /// In-flight (or settled-but-not-yet-ticked) variables by key.
+
     active: HashMap<AnimKey, WindowAnimVar>,
 }
 
 impl AnimationManager {
-    /// Manager seeded with the user's `general.lua` leaf values
-    /// (see `seeded_defaults`).
+
     #[must_use]
     pub fn new() -> Self {
         let mut manager = Self {
@@ -1379,9 +1174,6 @@ impl AnimationManager {
         manager
     }
 
-    /// Leaf configs from `~/.config/hypr/custom/general.lua` lines
-    /// 127-149, with curves from lines 121-125. Leaves the user did not
-    /// set are absent and resolve through their parents.
     #[must_use]
     pub fn seeded_defaults() -> Vec<LeafConfig> {
         use CurveKind::{Bezier, Spring};
@@ -1412,22 +1204,15 @@ impl AnimationManager {
         ]
     }
 
-    /// Sets (or replaces) the config stored for a leaf.
     pub fn set_leaf_config(&mut self, config: LeafConfig) {
         self.configs.insert(config.leaf, config);
     }
 
-    /// The config explicitly stored for a leaf, if any.
     #[must_use]
     pub fn leaf_config(&self, leaf: Leaf) -> Option<&LeafConfig> {
         self.configs.get(&leaf)
     }
 
-    /// Effective config for a leaf: its own config if set, otherwise
-    /// the nearest configured ancestor's values (the returned config's
-    /// `leaf` field is set to the requested leaf). Falls back to a
-    /// Hyprland-style global default (speed 8, `default` curve) when
-    /// nothing in the ancestry is configured.
     #[must_use]
     pub fn config_for(&self, leaf: Leaf) -> LeafConfig {
         let mut cursor = Some(leaf);
@@ -1442,9 +1227,6 @@ impl AnimationManager {
         LeafConfig::new(leaf, true, 8.0, CurveKind::Bezier(CURVE_DEFAULT))
     }
 
-    /// Starts (or restarts) the animation for `key`, warping to `from`
-    /// and chasing `goal` from `now`. Instant leaves warp to `goal`
-    /// immediately and never report animating.
     pub fn begin(
         &mut self,
         key: AnimKey,
@@ -1462,8 +1244,6 @@ impl AnimationManager {
         entry
     }
 
-    /// Opens a window: warps to the pop-in start geometry (or the goal
-    /// geometry without a popin style) at alpha 0 and chases `goal`.
     pub fn begin_windows_in(
         &mut self,
         window: u64,
@@ -1484,9 +1264,6 @@ impl AnimationManager {
         self.begin(AnimKey::new(window, Leaf::WindowsIn), from, goal, now)
     }
 
-    /// Closes a window: chases the pop-in-shrunk geometry around the
-    /// layout goal (Hyprland's `animateOut` applies popin around the
-    /// goal box) and fades alpha out per the leaf's fade style.
     pub fn begin_windows_out(
         &mut self,
         window: u64,
@@ -1508,9 +1285,6 @@ impl AnimationManager {
         self.begin(AnimKey::new(window, Leaf::WindowsOut), current, target, now)
     }
 
-    /// Retargets an existing animation to a new goal from its current
-    /// value at `now`. Returns `false` when no animation is active for
-    /// the key (use `begin` to start one).
     pub fn retarget(&mut self, key: AnimKey, goal: WindowGeom, now: Instant) -> bool {
         match self.active.get_mut(&key) {
             Some(entry) => {
@@ -1521,18 +1295,15 @@ impl AnimationManager {
         }
     }
 
-    /// The active variable for a key, if any.
     #[must_use]
     pub fn get(&self, key: AnimKey) -> Option<&WindowAnimVar> {
         self.active.get(&key)
     }
 
-    /// The active variable for a key, mutably.
     pub fn get_mut(&mut self, key: AnimKey) -> Option<&mut WindowAnimVar> {
         self.active.get_mut(&key)
     }
 
-    /// Whether an animation is active and still chasing its goal.
     #[must_use]
     pub fn is_animating(&self, key: AnimKey) -> bool {
         self.active
@@ -1540,9 +1311,6 @@ impl AnimationManager {
             .is_some_and(WindowAnimVar::is_animating)
     }
 
-    /// Advances every active variable to `now`, removes the ones that
-    /// settled on this tick, and returns their keys. Call once per
-    /// presented frame.
     pub fn tick_all(&mut self, now: Instant) -> Vec<AnimKey> {
         let mut completed = Vec::new();
         for (key, entry) in &mut self.active {
@@ -1556,28 +1324,21 @@ impl AnimationManager {
         completed
     }
 
-    /// Cancels one animation without completing it. Returns `false`
-    /// when the key was not active.
     pub fn cancel(&mut self, key: AnimKey) -> bool {
         self.active.remove(&key).is_some()
     }
 
-    /// Cancels every leaf animation for a window (e.g. on unmap).
-    /// Returns how many were removed.
     pub fn cancel_window(&mut self, window: u64) -> usize {
         let before = self.active.len();
         self.active.retain(|key, _| key.window != window);
         before - self.active.len()
     }
 
-    /// Number of tracked variables (including settled ones not yet
-    /// removed by a completing tick).
     #[must_use]
     pub fn len(&self) -> usize {
         self.active.len()
     }
 
-    /// Whether nothing is tracked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.active.is_empty()
@@ -1614,8 +1375,7 @@ mod tests {
 
     #[test]
     fn bezier_inverse_accuracy_against_parametric_points() {
-        // For parametric points (x(t), y(t)) the evaluator must return
-        // y(t): that is inverse accuracy for the x-curve solve.
+
         for curve in [MD3_EXPRESSIVE, MD3_DECEL, MD3_ACCEL] {
             let [x1, y1, x2, y2] = curve.map(f64::from);
             for step in 0..=40 {
@@ -1753,7 +1513,7 @@ mod tests {
         let before = var.current();
         assert!(before > 1.0 && before < 99.0, "mid-flight value {before}");
         var.set_goal(200.0, mid);
-        // Same instant after retarget: no position jump.
+
         assert!(!var.tick(mid));
         assert!(
             (var.current() - before).abs() < 1e-3,
@@ -1887,12 +1647,11 @@ mod tests {
     fn slidefade_parse_and_offset_sign_and_scale() {
         let style = AnimStyle::parse("slidefade 20%");
         assert_eq!(style.slidefade, Some(0.2));
-        // Incoming workspace, moving to a higher index (direction +1):
-        // starts one fifth of the extent to the incoming side.
+
         assert!((style.slidefade_offset(1000.0, 0.0, 1.0) + 200.0).abs() < 1e-4);
         assert!((style.slidefade_offset(1000.0, 1.0, 1.0)).abs() < 1e-4);
         assert!((style.slidefade_offset(1000.0, 0.5, 1.0) + 100.0).abs() < 1e-4);
-        // Opposite travel direction flips the sign.
+
         assert!((style.slidefade_offset(1000.0, 0.0, -1.0) - 200.0).abs() < 1e-4);
         assert!((slidefade_offset(&style, 1000.0, 0.0, 1.0) + 200.0).abs() < 1e-4);
     }
@@ -1991,18 +1750,18 @@ mod tests {
     #[test]
     fn manager_resolves_configs_through_parents() {
         let manager = AnimationManager::new();
-        // fadeSwitch is not in the user's config: inherits fade (2.0 decel).
+
         let switch = manager.config_for(Leaf::FadeSwitch);
         assert_eq!(switch.duration_ms(), 200);
         assert_eq!(switch.curve, CurveKind::Bezier(MD3_DECEL));
         assert_eq!(switch.leaf, Leaf::FadeSwitch);
-        // fadeLayers itself is unset: inherits fade.
+
         assert_eq!(manager.config_for(Leaf::FadeLayers).duration_ms(), 200);
-        // workspacesIn inherits workspaces (3.8 expressive).
+
         let ws_in = manager.config_for(Leaf::WorkspacesIn);
         assert_eq!(ws_in.duration_ms(), 380);
         assert_eq!(ws_in.curve, CurveKind::Bezier(MD3_EXPRESSIVE));
-        // Windows move inherits nothing above its own explicit config.
+
         assert_eq!(manager.config_for(Leaf::WindowsMove).duration_ms(), 200);
     }
 
@@ -2106,7 +1865,7 @@ mod tests {
         );
         assert!(!spring.is_settled_at(Duration::ZERO, Duration::ZERO));
         assert!(spring.is_settled_at(Duration::from_secs(5), Duration::ZERO));
-        // Beziers settle exactly at the nominal duration.
+
         let bezier = CurveKind::Bezier(MD3_DECEL);
         assert_eq!(
             bezier.settle_duration(Duration::from_millis(250)),
@@ -2120,7 +1879,7 @@ mod tests {
             Duration::from_millis(250),
             Duration::from_millis(250)
         ));
-        // The reflow spring overshoots its goal mid-flight.
+
         let peak = (0..=100)
             .map(|i| spring_step(SpringParams::SPRING_REFLOW, i as f32 * 0.01))
             .fold(f32::MIN, f32::max);

@@ -1,8 +1,4 @@
 //! Vulkan rendering for the nested SDL3 host window.
-//!
-//! The scene renders to an offscreen Vulkan texture, then presents through a
-//! Vulkan swapchain attached to the SDL3 host window's raw Wayland/X11 surface.
-//! The same offscreen path is used by the DRM backend.
 
 use anyhow::{Context as _, anyhow, bail};
 use glint::vulkan::{
@@ -21,31 +17,21 @@ use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use crate::{Kitwm, native_window::HostWindow};
 
-/// Vulkan state for a nested SDL3 host window.
 pub struct VulkanNested {
     renderer: NativeRenderer,
     wsi: VulkanWsi,
     _context: std::sync::Arc<VulkanContext>,
     target: Option<glint::vulkan::VulkanTexture>,
     blur: NativeBlur,
-    // a fully drawn frame in `target` whose present has not succeeded yet
-    // (Pending/Recreate); frame callbacks must wait for the real present
+
     awaiting_present: bool,
     last_present_at: Option<std::time::Instant>,
-    // Cursor-free copy of the last fully drawn scene, and the scene
-    // revision it was drawn at. When a redraw's revision still
-    // matches, only the cursor can have moved: copy the clean scene
-    // back, redraw the cursor, present — instead of a full-scene
-    // render (layers, windows, blur captures) per pointer motion.
+
     clean_target: Option<glint::vulkan::VulkanTexture>,
     scene_revision: Option<SceneRevision>,
-    // The queued `target` frame is a cursor-only frame whose
-    // present is pending; presenting it via the awaiting retry
-    // finishes that redraw instead of presenting it all over again.
+
     awaiting_cursor_only: bool,
-    // KIT_CAPTURE_* frame dumping (mirrors drm.rs): compositor-side
-    // PPM captures of presented frames, including the lock screen
-    // (where wlr-screencopy is correctly denied).
+
     capture_dir: Option<std::path::PathBuf>,
     capture_trigger: Option<std::path::PathBuf>,
     capture_every: u64,
@@ -54,9 +40,6 @@ pub struct VulkanNested {
     frame_number: u64,
 }
 
-/// One surface's contribution to a `SceneRevision`: object id,
-/// buffer assignment (kind, buffer id), delta, scale, transform,
-/// and damage rects as (kind, x, y, w, h) tuples.
 type SurfaceRevision = (
     smithay::reexports::wayland_server::backend::ObjectId,
     u8,
@@ -67,11 +50,6 @@ type SurfaceRevision = (
     Vec<(u8, i32, i32, i32, i32)>,
 );
 
-/// Everything that can change already-drawn pixels between
-/// presents: surface buffers/damage, window and layer geometry,
-/// focus/hover/titlebar-hover state, and dmabuf import progress.
-/// Pointer position and cursor image are deliberately excluded —
-/// those are exactly what the cursor-only path serves.
 #[derive(PartialEq)]
 struct SceneRevision {
     surfaces: Vec<SurfaceRevision>,
@@ -91,14 +69,6 @@ struct SceneRevision {
     dmabuf_global: bool,
 }
 
-/// Builds the revision and also returns the total number of
-/// pending frame callbacks across all surface trees. The callback
-/// count is deliberately not part of the revision equality: it is
-/// drained by every present, so stored and current counts differ
-/// even when nothing drew. It gates the cursor path absolutely
-/// (see the call site): a client that committed since the last
-/// present — same buffer and damage included — has a callback
-/// queued, and must get a full render.
 fn scene_revision(state: &Kitwm) -> (SceneRevision, usize) {
     use smithay::reexports::wayland_server::Resource as _;
 
@@ -127,7 +97,7 @@ fn scene_revision(state: &Kitwm) -> (SceneRevision, usize) {
     for popup in &state.im_popups {
         push_root(popup.wl_surface().clone(), &mut roots);
     }
-    // Popups are separate trees hanging off their roots.
+
     let mut popup_roots: Vec<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface> =
         Vec::new();
     for root in &roots {
@@ -235,10 +205,6 @@ fn scene_revision(state: &Kitwm) -> (SceneRevision, usize) {
     )
 }
 
-/// Whether anything besides `needs_redraw` demands a full render.
-/// Mirrors `frame_needed` (state.rs) minus the redraw flag; keep
-/// the two in sync — the cursor-only path is only valid when this
-/// is false (no captures, animations, transitions or settle wait).
 fn cursor_path_blocked(state: &Kitwm) -> bool {
     if state
         .geometry_settle_until
@@ -283,7 +249,7 @@ fn cursor_path_blocked(state: &Kitwm) -> bool {
 }
 
 impl VulkanNested {
-    /// Initializes Vulkan on the SDL3 host window.
+
     pub fn new(
         window: &HostWindow,
         size: Size<i32, Physical>,
@@ -354,13 +320,10 @@ impl VulkanNested {
         })
     }
 
-    /// Registers the linux-dmabuf global on the nested renderer. Called
-    /// before XWayland starts so X11 clients get the DRI3/dmabuf path.
     pub fn ensure_dmabuf_global(&mut self, state: &mut Kitwm) {
         state.ensure_dmabuf_global(&mut self.renderer);
     }
 
-    /// Resizes the swapchain to match the host window.
     pub fn resize(&mut self, size: Size<i32, Physical>) -> anyhow::Result<()> {
         self.wsi
             .resize(size.w.max(1) as u32, size.h.max(1) as u32)
@@ -382,16 +345,6 @@ impl VulkanNested {
         }
     }
 
-    /// Presents the cached cursor-free scene with the cursor redrawn
-    /// on top. Only called when the scene revision is unchanged
-    /// since that scene was drawn, so no client content can be
-    /// stale. Frame callbacks are not due: window/layer content did
-    /// not change, and firing them would advance client animations
-    /// for a cursor move (layer clients still get the paced idle
-    /// unstall from the winit timer while they wait).
-    /// Writes a PPM of the just-presented target when frame capture
-    /// is armed (see `KIT_CAPTURE_DIR` in drm.rs). Best-effort: any
-    /// readback failure is logged and skipped.
     fn maybe_capture_presented_frame(&mut self) {
         use smithay::backend::renderer::ExportMem as _;
         let Some(dir) = self.capture_dir.clone() else {
@@ -461,8 +414,7 @@ impl VulkanNested {
                 state.needs_redraw = false;
             }
             PresentResult::Pending => {
-                // Retry presenting the drawn target next redraw via
-                // the awaiting path; needs_redraw stays set.
+
                 self.awaiting_present = true;
                 self.awaiting_cursor_only = true;
             }
@@ -480,9 +432,6 @@ impl VulkanNested {
         Ok(false)
     }
 
-    /// Renders the scene to an offscreen texture and presents it.
-    /// Returns whether frame callbacks are due: a frame was presented,
-    /// or the idle path sent layer callbacks to unstall a client.
     pub fn render(
         &mut self,
         window: &HostWindow,
@@ -495,8 +444,7 @@ impl VulkanNested {
         state.prune_dead_windows();
         let scale = _output.current_scale().fractional_scale();
         if state.session_locked {
-            // The lock screen draws over `target`; the cached clean
-            // scene and its revision no longer describe it.
+
             self.clean_target = None;
             self.scene_revision = None;
             crate::lock_screen::draw(
@@ -522,18 +470,10 @@ impl VulkanNested {
                     self.awaiting_present = false;
                     self.pace_log(state);
                     state.confirm_lock();
-                    // Mirror drm.rs's present tail: clear the redraw
-                    // request so the redraw chain stops re-presenting
-                    // the static lock screen every redraw. Leaving it
-                    // set made `frame_needed()` stay true while
-                    // locked, so the host re-requested redraws forever
-                    // (full lock-screen redraw + present per cycle)
-                    // until unlock. Pending/Recreate keep it set so
-                    // the present retries.
+
                     state.needs_redraw = false;
                 }
-                // not on screen yet: needs_redraw stays set, so the
-                // redraw chain retries the present
+
                 PresentResult::Pending => {
                     if Kitwm::zdebug() {
                         tracing::debug!("lock present pending");
@@ -582,9 +522,7 @@ impl VulkanNested {
                         self.pace_log(state);
                         state.present_feedback(_output);
                         state.send_layer_frames_paced(true);
-                        // fall through: commits that arrived while the
-                        // frame was queued set needs_redraw, and the
-                        // idle-skip below covers the no-commit case
+
                     }
                     PresentResult::Pending => return Ok(false),
                     PresentResult::Recreate => {
@@ -604,44 +542,22 @@ impl VulkanNested {
             }
         }
         if !state.frame_needed() {
-            // Static desktop: keep the last presented frame instead of
-            // redrawing the whole scene at display rate. Layer clients
-            // that requested a frame callback without a dirtying commit
-            // must still be woken here; otherwise an animating shell
-            // surface stalls until unrelated input arrives.
+
             if Kitwm::zdebug() {
                 tracing::debug!("idle-skip: send_layer_frames without present");
             }
             state.send_layer_frames_paced(false);
-            // Nothing was presented: window frame callbacks must not
-            // fire (finish_frame would consume steps unseen). Layer
-            // clients were just woken above; their commits dirty the
-            // next real present.
+
             return Ok(false);
         }
-        // Cursor-only redraw: the scene revision is unchanged since
-        // the last full present, so only the cursor (position or
-        // image) can differ. Re-present the cached cursor-free
-        // scene instead of re-rendering layers/windows/blur.
-        //
-        // The pending-callbacks gate is load-bearing: clients that
-        // recommit the same buffer with the same damage after
-        // editing its contents in place (SHM canvases) leave the
-        // revision unchanged while pixels moved. Such a commit
-        // always carries a frame callback (that is how animated
-        // clients pace themselves), so any pending callback forces
-        // the full render. Clients committing without callbacks
-        // still change buffer or damage when their pixels change.
+
         let (revision, callbacks_pending) = scene_revision(state);
         let revision_matches = self.scene_revision.as_ref() == Some(&revision);
         let cursor_path_ok = state.motion_pure_cursor
             && callbacks_pending == 0
             && revision_matches
             && !cursor_path_blocked(state);
-        // A queued cursor frame that the awaiting retry just
-        // presented is done: finish this redraw instead of copying
-        // and presenting the identical frame again (which pends,
-        // re-queues, and loops at display rate).
+
         let was_cursor_frame = self.awaiting_cursor_only;
         self.awaiting_cursor_only = false;
         if was_cursor_frame && cursor_path_ok {
@@ -701,14 +617,10 @@ impl VulkanNested {
             let mut frame = self
                 .renderer
                 .render(&mut framebuffer, size, Transform::Normal)?;
-            // Full clear every present (see drm.rs): retained
-            // pixels cannot be trusted across presents.
+
             let clear_rects: Vec<Rectangle<i32, Physical>> = full.to_vec();
             frame.clear([0.055, 0.055, 0.065, 1.0].into(), &clear_rects)?;
-            // No compositor wallpaper: layer surfaces own the
-            // desktop background (the shell draws its wallpaper as a
-            // Background layer). Xray blur sources a snapshot of
-            // this target taken after the bands below its consumer.
+
             let _sync = frame.finish()?;
             let _attempts = 0;
             crate::scene::draw_layers(
@@ -834,14 +746,7 @@ impl VulkanNested {
             crate::scene::draw_overview(&mut self.renderer, target, state, scale)?;
             crate::scene::draw_switcher(&mut self.renderer, target, state, scale)?;
             crate::workspace::draw_fade(&mut self.renderer, target, state, scale)?;
-            // Cache the cursor-free scene for cursor-only presents
-            // (see `present_cursor_only`). Skip the full-frame copy when
-            // a pending frame callback or active compositor animation
-            // keeps the cursor-only gate closed: the snapshot would be
-            // overwritten before it could ever be used, and its extra
-            // submission adds tail latency to every animated frame.
-            // Never leave an older snapshot behind under the new scene
-            // revision.
+
             if let Some(clean) = self.clean_target.take() {
                 self.renderer.recycle_offscreen(clean);
             }
@@ -897,36 +802,24 @@ impl VulkanNested {
                 self.awaiting_present = false;
                 self.pace_log(state);
                 state.present_feedback(_output);
-                // Layer frame callbacks belong to this present; send them
-                // here as well as in the nested frame finish (smithay drains
-                // each callback once, so the second call is a no-op) so
-                // they can never be skipped when this present happens.
-                // Only on a real present: firing them for a Pending or
-                // Recreate attempt advances client animations for frames
-                // that were never displayed (the steps strobe away).
+
                 state.send_layer_frames_paced(true);
                 state.needs_redraw = false;
-                // The clean scene cached above now matches this
-                // revision; later redraws at the same revision take
-                // the cursor-only path.
+
                 self.scene_revision = Some(revision);
             }
             PresentResult::Pending => {
                 if Kitwm::zdebug() {
                     tracing::debug!("present pending (main path)");
                 }
-                // Swapchain image or previous slot not ready: retry the
-                // present next redraw. needs_redraw stays set so the
-                // host redraw chain keeps requesting redraws; the
-                // already-drawn target is presented as-is.
+
                 self.awaiting_present = true;
             }
             PresentResult::Recreate => {
                 if Kitwm::zdebug() {
                     tracing::debug!("present recreate (main path)");
                 }
-                // Suboptimal/out-of-date: rebuild the swapchain, then
-                // retry presenting the drawn target like Pending.
+
                 self.awaiting_present = true;
                 let size = window.surface_size();
                 match self.wsi.resize(size.w.max(1) as u32, size.h.max(1) as u32) {
@@ -939,8 +832,6 @@ impl VulkanNested {
         Ok(callbacks_due)
     }
 }
-
-/// Loads the wallpaper as a sampled texture, if one is available.
 
 fn surface_handle(window: &HostWindow) -> anyhow::Result<VulkanSurfaceHandle> {
     let (window_handle, display_handle) = window.raw_handles()?;
@@ -974,8 +865,6 @@ fn surface_handle(window: &HostWindow) -> anyhow::Result<VulkanSurfaceHandle> {
     }
 }
 
-/// Writes one captured frame as binary PPM (ARGB readback is
-/// B,G,R,A on disk; emitted as R,G,B like drm.rs).
 fn write_capture_ppm(
     path: &std::path::Path,
     pixels: &[u8],

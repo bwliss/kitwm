@@ -1,12 +1,5 @@
 //! Fonts shipped with the compositor.
-//!
-//! The built-in Material 3 Expressive surfaces must not depend on whatever
-//! fonts happen to be installed. These static instances are generated from the
-//! SIL Open Font License variable fonts by `scripts/build-fonts.py` and
-//! embedded in the binary. Window titles still fall back to the system font
-//! database when a user selects another family.
 
-/// The embedded families and their static weights.
 const GOOGLE_SANS_FLEX_REGULAR: &[u8] =
     include_bytes!("../assets/fonts/GoogleSansFlex-Regular.ttf");
 const GOOGLE_SANS_FLEX_MEDIUM: &[u8] = include_bytes!("../assets/fonts/GoogleSansFlex-Medium.ttf");
@@ -30,10 +23,6 @@ const SYMBOLS_OUTLINED: &[u8] =
     include_bytes!("../assets/fonts/MaterialSymbolsRounded-Outlined.ttf");
 const SYMBOLS_FILLED: &[u8] = include_bytes!("../assets/fonts/MaterialSymbolsRounded-Filled.ttf");
 
-/// Returns the embedded face for a family and CSS-style weight.
-///
-/// `None` means the family is not bundled and the caller should use the system
-/// font database. Family aliases make the defaults and old configs agree.
 #[must_use]
 pub fn face(family: &str, weight: u16) -> Option<&'static [u8]> {
     let family = family.trim().to_ascii_lowercase();
@@ -88,8 +77,7 @@ pub fn face(family: &str, weight: u16) -> Option<&'static [u8]> {
     }
 }
 
-/// The preferred families in fallback order.
-#[allow(dead_code)] // Public fallback list; currently only read by font tests.
+#[allow(dead_code)]
 pub const UI_FAMILIES: &[&str] = &[
     "Google Sans Flex",
     "Plus Jakarta Sans",
@@ -157,7 +145,7 @@ mod tests {
         }
     }
 
-    #[allow(dead_code)] // Retained assertion helper; it is not a registered test yet.
+    #[allow(dead_code)]
     fn euclid_alias_uses_jakarta() {
         assert_eq!(face("Euclid Circular A", 400), Some(JAKARTA_REGULAR));
     }

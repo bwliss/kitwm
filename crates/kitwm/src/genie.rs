@@ -1,22 +1,4 @@
 //! Shader-based Genie minimize and restore.
-//!
-//! mango folds a captured window into strips on the CPU. Kit captures the
-//! window frame once, then warps the whole texture in one fragment shader:
-//! every destination pixel is mapped back through the same lead/trail/absorb
-//! curve the C implementation uses. The animation is drawn in its own
-//! non-clearing frame after the scene, so the flying window always sits above
-//! every other window and the cursor stays on top of it.
-//!
-//! The animation state is expressed as a native frame transform
-//! ([`Animation::frame_transform`]): one clock started at launch, one eased
-//! progress sampled per draw, and a rect lerped from the window rect to the
-//! dock point-rect by that same progress (see [`crate::genie_warp`] for the
-//! sheet-fold grid a mesh draw would consume). The per-frame capture exists
-//! only because the Vulkan warp needs a texture; it never restarts the
-//! clock. If the shader is not compiled yet the flight simply waits —
-//! progress keeps advancing from the launch instant — and after three
-//! durations the animation is force-completed so a stuck compile can never
-//! strand the window outside the normal draw.
 
 use std::time::{Duration, Instant};
 
@@ -39,35 +21,25 @@ use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, T
 use crate::Kitwm;
 use crate::genie_warp::RectF;
 
-/// The one-quad genie warp. The interpolation of `clarion_v_coords` gives the
-/// destination pixel position in the union rectangle; the shader inverts the
-/// strip geometry and samples the captured frame.
-/// One in-flight genie animation.
 pub struct Animation {
-    /// Window being folded or unfolded.
+
     pub window: Window,
-    /// Full frame rectangle in output coordinates.
+
     pub frame: Rectangle<i32, Logical>,
-    /// Dock icon rectangle in output coordinates.
+
     pub icon: Rectangle<i32, Logical>,
-    /// True while minimizing.
+
     pub fold: bool,
-    /// Launch instant. Set once when the fold/restore starts and never
-    /// restarted afterwards — captures and shader waits included.
+
     started: Instant,
-    /// Total duration.
+
     duration: Duration,
 }
 
-/// How long after launch an animation may live before it is
-/// force-completed. Normal flights end at `duration`; the extra span only
-/// covers a shader that is still compiling when the flight time runs out.
 fn hard_timeout(duration: Duration) -> Duration {
     duration.checked_mul(3).unwrap_or(Duration::MAX)
 }
 
-/// Raw (uneased) progress at `now`: elapsed since launch over `duration`,
-/// clamped to `[0, 1]`. A zero duration is instantly complete.
 fn raw_progress_at(started: Instant, duration: Duration, now: Instant) -> f32 {
     if duration.is_zero() {
         return 1.0;
@@ -76,29 +48,15 @@ fn raw_progress_at(started: Instant, duration: Duration, now: Instant) -> f32 {
     (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
 }
 
-/// Whether the hard timeout has passed at `now`.
 fn timed_out_at(started: Instant, duration: Duration, now: Instant) -> bool {
     let elapsed = now.checked_duration_since(started).unwrap_or_default();
     elapsed > hard_timeout(duration)
 }
 
-/// Whether an animation launched at `started` should still be considered
-/// active at `now`. This holds until the hard timeout, not merely until
-/// `duration`: when the shader is still compiling at `duration`, the
-/// frame-needed gates must keep pumping frames so the timeout
-/// force-completion in [`draw`] is actually reached. Normal flights are
-/// removed from `state.genie` by the draw that completes them, so this
-/// extension is only observable on the stuck-shader path.
 fn active_at(started: Instant, duration: Duration, now: Instant) -> bool {
     !timed_out_at(started, duration, now)
 }
 
-/// Eased warp progress at `now` for a flight launched at `started`:
-/// the raised cosine the original shader genie flew with
-/// (`0.5 - 0.5*cos(pi*raw)`) while folding, its complement while
-/// restoring, clamped to `[0, 1]`. The MD3-accelerate bezier that
-/// briefly replaced it changed the flight's wall-clock feel without
-/// touching the fold geometry; the cosine is the tuned behaviour.
 fn warp_progress_at(started: Instant, duration: Duration, fold: bool, now: Instant) -> f32 {
     let raw = raw_progress_at(started, duration, now);
     let eased = 0.5 - 0.5 * (std::f32::consts::PI * raw).cos();
@@ -106,31 +64,18 @@ fn warp_progress_at(started: Instant, duration: Duration, fold: bool, now: Insta
     warp.clamp(0.0, 1.0)
 }
 
-/// The per-frame geometry of an in-flight genie flight: the seam a native
-/// `window_frame` integration consumes instead of skipping the window in
-/// the live draw and warping a capture in a side path.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GenieFrameTransform {
-    /// Animated frame rect `(x, y, w, h)` in output coordinates: the window
-    /// rect lerped toward the dock point-rect by `warp_progress`. At
-    /// `warp_progress = 0` this is the full window rect; at `1` it has
-    /// collapsed onto `dock`.
+
     pub rect: RectF,
-    /// Eased warp amount: `0` = full window, `1` = fully folded into the
-    /// dock. Follows the same curve as the rect so a mesh warp and the
-    /// rect animation can never disagree within a frame.
+
     pub warp_progress: f64,
-    /// Dock target point (icon centre) in output coordinates.
+
     pub dock: (f64, f64),
-    /// True once the raw flight time has elapsed. The caller draws one
-    /// final collapsed frame (if it needs to) and then finalizes the
-    /// minimized/restored state.
+
     pub complete: bool,
 }
 
-/// Computes the frame transform for a flight with the given launch state.
-/// Returns `None` once the hard timeout passes, signalling the caller to
-/// force-complete without drawing.
 #[allow(clippy::too_many_arguments)]
 fn compute_frame_transform(
     frame: Rectangle<i32, Logical>,
@@ -163,32 +108,22 @@ fn compute_frame_transform(
 }
 
 impl Animation {
-    /// Whether the animation is still progressing, measured from the
-    /// launch instant (which is never restarted). See [`active_at`] for
-    /// why this extends to the hard timeout rather than `duration`.
+
     #[must_use]
     pub fn is_active(&self) -> bool {
         active_at(self.started, self.duration, Instant::now())
     }
 
-    /// Raw (uneased) progress at `now`, clamped to `[0, 1]`.
     #[must_use]
     pub fn raw_progress(&self, now: Instant) -> f32 {
         raw_progress_at(self.started, self.duration, now)
     }
 
-    /// Eased warp progress at `now`: `0` = full window, `1` = folded into
-    /// the dock. Pure in `now` — repeated calls with the same instant
-    /// return the same value, so one sample per draw is enough.
     #[must_use]
     pub fn progress(&self, now: Instant) -> f32 {
         warp_progress_at(self.started, self.duration, self.fold, now)
     }
 
-    /// This frame's native transform at `now`, or `None` once the hard
-    /// timeout has passed and the flight must be force-completed without
-    /// drawing. This is the single progress computation for a draw: the
-    /// rect and `warp_progress` always describe the same instant.
     #[must_use]
     pub fn frame_transform(&self, now: Instant) -> Option<GenieFrameTransform> {
         compute_frame_transform(
@@ -202,7 +137,6 @@ impl Animation {
     }
 }
 
-/// Genie parameters read from the titlebar configuration section.
 pub struct Params {
     pub fold_ms: u64,
     pub unfold_ms: u64,
@@ -251,7 +185,6 @@ fn default_icon(state: &Kitwm) -> Rectangle<i32, Logical> {
     }
 }
 
-/// Finds the configured dock target for a window, if any.
 fn target_for(state: &Kitwm, window: &Window) -> Option<Rectangle<i32, Logical>> {
     let (_, app_id) = crate::state::window_title(window);
     state
@@ -261,11 +194,6 @@ fn target_for(state: &Kitwm, window: &Window) -> Option<Rectangle<i32, Logical>>
         .map(|(_, rect)| *rect)
 }
 
-/// Lands an animation in its final state: a fold ends minimized with a
-/// `genie_minimized` entry for the later unfold, an unfold ends restored
-/// and focused. Used for normal completion, snap-completion of a
-/// superseded flight, and hard-timeout force-completion so every path
-/// leaves identical state behind.
 fn finalize(state: &mut Kitwm, animation: Animation) {
     if animation.fold {
         state.set_minimized(&animation.window, true);
@@ -288,11 +216,6 @@ fn finalize(state: &mut Kitwm, animation: Animation) {
     }
 }
 
-/// Snap-completes any in-flight animation before a new one takes the
-/// single genie slot. Without this, a second restore issued during an
-/// unfold (repeated dock clicks) silently drops the first animation:
-/// its genie_minimized entry was already removed at restore start, so
-/// the window stayed minimized with no way back but another restore.
 fn finish_in_flight(state: &mut Kitwm) {
     let Some(animation) = state.genie.take() else {
         return;
@@ -300,8 +223,6 @@ fn finish_in_flight(state: &mut Kitwm) {
     finalize(state, animation);
 }
 
-/// Starts folding a window into its dock target. If the window lives on a
-/// different workspace, switch there first before starting the genie fold.
 pub fn minimize(state: &mut Kitwm, window: &Window) {
     finish_in_flight(state);
     state.pending_minimize = None;
@@ -350,10 +271,7 @@ pub fn minimize(state: &mut Kitwm, window: &Window) {
             }
         }
     }
-    // Focus the window before its flight so the in-genie window is the
-    // focused one throughout (synchronous seat focus — no roundtrip,
-    // keeps the gesture snappy). Focus transfers on landing via
-    // set_minimized, only if it is still focused then.
+
     state.focus_window(Some(window.clone()));
     if !state.genie_enabled {
         state.set_minimized(window, true);
@@ -375,7 +293,6 @@ pub fn minimize(state: &mut Kitwm, window: &Window) {
     });
 }
 
-/// Starts unfolding a minimized window from a dock target.
 pub fn restore(state: &mut Kitwm, window: &Window, icon: Option<Rectangle<i32, Logical>>) {
     finish_in_flight(state);
     state.pending_minimize = None;
@@ -392,9 +309,7 @@ pub fn restore(state: &mut Kitwm, window: &Window, icon: Option<Rectangle<i32, L
         return;
     };
     let entry = state.genie_minimized.remove(index);
-    // Measure the frame the layout would assign *now* (it may have
-    // changed since minimize: other windows opened/closed). Landing
-    // on the stale entry frame snapped back at unfold end.
+
     let fresh_frame = {
         for view in &mut state.views {
             for client in &mut view.clients {
@@ -426,10 +341,6 @@ pub fn restore(state: &mut Kitwm, window: &Window, icon: Option<Rectangle<i32, L
     });
 }
 
-/// Prewarp-space mesh that pulls the live screen blur back into the
-/// snapshot: each prewarp vertex samples the blurred screen texture at the
-/// screen position the forward genie mesh will later place it at. The
-/// final mono mesh then shows realtime screen-space glass behind the sheet.
 fn backdrop_pullback_vertices(
     grid: &[[f32; 2]],
     segs: usize,
@@ -470,11 +381,6 @@ fn backdrop_pullback_vertices(
     vertices
 }
 
-/// Renders one window and its titlebar into a transparent offscreen texture.
-///
-/// Capturing the output would bake the wallpaper into the rounded bar corners
-/// and could include overlapping windows. A dedicated pass gives the genie a
-/// clean premultiplied window with real transparency.
 fn capture_window(
     renderer: &mut NativeRenderer,
     target: &VulkanTexture,
@@ -501,9 +407,7 @@ fn capture_window(
         .flat_map(|view| view.clients.iter())
         .find(|client| client.window == animation.window)
         .map(|client| {
-            // Minimized clients have frame=None (arrange clears it);
-            // synthesize outer/content from the animation frame so
-            // restore captures keep the titlebar and bar offset.
+
             let synthesized = (animation.frame, {
                 let outer = animation.frame;
                 let bar_h = if client.titlebar_visible && state.settings.titlebar.attached {
@@ -564,9 +468,6 @@ fn capture_window(
             ))
         });
 
-    // Window origin in texture coords: live origin is
-    // content.loc + geometry inset; texture origin is outer.loc.
-    // Omitting the inset shifted Electron snapshots by its margin.
     let inset = crate::state::window_inset(&animation.window);
     let (off_x, off_y) = client_facts
         .as_ref()
@@ -578,9 +479,7 @@ fn capture_window(
             )
         });
     let content_offset = Point::<i32, Physical>::from((phys(off_x - inset.x), phys(off_y - inset.y)));
-    // Bake at the live mapped opacity: the snapshot must match the
-    // window as drawn (translucent clients stay translucent over
-    // the baked frost), not an opaque copy that pops at flight start.
+
     let live_alpha = state
         .views
         .iter()
@@ -633,8 +532,6 @@ fn capture_window(
         None
     };
 
-    // Shadow + border baked in: without them the flight start/end
-    // pops chrome in/out against the live window.
     let shadow_element = client_facts
         .as_ref()
         .and_then(|(_, frame, shadow, _)| {
@@ -673,14 +570,7 @@ fn capture_window(
             scale.x,
         )
     });
-    // GPU-path windows have no CPU border texture (border_for clears it
-    // whenever gpu_border_spec applies), so the CPU element above is
-    // None exactly for the windows that draw their border from the
-    // spec live — the flight snapshot would lose the border unless it
-    // is drawn here, the same reason draw() rebuilds the shadow from
-    // gpu_shadow_spec_rect. Destination mirrors the live path: the
-    // outer rect when the border wraps the titlebar, else the content
-    // rect, both relative to the snapshot's outer origin.
+
     let gpu_border = state
         .views
         .iter()
@@ -688,7 +578,7 @@ fn capture_window(
         .find(|client| client.window == animation.window)
         .and_then(|client| {
             let focused = state.focused.as_ref() == Some(&animation.window);
-            // Rect variant: restore flights have no live frame to read.
+
             let spec = crate::decor::gpu_border_spec_rect(
                 &state.settings,
                 client,
@@ -804,10 +694,7 @@ fn capture_window(
     frame.set_content_alpha(1.0);
     let sync = frame.finish().context("submitting the genie snapshot")?;
     wait_frame(renderer, &sync);
-    // Final silhouette mask: every baked layer above is a square
-    // raster. Copy the snapshot through the corner-radius clip at
-    // the full snapshot rect so no square corner survives into the
-    // warp (radii are dst-relative).
+
     let radii = {
         let base = state
             .views
@@ -882,16 +769,6 @@ fn wait_frame(
 ) {
 }
 
-/// Draws the active genie animation, if any.
-/// Renders the genie's warped silhouette as a solid shadow colour into
-/// an offscreen texture, blurs it, and returns the texture plus the
-/// screen rect it must be drawn at. This is the shape copy the sheet
-/// itself uses, so the shadow follows the fold instead of staying a
-/// rectangle behind it.
-/// Separable Gaussian kernel for the genie shadow (horizontal or vertical
-/// pass). Covers ±4σ with 33 bilinear taps, matching the analytic GPU
-/// shadow's sigma so the folded sheet's shadow has the same softness and
-/// intensity as every other window shadow.
 pub const SHADOW_BLUR_FRAGMENT: &str = r#"
 precision mediump float;
 uniform sampler2D clarion_tex;
@@ -1006,12 +883,9 @@ fn build_warped_shadow(
     let ox = f64::from(spec.offset_x) * scale;
     let oy = f64::from(spec.offset_y) * scale;
     let sigma = (f64::from(spec.blur).max(0.0) * scale) as f32;
-    // Gaussian kernel covers ±4σ; pad the fixed screen-space canvas so
-    // the tail never touches an edge.
+
     let support = (4.0 * sigma).ceil() as i32 + 2;
-    // Fixed canvas for the whole flight (frame ∪ dock target): the mesh
-    // never leaves that union, and a stable size keeps the blur chain
-    // cached instead of reallocating every frame.
+
     let x0 = f64::from(frame_rect.loc.x.min(icon.loc.x)) * scale + ox;
     let y0 = f64::from(frame_rect.loc.y.min(icon.loc.y)) * scale + oy;
     let x1 = f64::from(
@@ -1075,8 +949,7 @@ fn build_warped_shadow(
             vertices.extend([vertex(a), vertex(b), vertex(c), vertex(b), vertex(d), vertex(c)]);
         }
     }
-    // Warp the masked snapshot into the screen-space canvas; its alpha is
-    // the folded sheet's rounded silhouette.
+
     let canvas_size: Size<i32, Buffer> = Size::from((dest.size.w, dest.size.h));
     let mut warped = renderer.create_buffer(format, canvas_size).ok()?;
     {
@@ -1106,9 +979,7 @@ fn build_warped_shadow(
             .ok()?;
         let _ = frame.finish().ok()?;
     }
-    // Horizontal Gaussian half at exactly the analytic shadow sigma.
-    // The vertical pass draws directly onto the target (see draw) so the
-    // shadow is quantized once like the analytic window shadow.
+
     let horizontal = gaussian_shadow_pass(
         renderer,
         &program,
@@ -1135,12 +1006,10 @@ pub fn draw(
         return Ok(());
     };
     let size: Size<i32, Physical> = (target.width as i32, target.height as i32).into();
-    // One clock sample drives capture, warp, and completion for the whole
-    // draw. The launch instant is never restarted.
+
     let now = Instant::now();
     let Some(transform) = animation.frame_transform(now) else {
-        // Hard timeout (three durations): force-complete into the same
-        // state a landed flight would leave.
+
         tracing::warn!("genie animation timed out; force-completing");
         finalize(state, animation);
         return Ok(());
@@ -1154,14 +1023,7 @@ pub fn draw(
         absorb: f64::from(params.absorb),
         curvature: f64::from(params.curvature),
     };
-    // Forward mesh warp: grid vertices are exact shader-model screen
-    // positions (see genie_warp::warp_grid_shader), rasterized as a
-    // triangle mesh over the captured frame texture. This replaces
-    // the inverse-warp fragment shader: same fold profile and
-    // parameters, no per-pixel shader compile gate, no one-quad
-    // interpolation of a nonlinear warp.
-    // 64 rows keep the mesh-vs-shader silhouette error under ~1.3px at
-    // the tau=1 kink (24 rows was visibly faceted mid-flight).
+
     const SEGS: usize = 64;
     let grid = crate::genie_warp::warp_grid_shader(
         crate::rules::layout_semantics::IRect::new(
@@ -1232,11 +1094,7 @@ pub fn draw(
             vertices.extend([vertex(a), vertex(b), vertex(c), vertex(b), vertex(d), vertex(c)]);
         }
     }
-    // Live every frame: the backdrop is captured and blurred from the
-    // current scene at the sheet's animated screen position, then pulled
-    // back into the snapshot through the inverse mesh so the forward warp
-    // lands on live screen-space glass instead of a backdrop frozen to the
-    // window rect. The window elements themselves are re-rendered too.
+
     let live_backdrop = if state.settings.effects.blur_enabled {
         let game = state
             .views
@@ -1294,8 +1152,7 @@ pub fn draw(
         f64::from(transform.warp_progress),
         f64::from(params.tail_fade),
     ) as f32;
-    // Rect-based spec: unfold flights have no live frame (the window is
-    // minimized), so the frame-bound builder would return None.
+
     let genie_spec = state
         .views
         .iter()
@@ -1309,8 +1166,7 @@ pub fn draw(
                 bbox,
             )
         });
-    // Match a resting window shadow: window opacity multiplies shadow
-    // opacity just like the draw_windows entry alpha, plus the tail fade.
+
     let live_alpha = state
         .views
         .iter()
@@ -1348,9 +1204,7 @@ pub fn draw(
                 Err(err) => return Err(err).context("starting the genie frame"),
             }
         };
-        // The shadow is the same warped mesh carrying the masked
-        // snapshot's silhouette in the shadow colour. No offscreen
-        // blur, so it cannot band or drift; it folds with the sheet.
+
         if let Some((program, coverage, dest, sigma, color)) = &warped_shadow {
             let mut textures = std::collections::HashMap::new();
             textures.insert("clarion_tex".to_owned(), coverage.clone());
@@ -1407,7 +1261,6 @@ pub fn draw(
     Ok(())
 }
 
-/// Publishes genie completion over shared memory and legacy `watch genie` IPC.
 fn notify_done(state: &Kitwm, window: &Window, restore: bool) {
     let Some(client) = state
         .views
@@ -1450,12 +1303,12 @@ mod tests {
         assert_eq!(raw_progress_at(started, duration, at(started, 200)), 0.5);
         assert_eq!(raw_progress_at(started, duration, at(started, 400)), 1.0);
         assert_eq!(raw_progress_at(started, duration, at(started, 4_000)), 1.0);
-        // An instant before launch saturates to zero instead of panicking.
+
         assert_eq!(
             raw_progress_at(at(started, 100), duration, started),
             0.0
         );
-        // Zero duration is instantly complete.
+
         assert_eq!(raw_progress_at(started, Duration::ZERO, started), 1.0);
     }
 
@@ -1463,7 +1316,7 @@ mod tests {
     fn warp_progress_flies_the_original_cosine() {
         let started = Instant::now();
         let duration = Duration::from_millis(400);
-        // Endpoints.
+
         assert_eq!(warp_progress_at(started, duration, true, started), 0.0);
         assert_eq!(
             warp_progress_at(started, duration, true, at(started, 400)),
@@ -1474,22 +1327,18 @@ mod tests {
             warp_progress_at(started, duration, false, at(started, 400)),
             0.0
         );
-        // The raised cosine the original shader genie flew with:
-        // exactly 0.5 at the temporal midpoint.
+
         let mid = at(started, 200);
         let warp = warp_progress_at(started, duration, true, mid);
         assert!((warp - 0.5).abs() < 1e-6, "warp {warp} != cosine 0.5");
-        // Restore is the exact complement at the same instant.
+
         let restore = warp_progress_at(started, duration, false, mid);
         assert!((restore - (1.0 - warp)).abs() < 1e-6);
     }
 
     #[test]
     fn warp_progress_is_pure_in_now() {
-        // The single-computation contract: sampling the same instant more
-        // than once (the old draw sampled twice, after a clock restart)
-        // cannot change the answer, and sampling is measured from launch
-        // regardless of how many earlier samples happened.
+
         let started = Instant::now();
         let duration = Duration::from_millis(400);
         let now = at(started, 150);
@@ -1497,7 +1346,7 @@ mod tests {
         let _ = warp_progress_at(started, duration, true, at(started, 50));
         let _ = warp_progress_at(started, duration, true, at(started, 300));
         assert_eq!(first, warp_progress_at(started, duration, true, now));
-        // Monotonic in now for a fold.
+
         let mut previous = 0.0f32;
         for ms in (0..=400).step_by(25) {
             let warp = warp_progress_at(started, duration, true, at(started, ms));
@@ -1512,13 +1361,12 @@ mod tests {
         let started = Instant::now();
         let duration = Duration::from_millis(100);
         assert_eq!(hard_timeout(duration), Duration::from_millis(300));
-        // Active through the nominal flight and the shader-wait span...
+
         assert!(active_at(started, duration, started));
         assert!(active_at(started, duration, at(started, 100)));
         assert!(active_at(started, duration, at(started, 299)));
         assert!(active_at(started, duration, at(started, 300)));
-        // ...and inactive once the timeout passes, so the frame-needed
-        // gates in state/drm/winit_vk cannot stay blocked forever.
+
         assert!(!active_at(started, duration, at(started, 301)));
         assert!(!active_at(started, duration, at(started, 10_000)));
         assert!(timed_out_at(started, duration, at(started, 301)));
@@ -1532,7 +1380,6 @@ mod tests {
         let started = Instant::now();
         let duration = Duration::from_millis(400);
 
-        // Fold at launch: full rect, no warp, not complete.
         let start = compute_frame_transform(frame, icon, true, started, duration, started)
             .expect("in flight at launch");
         assert_eq!(start.rect, (10.0, 20.0, 200.0, 100.0));
@@ -1540,14 +1387,12 @@ mod tests {
         assert_eq!(start.dock, (528.0, 928.0));
         assert!(!start.complete);
 
-        // Fold at the end: collapsed onto the dock point, complete.
         let end = compute_frame_transform(frame, icon, true, started, duration, at(started, 400))
             .expect("in flight at duration");
         assert_eq!(end.warp_progress, 1.0);
         assert_eq!(end.rect, (528.0, 928.0, 0.0, 0.0));
         assert!(end.complete);
 
-        // Restore runs the same transform backwards.
         let restore_start =
             compute_frame_transform(frame, icon, false, started, duration, started)
                 .expect("restoring at launch");
@@ -1560,14 +1405,12 @@ mod tests {
         assert_eq!(restore_end.rect, (10.0, 20.0, 200.0, 100.0));
         assert!(restore_end.complete);
 
-        // Mid-flight the rect has shrunk toward the dock by the warp amount.
         let mid = compute_frame_transform(frame, icon, true, started, duration, at(started, 200))
             .expect("mid flight");
         assert!(mid.warp_progress > 0.0 && mid.warp_progress < 1.0);
         assert!(mid.rect.2 < 200.0 && mid.rect.3 < 100.0, "rect shrank: {:?}", mid.rect);
         assert!(!mid.complete);
 
-        // Past the hard timeout there is no transform: force-complete.
         assert!(compute_frame_transform(
             frame,
             icon,

@@ -1,10 +1,4 @@
 //! DRM output backend.
-//!
-//! Opens a card node, takes DRM master, modesets a connected connector and
-//! runs the compositor's scene on it. Rendering goes through the Vulkan
-//! renderer into an offscreen target which is read back into a dumb buffer and
-//! page-flipped. The readback is the bridge until the renderer can export
-//! dmabufs for zero-copy scanout.
 
 use std::{
     fs::{File, OpenOptions},
@@ -41,8 +35,6 @@ use smithay::{
 
 use crate::Kitwm;
 
-/// Input device access through the logind/libseat session, with a direct
-/// fallback for development VMs where no session manager is present.
 enum Interface {
     Session(smithay::backend::session::libseat::LibSeatSession),
     Direct,
@@ -80,7 +72,6 @@ impl smithay::reexports::input::LibinputInterface for Interface {
     }
 }
 
-/// A DRM card node.
 struct Card(File);
 
 impl AsFd for Card {
@@ -92,14 +83,12 @@ impl AsFd for Card {
 impl smithay::reexports::drm::Device for Card {}
 impl ControlDevice for Card {}
 
-/// Copies tightly packed ARGB rows into a pitched dumb buffer.
 fn blit(source: &[u8], destination: &mut [u8], pitch: usize, width: u32, height: u32) {
     let row = width as usize * 4;
     debug_assert!(pitch >= row);
     debug_assert!(source.len() >= row * height as usize);
     if pitch == row {
-        // Common case (mode width * 4 is already the dumb pitch): one
-        // memcpy for the whole frame instead of a call per row.
+
         let len = row * height as usize;
         destination[..len].copy_from_slice(&source[..len]);
         return;
@@ -109,7 +98,7 @@ fn blit(source: &[u8], destination: &mut [u8], pitch: usize, width: u32, height:
     }
 }
 
-#[allow(dead_code)] // Shared retry helper retained for other Vulkan operation paths.
+#[allow(dead_code)]
 fn wait_busy<T>(
     what: &str,
     mut operation: impl FnMut() -> Result<T, NativeError>,
@@ -138,7 +127,7 @@ fn write_ppm(
     let path = dir.join(format!("frame-{index:05}.ppm"));
     let mut body = Vec::with_capacity((width as usize) * (height as usize) * 3);
     for pixel in pixels.chunks_exact(4) {
-        // Vulkan readback was requested as ARGB8888, which is B,G,R,A on disk.
+
         body.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
     }
     let mut file = std::fs::File::create(path)?;
@@ -146,20 +135,15 @@ fn write_ppm(
     file.write_all(&body)
 }
 
-/// Waits for the previous page-flip completion event. Returns `false` on
-/// the bounded timeout (so callers can drop async/tearing mode if the driver
-/// never delivers events for it).
 fn wait_flip(card: &Card) -> io::Result<bool> {
     wait_flip_timeout(card, Duration::from_millis(120))
 }
 
 fn wait_flip_timeout(card: &Card, timeout: Duration) -> io::Result<bool> {
-    // Short bound: a missing flip event must never freeze input or a
-    // workspace switch. Normal vblank completions arrive in <= ~33ms.
+
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        // libseat/seatd hands us a non-blocking device fd, so an empty read is
-        // reported as EAGAIN rather than an empty iterator.
+
         match card.receive_events() {
             Ok(events) => {
                 for event in events {
@@ -173,9 +157,7 @@ fn wait_flip_timeout(card: &Card, timeout: Duration) -> io::Result<bool> {
             Err(err) => return Err(err),
         }
         if std::time::Instant::now() > deadline {
-            // A lost flip event must not freeze input, IPC or the cursor.
-            // The next page flip will either queue or report EBUSY; either way
-            // the event loop is allowed to make progress again.
+
             tracing::warn!("page flip completion timed out");
             return Ok(false);
         }
@@ -183,9 +165,6 @@ fn wait_flip_timeout(card: &Card, timeout: Duration) -> io::Result<bool> {
     }
 }
 
-/// Fullscreen clients are allowed immediate (async/tearing) flips for
-/// lowest latency. Disable it during overview/switcher/workspace
-/// transitions so switching away stays vsynced and responsive.
 fn immediate_fullscreen_active(state: &Kitwm) -> bool {
     if std::env::var_os("KIT_NO_IMMEDIATE").is_some() {
         return false;
@@ -239,7 +218,6 @@ fn make_output(state: &mut Kitwm, mode: Mode) -> Output {
     output
 }
 
-/// Runs Kit on a DRM output until the process is stopped.
 pub fn run_drm(
     event_loop: &mut EventLoop<'static, Kitwm>,
     state: &mut Kitwm,
@@ -249,8 +227,6 @@ pub fn run_drm(
     })
 }
 
-/// Picks the DRM card index from `(entry_name, status)` sysfs pairs:
-/// the lowest card with a connected connector, if any.
 fn connected_card_path<'a>(
     entries: impl Iterator<Item = &'a (String, String)>,
 ) -> Option<String> {
@@ -270,11 +246,6 @@ fn connected_card_path<'a>(
     best.map(|index| format!("/dev/dri/card{index}"))
 }
 
-/// Default DRM device: `KIT_DRM_DEVICE` if set, else the first card
-/// (in enumeration order) with a physically connected connector
-/// according to sysfs, else `/dev/dri/card0`. The old hardcoded
-/// card0 assumption breaks on hybrid-GPU laptops where the panel
-/// hangs off the iGPU (card1) and card0 is the idle dGPU.
 fn default_drm_path() -> String {
     if let Ok(path) = std::env::var("KIT_DRM_DEVICE") {
         return path;
@@ -299,15 +270,6 @@ fn default_drm_path() -> String {
     "/dev/dri/card0".to_string()
 }
 
-/// Picks the render GPU for Vulkan, independently of the scanout
-/// card. Hybrid laptops display from the iGPU (card1) but render far
-/// better on the dGPU; forcing Vulkan onto the scanout card's node
-/// (Intel ANV) made the native session sluggish and left custom
-/// shader programs pending. Preference: `KIT_RENDER_NODE`, then a
-/// NVIDIA render node, then amdgpu, then the Vulkan default.
-// `struct hdr_output_metadata` (drm_mode.h): static-metadata type 1
-// carrying an `hdr_metadata_infoframe` — PQ eotf, BT.2020 primaries
-// in 0.00002 units, luminance in 1 cd/m2 (min in 0.0001 cd/m2).
 #[repr(C)]
 struct HdrOutputMetadata {
     metadata_type: u32,
@@ -419,10 +381,6 @@ fn preferred_render_node() -> Option<smithay::reexports::drm::node::DrmNode> {
     }
 }
 
-/// Zero-copy GBM present state (PRIME): buffers allocated on the
-/// scanout card, imported into the renderer's Vulkan device as
-/// render targets, flipped directly. Any failure at probe time (or
-/// on flip) falls back to the readback+dumb-buffer path.
 struct GbmPresent {
     _allocator: smithay::backend::allocator::gbm::GbmAllocator<std::fs::File>,
     _buffers: Vec<smithay::backend::allocator::gbm::GbmBuffer>,
@@ -470,15 +428,11 @@ fn try_gbm_present(
             textures.push(texture);
             framebuffers.push(fb);
         }
-        // Probe: clear the first target and read back one pixel; a
-        // cross-device import that lands wrong must never reach the
-        // scanout path (silent garbage is the failure mode here).
+
         let size_i = Size::<i32, Physical>::from((width as i32, height as i32));
         let sync = {
             let mut fb = renderer.bind(&mut textures[0]).ok()?;
-            // Format pipelines finish warming on the worker after
-            // prepare_output_format: render() Busy-fails at startup.
-            // Retry for a few seconds instead of giving up permanently.
+
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut frame = loop {
                 let _ = renderer.poll_shader_preparation();
@@ -505,10 +459,7 @@ fn try_gbm_present(
         let region = Rectangle::<i32, Buffer>::from_size(Size::<i32, Buffer>::from((1, 1)));
         let mapping = renderer.copy_texture(&textures[0], region, Fourcc::Argb8888).ok()?;
         let pixels = renderer.map_texture(&mapping).ok()?;
-        // Argb8888 memory order is B,G,R,A; clear was (0.055, 0.055, 0.065).
-        // The clear color may land raw or sRGB-converted depending
-        // on the output color scope; garbage/uninitialized memory
-        // fails alpha + greyness either way.
+
         let ok = pixels.len() >= 4
             && pixels[3] == 255
             && pixels[..3].iter().all(|&v| v <= 90)
@@ -538,8 +489,6 @@ fn try_gbm_present(
     }
 }
 
-/// Waits for all queued work into `target` to finish (queue-ordered
-/// empty frame + fence wait) so the buffer is safe to scan out.
 fn copy_full_texture(
     renderer: &mut glint::vulkan::NativeRenderer,
     dst: &mut VulkanTexture,
@@ -578,10 +527,7 @@ fn wait_target_idle(
         .render(&mut fb, size, Transform::Normal)
         .context("rendering present sync frame")?;
     let sync = frame.finish().context("finishing present sync frame")?;
-    // Bounded poll instead of an unbounded fence wait: a wedged queue
-    // used to freeze input dispatch until it drained. Timeout is an
-    // error so the caller falls back to the readback present.
-    // KIT_PRESENT_SYNC_WAIT_MS=0 restores the old blocking wait.
+
     let budget_ms: u64 = std::env::var("KIT_PRESENT_SYNC_WAIT_MS")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -609,9 +555,6 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     let path = default_drm_path();
     let direct = std::env::var_os("KIT_DRM_DIRECT").is_some();
 
-    // Prefer a real session. libseat asks logind (or seatd) for the device and
-    // keeps DRM master and /dev/input access scoped to the active VT. Running
-    // the compositor therefore no longer needs root.
     let (session, notifier, card, interface, session_active, needs_modeset) = if direct {
         let card = Card(OpenOptions::new().read(true).write(true).open(&path)?);
         card.acquire_master_lock().context("acquiring DRM master")?;
@@ -750,9 +693,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
 
     state.drm_session = _session.clone();
     let allow_software = std::env::var_os("KIT_ALLOW_SOFTWARE_VULKAN").is_some();
-    // Render device is independent of scanout: prefer the discrete
-    // GPU's render node (see preferred_render_node). The presented
-    // target is read back to the scanout card's dumb buffers below.
+
     let render_node = if allow_software {
         None
     } else {
@@ -792,10 +733,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         crate::genie::SHADOW_BLUR_FRAGMENT,
     );
     let size: Size<i32, Buffer> = (width as i32, height as i32).into();
-    // HDR10 output: probe a 10-bit target and 10-bit GBM scanout. Any
-    // failure falls back to the ordinary 8-bit sRGB path before the
-    // first present, so a panel/driver without 10-bit never sees a
-    // half-configured output.
+
     let hdr_requested = state.settings.appearance.hdr;
     let mut target_format = Fourcc::Argb8888;
     let mut target = None;
@@ -831,11 +769,6 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     let mut buffers = Vec::new();
     let mut framebuffers = Vec::new();
 
-    // Zero-copy GBM present (probed; falls back to readback + dumb buffers).
-    // Cursor-only replay is opt-in (KIT_CURSOR_ONLY). Sampling the GBM
-    // scanout target into a scratch texture fails (the imported scanout
-    // image is not a valid sample source), so the copy only runs when
-    // the replay path that needs it is enabled.
     let cursor_only_enabled = std::env::var_os("KIT_CURSOR_ONLY").is_some();
     let mut clean_scene: Option<VulkanTexture> = if cursor_only_enabled {
         renderer.create_exact_frame_target(target_format, size).ok()
@@ -882,8 +815,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             32,
         );
     }
-    // Only allocate CPU-mapped dumb scanout buffers when GBM zero-copy is
-    // unavailable (saves 24 MiB at 1080p / ~99 MiB at 4K on modern GPUs).
+
     if gbm_present.is_none() {
         for _ in 0..3 {
             let mut dumb = card
@@ -897,17 +829,13 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         }
     }
     state.hdr_active = target_format == Fourcc::Xrgb2101010;
-    // Without connector metadata the panel stays in SDR range even
-    // on the 10-bit path; the blob is created once and re-applied
-    // after every modeset (initial + VT resume).
+
     let hdr_metadata = if state.hdr_active {
         setup_hdr_metadata(&card, connector_handle)
     } else {
         None
     };
 
-    // The path backend does not enumerate devices on its own; add every evdev
-    // node explicitly.
     let mut libinput_context = smithay::reexports::input::Libinput::new_from_path(interface);
     let flat_accel = std::env::var_os("KIT_FLAT_ACCEL").is_some();
     let add_libinput_devices =
@@ -950,14 +878,12 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             }
             devices
         };
-    // (device, is_touchpad)
+
     let mut libinput_devices = add_libinput_devices(&mut libinput_context);
     let mut applied_accel: Option<(bool, f64, f64)> = None;
     let mut applied_device: Option<(bool, bool, bool, bool)> = None;
     tracing::info!(added = libinput_devices.len(), "libinput path devices ready");
-    // Clone shares the context (libinput_ref): the smithay backend only
-    // exposes &context, but suspend/resume need &mut to close/reopen the
-    // libseat device fds across VT switches and system suspend.
+
     let mut libinput_handle = libinput_context.clone();
     let libinput_backend = smithay::backend::libinput::LibinputInputBackend::new(libinput_context);
     let input_active = session_active.clone();
@@ -991,8 +917,6 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     apply_hdr_metadata(&card, connector_handle, hdr_metadata);
     tracing::info!("modeset done; entering render loop");
 
-    // SIGTERM/SIGINT/SIGHUP from the session manager or the user should leave
-    // the VT cleanly rather than hanging until SDDM is killed.
     match smithay::reexports::calloop::signals::Signals::new(&[
         smithay::reexports::calloop::signals::Signal::SIGTERM,
         smithay::reexports::calloop::signals::Signal::SIGINT,
@@ -1002,10 +926,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             event_loop
                 .handle()
                 .insert_source(signals, |sig, _, state| {
-                    // LoopSignal::stop only affects EventLoop::run; this
-                    // manual loop polls quit_requested (below), so a
-                    // session-manager SIGTERM must set the flag too or
-                    // the compositor would keep spinning on its VT.
+
                     tracing::info!(?sig, "received termination signal; quitting");
                     state.quit_requested = true;
                     state.loop_signal.stop();
@@ -1030,9 +951,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     let mut frame_number = 0u64;
     let mut last_idle_frame_send: Option<std::time::Instant> = None;
     let mut last_flip_at: Option<std::time::Instant> = None;
-    // Sharp snapshot of the target after the below-window bands;
-    // xray blur samples it (shell wallpaper stack), never a
-    // compositor-side builtin wallpaper.
+
     let mut blur = NativeBlur::default();
     if let Some(dir) = &capture_dir {
         std::fs::create_dir_all(dir).ok();
@@ -1048,22 +967,13 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     let mut libinput_suspended = false;
     let mut input_resume_retry_at: Option<std::time::Instant> = None;
     let mut input_resume_attempts = 0u32;
-    // A page flip has been queued and its completion event not yet
-    // consumed. Consumed lazily just before the next flip (below) so
-    // the vblank wait overlaps this frame's render/readback instead
-    // of serialising after it, and input dispatch resumes as soon as
-    // the flip is queued.
+
     let mut flip_pending = false;
-    // Consecutive GBM present failures; zero-copy is disabled for the
-    // session only after repeated failures, not on the first one.
+
     let mut gbm_failures = 0u32;
-    // Whether the DRM driver accepted ASYNC (immediate/tearing) flips.
+
     let mut async_flips = true;
-    // Register the dmabuf global before spawning XWayland: XWayland
-    // binds the Wayland globals once at startup and only enables its
-    // GPU/dmabuf (DRI3/glamor) path when linux-dmabuf is already
-    // advertised. Starting it earlier missed the global and left X11
-    // games on SHM/llvmpipe compositing.
+
     let _ = renderer.poll_shader_preparation();
     state.ensure_dmabuf_global(&mut renderer);
     state.start_xwayland(event_loop);
@@ -1071,8 +981,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         state.poll_shm_commands();
         state.flush_window_sizes(false);
         crate::keybinds_sync::poll_media_repeat(state);
-        // Wake immediately on input/Wayland/IPC via epoll and keep idle wait
-        // short so lock-free SHM commands from Bwliss-Shell land in < 8 ms.
+
         let shm_pending = state
             .control_channel
             .as_ref()
@@ -1087,17 +996,13 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         event_loop
             .dispatch(Some(dispatch_timeout), state)
             .context("dispatching compositor events")?;
-        // calloop 0.13 LoopSignal::stop only affects EventLoop::run;
-        // the manual DRM loop must poll the quit flag itself.
+
         if state.quit_requested {
             tracing::info!("quit requested; exiting cleanly");
-            // Hard-exit watchdog so a stalled driver/libseat/Vulkan/PAM drop
-            // or blocking atexit handler during logout can never leave the VT
-            // stuck under SDDM.
+
             let _ = atomical::spawn_named("kit-exit-guard", || {
                 std::thread::sleep(Duration::from_millis(600));
-                // Safety: intentional immediate process termination on logout
-                // timeout; bypasses potentially blocking Vulkan/driver atexit.
+
                 unsafe {
                     libc::_exit(0);
                 }
@@ -1141,7 +1046,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             if let Some(sock) = state.ipc_path() {
                 let _ = std::fs::remove_file(sock);
             }
-            // Drop GPU resources before releasing the DRM master/session handle.
+
             drop(clean_scene);
             drop(target);
             drop(renderer);
@@ -1156,9 +1061,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         let active_now = session_active.load(std::sync::atomic::Ordering::SeqCst);
         let saw_pause = input_needs_suspend.swap(false, std::sync::atomic::Ordering::SeqCst);
         let saw_activate = input_needs_resume.swap(false, std::sync::atomic::Ordering::SeqCst);
-        // Handle PauseSession even if ActivateSession arrived in the exact
-        // same dispatch batch (common across system suspend/resume): libseat
-        // revoked every fd during the pause, so we must suspend before resume.
+
         if saw_pause || (!active_now && !libinput_suspended) {
             if !libinput_suspended {
                 libinput_handle.suspend();
@@ -1169,9 +1072,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             tracing::info!("libinput suspended on session pause");
         }
         if !active_now {
-            // The VT is switched away (or the machine is suspending).
-            // Keep dispatching session/IPC events but do not touch the
-            // card or input until logind hands them back.
+
             continue;
         }
         let retry_due = input_resume_retry_at.is_some_and(|at| std::time::Instant::now() >= at);
@@ -1182,8 +1083,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             }
             match libinput_handle.resume() {
                 Ok(()) => {
-                    // Re-scan /dev/input only if a previous attempt dropped
-                    // stale nodes, otherwise keep the freshly reopened set.
+
                     if libinput_devices.is_empty() {
                         libinput_devices = add_libinput_devices(&mut libinput_handle);
                     }
@@ -1203,10 +1103,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                         attempt = input_resume_attempts,
                         "libinput resume failed after session activation; will retry"
                     );
-                    // A device node may have disappeared or re-enumerated
-                    // across suspend, causing libinput_resume() to fail for
-                    // all remaining paths. Clear stale handles and re-add
-                    // every live /dev/input/event* node.
+
                     for (dev, _) in libinput_devices.drain(..) {
                         libinput_handle.path_remove_device(dev);
                     }
@@ -1234,8 +1131,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                 Some(gbm) => gbm.framebuffers[current],
                 None => framebuffers[current],
             };
-            // A failed restore must not kill the session on VT return:
-            // log it and let the present path retry/skip frames.
+
             match card.set_crtc(
                 crtc_handle,
                 Some(fb),
@@ -1248,9 +1144,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                     tracing::warn!(?err, "restoring the CRTC after session activation failed")
                 }
             }
-            // The modeset supersedes any flip queued before the VT
-            // switch; its completion event may never arrive, so do
-            // not wait for it before the next flip.
+
             flip_pending = false;
         }
         let _ = renderer.poll_shader_preparation();
@@ -1260,10 +1154,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         let scale = output.current_scale().fractional_scale();
         state.poll_config();
         state.poll_lock();
-        // Output colour encoding for this frame: HDR10 (BT.2020/PQ)
-        // when enabled and the renderer supports colour management,
-        // ordinary sRGB otherwise. The scope stays alive through the
-        // draws and restores the previous state on drop.
+
         let output_color = if state.hdr_active && renderer.supports_color_management() {
             Some(glint::vulkan::ColorDescription::bt2020_pq())
         } else {
@@ -1286,8 +1177,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             target = gbm.textures[next].clone();
         }
         if state.session_locked && !state.frame_needed() {
-            // Locked and static: keep the last flipped lock frame
-            // instead of re-rendering + readback every dispatch tick.
+
             let refresh_hz = u64::from(mode.vrefresh().max(1));
             let interval = Duration::from_millis((1000 + refresh_hz - 1) / refresh_hz);
             let callback_due = last_idle_frame_send
@@ -1360,16 +1250,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             state.popups.cleanup();
             state.prune_dead_windows();
             if !state.frame_needed() {
-                // Static desktop: keep the last flipped frame instead of
-                // redrawing the whole scene every dispatch tick. Layer
-                // frame callbacks are still sent (and flushed) so a
-                // shell surface that requested a callback without a
-                // dirtying commit wakes up and commits its next frame
-                // instead of stalling until unrelated input arrives.
-                // Pace these unpresented callbacks to the output refresh:
-                // on the raw dispatch grid they would arrive far faster
-                // than flips, and clients animate (and drop) steps the
-                // display never shows.
+
                 let refresh_hz = u64::from(mode.vrefresh().max(1));
                 let interval = Duration::from_millis((1000 + refresh_hz - 1) / refresh_hz);
                 let callback_due = last_idle_frame_send
@@ -1383,8 +1264,6 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                 continue;
             }
 
-            // Cursor-only present: pure pointer motion replays the
-            // cached cursor-free scene instead of a full render.
             let (_open_animating, animating) = {
                 let open_ms = state.settings.effects.open_ms;
                 let mut open_animating = false;
@@ -1426,11 +1305,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                     || state.genie.as_ref().is_some_and(|genie| genie.is_active());
                 (open_animating, animating)
             };
-            // One opaque fullscreen client covers the whole output and has
-            // finished opening/fading: everything beneath the fullscreen
-            // pass is invisible. Skipping those bands, normal windows and
-            // all backdrop glass work keeps the compositor off the GPU the
-            // game is trying to render with.
+
             let fullscreen_cover = state.fullscreen_opaque_cover(&output);
             did_cursor_only = cursor_only_enabled
                 && !fullscreen_cover
@@ -1466,26 +1341,12 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                     >>::RenderElement,
                 >,
             > = Vec::new();
-            // The damage pass only paints the clear colour: layer
-            // surfaces own the desktop background (no compositor
-            // wallpaper). Windows, decorations and titlebars are
-            // drawn by the manual passes below, which can set
-            // per-window rounded-corner radii. Xray blur sources a
-            // snapshot of this target taken after the bands below
-            // its consumer (see refresh_xray_blur below).
+
             {
                 let mut framebuffer = renderer
                     .bind(&mut target)
                     .context("binding Vulkan target")?;
-                // Full clear every present: the write target rotates
-                // across the GBM buffer set, so any retained-pixel
-                // scheme shows content from N-2 presents ago wherever
-                // the damage accounting missed anything (ghost trails
-                // while typing, interleaved stale frames under quick
-                // committers). Every present is a complete composite;
-                // nothing is retained, so stale pixels cannot survive
-                // by construction. Idle frames are skipped by the
-                // frame_needed gate instead.
+
                 let deadline = std::time::Instant::now() + Duration::from_millis(500);
                 let result = loop {
                     match damage.render_output(
@@ -1565,10 +1426,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             }
             ph_windows = phase_tp.elapsed().as_millis();
             phase_tp = std::time::Instant::now();
-            // Top-layer shell chrome (bar/dock) sits above normal
-            // windows, but real fullscreen windows cover it; Overlay
-            // layers (OSD/notifications/launcher panels) stay above
-            // fullscreen windows.
+
             if !fullscreen_cover {
                 crate::scene::draw_layers(
                     &mut renderer,
@@ -1599,12 +1457,9 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                     present_now,
                 )?;
             }
-            // Input-method popups belong to their window's stack
-            // position (above the window plane, below Overlay layers).
+
             crate::scene::draw_im_popups(&mut renderer, &mut target, state, scale)?;
-            // Genie flights and closing ghosts are windows: draw
-            // them in the window plane (below Overlay), not above
-            // every layer.
+
             crate::genie::draw(&mut renderer, &mut target, state, scale, &mut blur)?;
             crate::scene::draw_closing(
                 &mut renderer,
@@ -1651,7 +1506,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                 }
                 ph_clean = copy_tp.elapsed().as_millis();
             }
-            } // !did_cursor_only
+            }
             if !did_cursor_only {
             phase_tp = std::time::Instant::now();
             crate::scene::draw_dnd_icon(&mut renderer, &mut target, state, scale)?;
@@ -1678,9 +1533,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         let mut gbm_failed = false;
         let mut presented_via_gbm = false;
         if let Some(gbm) = &gbm_present {
-            // KIT_GBM_WAIT_IDLE=0 is a probing escape hatch only: flip
-            // without draining the GPU queue. Risk: the kernel can scan
-            // out a half-written buffer. Never enable blind.
+
             let wait_idle =
                 std::env::var_os("KIT_GBM_WAIT_IDLE").is_none_or(|value| value != "0");
             match if wait_idle {
@@ -1694,8 +1547,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                         match wait_flip(&card) {
                             Ok(true) => {}
                             Ok(false) if immediate => {
-                                // Driver accepted ASYNC but isn't delivering
-                                // completion events; fall back to vsync flips.
+
                                 async_flips = false;
                                 immediate = false;
                                 tracing::warn!(
@@ -1765,11 +1617,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             }
         }
         if gbm_failed {
-            // Fall back for this frame. The scene for this frame
-            // lives in the GBM texture still bound to `target`, so
-            // the readback path below presents it correctly. Only a
-            // run of consecutive failures disables GBM for the
-            // session: one fence interrupt or EBUSY is transient.
+
             gbm_failures += 1;
             if gbm_failures >= 5 {
                 tracing::warn!("GBM zero-copy disabled for this session");
@@ -1791,10 +1639,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         }
         let pitch = buffers[next].pitch() as usize;
         {
-            // Blit straight from the readback mapping: the previous
-            // `.to_vec()` here copied the whole frame (8 MiB at
-            // 1080p, 33 MiB at 4K) into a fresh allocation on every
-            // presented frame before the dumb-buffer copy.
+
             let mapping = renderer
                 .copy_texture(&target, region, Fourcc::Argb8888)
                 .context("reading back the Vulkan target")?;
@@ -1818,12 +1663,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                 .context("mapping dumb buffer")?;
             blit(pixels, dumb.as_mut(), pitch, width, height);
         }
-        // Deferred flip wait: consume the previous flip's completion
-        // only now, after this frame's render/readback/blit work has
-        // overlapped it. Input dispatch resumes immediately after the
-        // flip is queued instead of after the vblank it lands on.
-        // A failed flip must never kill the session: log it, skip
-        // this frame's present, and let the next frame retry.
+
         let flip_outcome = (|| -> anyhow::Result<()> {
             let mut immediate = async_flips && immediate_fullscreen_active(state);
             if flip_pending {
@@ -1866,9 +1706,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             }
             if let Err(err) = &flip_result {
                 if err.raw_os_error() == Some(libc::EBUSY) {
-                    // A flip is still in flight (e.g. its event was lost
-                    // to the wait timeout above): wait for it and retry
-                    // once instead of killing the session.
+
                     let _ = wait_flip(&card).context("waiting for previous page flip")?;
                     flip_result = card.page_flip(
                         crtc_handle,
@@ -1890,7 +1728,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                 tracing::warn!(?err, "readback page flip failed; skipping this frame");
             }
         }
-        } // !presented_via_gbm
+        }
         if frame_start.elapsed() > Duration::from_millis(50) {
             tracing::warn!(
                 total = ?frame_start.elapsed(),
@@ -1908,9 +1746,7 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
                 "slow frame (drm)"
             );
         }
-        // Stall isolation: after a badly overrunning frame, draw chrome
-        // and layers without guest client content for a short window so
-        // a wedged client buffer cannot keep the compositor frozen.
+
         if frame_start.elapsed() > Duration::from_millis(150) {
             state.guest_content_skip_until =
                 Some(std::time::Instant::now() + Duration::from_millis(400));
@@ -1928,10 +1764,6 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
         last_flip_at = Some(std::time::Instant::now());
         state.last_present_at = last_flip_at.unwrap();
 
-        // exactly one callback batch per queued flip, one timestamp
-        // (sent at queue time now that the wait is deferred; the flip
-        // lands on the next vblank, before the client-driven next
-        // frame can be rendered and presented)
         let callback_time = state.start_time.elapsed();
         let covered_after = state.fullscreen_opaque_cover(&output);
         for window in state.space.elements() {
@@ -1964,7 +1796,7 @@ mod tests {
 
     #[test]
     fn picks_the_connected_card() {
-        // Hybrid laptop: dGPU card0 idle, panel on iGPU card1.
+
         let entries = pairs(&[
             ("card0-DP-1", "disconnected"),
             ("card0-HDMI-A-1", "disconnected"),

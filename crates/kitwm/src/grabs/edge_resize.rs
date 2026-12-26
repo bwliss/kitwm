@@ -1,8 +1,4 @@
 //! Edge and corner resizing for floating windows.
-//!
-//! Each of the four edges and four corners is independently toggleable through
-//! `settings.input.resize_edges`. There is deliberately no edge snapping: a
-//! drag only resizes the window it started on.
 
 use smithay::{
     desktop::Window,
@@ -21,29 +17,28 @@ use std::time::{Duration, Instant};
 use crate::Kitwm;
 use crate::settings::Input;
 
-/// One of the eight resize zones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zone {
-    /// Left edge.
+
     Left,
-    /// Right edge.
+
     Right,
-    /// Top edge.
+
     Top,
-    /// Bottom edge.
+
     Bottom,
-    /// Top-left corner.
+
     TopLeft,
-    /// Top-right corner.
+
     TopRight,
-    /// Bottom-left corner.
+
     BottomLeft,
-    /// Bottom-right corner.
+
     BottomRight,
 }
 
 impl Zone {
-    /// Parses a settings name.
+
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().replace('_', "-").as_str() {
@@ -60,27 +55,25 @@ impl Zone {
     }
 }
 
-/// Which edges of a window a resize currently moves.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ResizeSpec {
-    /// Move the left edge.
+
     pub left: bool,
-    /// Move the right edge.
+
     pub right: bool,
-    /// Move the top edge.
+
     pub top: bool,
-    /// Move the bottom edge.
+
     pub bottom: bool,
 }
 
 impl ResizeSpec {
-    /// Whether the spec changes geometry.
+
     #[must_use]
     pub fn any(self) -> bool {
         self.left || self.right || self.top || self.bottom
     }
 
-    /// Builds the spec for a zone.
     #[must_use]
     pub fn from_zone(zone: Zone) -> Self {
         match zone {
@@ -124,7 +117,6 @@ impl ResizeSpec {
     }
 }
 
-/// Enabled resize zones.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZoneMask {
     left: bool,
@@ -138,7 +130,7 @@ pub struct ZoneMask {
 }
 
 impl ZoneMask {
-    /// Reads the configured zone list.
+
     #[must_use]
     pub fn from_input(input: &Input) -> Self {
         let mut mask = Self::default();
@@ -158,7 +150,6 @@ impl ZoneMask {
         mask
     }
 
-    /// Whether a zone is enabled.
     #[must_use]
     pub fn enabled(self, zone: Zone) -> bool {
         match zone {
@@ -173,7 +164,6 @@ impl ZoneMask {
         }
     }
 
-    /// Finds the zone under a point, if it is enabled.
     #[must_use]
     pub fn zone_at(
         self,
@@ -208,30 +198,21 @@ impl ZoneMask {
     }
 }
 
-/// Pointer grab that resizes one floating window.
-///
-/// The drag is computed on the frame's outer rect (titlebar included)
-/// and converted back to a content rect per motion, so dragging the
-/// top edge moves the bar together with the content beneath it and
-/// the minimum size applies to the content, not the bar.
 pub struct EdgeResizeGrab {
     start_data: PointerGrabStartData<Kitwm>,
     window: Window,
     edges: ResizeSpec,
     initial_outer: Rectangle<i32, Logical>,
-    /// Reserved titlebar height inside `initial_outer` (0 with no bar).
+
     bar_height: i32,
-    /// Last time a geometry was sent to the client. Configures are
-    /// throttled to roughly frame rate: applying every raw pointer
-    /// motion floods the client with configure/buffer swaps (hundreds
-    /// per second) and stalls presentation behind texture uploads.
+
     last_applied: Instant,
-    /// Latest rect seen while throttled; applied on release.
+
     pending: Option<Rectangle<i32, Logical>>,
 }
 
 impl EdgeResizeGrab {
-    /// Creates a grab for one window.
+
     pub fn new(
         start_data: PointerGrabStartData<Kitwm>,
         window: Window,
@@ -252,8 +233,6 @@ impl EdgeResizeGrab {
     }
 }
 
-/// Content rect inside an outer (bar-inclusive) rect: the titlebar
-/// occupies the top `bar_height` rows, the client surface the rest.
 fn content_from_outer(outer: Rectangle<i32, Logical>, bar_height: i32) -> Rectangle<i32, Logical> {
     let bar_height = bar_height.max(0).min(outer.size.h.saturating_sub(1).max(0));
     Rectangle::new(
@@ -262,8 +241,6 @@ fn content_from_outer(outer: Rectangle<i32, Logical>, bar_height: i32) -> Rectan
     )
 }
 
-/// Resizes an outer rect by a pointer delta. Minimums apply to the
-/// content, so the outer minimum height grows by the bar height.
 fn resized(
     initial: Rectangle<i32, Logical>,
     edges: ResizeSpec,
@@ -429,9 +406,7 @@ impl PointerGrab<Kitwm> for EdgeResizeGrab {
     }
 
     fn unset(&mut self, data: &mut Kitwm) {
-        // Release paths other than the button handler (grab stolen,
-        // focus lost) reach unset without applying the throttled
-        // final rect; apply it here so the drag result is not lost.
+
         if let Some(rect) = self.pending.take() {
             data.set_window_geometry(&self.window, rect);
         }
@@ -507,8 +482,7 @@ mod tests {
 
     #[test]
     fn resize_geometry_accounts_for_titlebar() {
-        // Outer rect includes a 35px titlebar; the content minimums
-        // (80x60) still apply to the client surface below the bar.
+
         let outer = Rectangle::new((100, 100).into(), (400, 300).into());
         let edges = ResizeSpec {
             left: true,
@@ -521,8 +495,7 @@ mod tests {
         let content = content_from_outer(shrunk, 35);
         assert_eq!(content.size, (80, 60).into());
         assert_eq!(content.loc, (420, 340).into());
-        // Dragging the top edge up 50 grows the bar+content frame by
-        // 50 with the bar height unchanged.
+
         let grown = resized(
             outer,
             ResizeSpec {

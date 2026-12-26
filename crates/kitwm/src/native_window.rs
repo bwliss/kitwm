@@ -1,6 +1,4 @@
-//! SDL3 host window, input translation and Calloop event source for the
-//! nested compositor backend. The legacy Smithay/winit GLES fallback lives in
-//! `winit_gles` behind the optional `winit-gles` Cargo feature.
+//! SDL3 host window, input translation and Calloop event source.
 
 use std::io;
 use std::path::PathBuf;
@@ -53,8 +51,6 @@ pub enum ElementState {
     Released,
 }
 
-/// Platform-neutral mouse button emitted by the SDL3 host window and IPC
-/// injection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NativeMouseButton {
     Left,
@@ -142,9 +138,7 @@ pub struct TouchFrame {
 }
 
 impl KeyEvent {
-    /// Synthetic key event for IPC input injection. `code` is the Linux
-    /// evdev keycode (the same value libinput reports), not an XKB
-    /// keycode: `KeyboardKeyEvent::key_code` adds the +8 offset.
+
     pub fn synthetic(code: u32, pressed: bool) -> Self {
         Self {
             time: get_monotonic_time(),
@@ -160,9 +154,7 @@ impl KeyEvent {
 }
 
 impl MotionEvent {
-    /// Synthetic absolute pointer motion. `width`/`height` describe the
-    /// coordinate space of `x`/`y`; pass the output's logical size to
-    /// address logical output coordinates.
+
     pub fn synthetic(x: f64, y: f64, width: f64, height: f64) -> Self {
         Self {
             time: get_monotonic_time(),
@@ -173,8 +165,7 @@ impl MotionEvent {
 }
 
 impl WheelEvent {
-    /// Synthetic scroll in line units (positive y = up, positive x =
-    /// right, matching the host window wheel path).
+
     pub fn synthetic_lines(x: f64, y: f64) -> Self {
         Self {
             time: get_monotonic_time(),
@@ -184,7 +175,7 @@ impl WheelEvent {
 }
 
 impl ButtonEvent {
-    /// Synthetic mouse button press/release.
+
     pub fn synthetic(button: NativeMouseButton, pressed: bool) -> Self {
         Self {
             time: get_monotonic_time(),
@@ -357,7 +348,6 @@ pub enum NativeWindowEvent {
     CloseRequested,
 }
 
-/// Cloneable handle to the SDL3 host window used by the Vulkan nested backend.
 #[derive(Clone)]
 pub struct HostWindow {
     window: sdl3::video::Window,
@@ -366,13 +356,12 @@ pub struct HostWindow {
 }
 
 impl HostWindow {
-    /// Pixel dimensions of the host drawable.
+
     pub fn surface_size(&self) -> Size<i32, Physical> {
         let (width, height) = self.window.size_in_pixels();
         ((width.max(1) as i32), (height.max(1) as i32)).into()
     }
 
-    /// Requests a redraw on the next event-source poll.
     pub fn request_redraw(&self) {
         self.redraw_requested.store(true, Ordering::SeqCst);
     }
@@ -382,12 +371,9 @@ impl HostWindow {
         self.window_id
     }
 
-    /// Borrows the SDL window drawable; `pre_present_notify` is not needed
-    /// because SDL3 presents directly through the compositor surface.
     #[allow(dead_code)]
     pub fn present_notify(&self) {}
 
-    /// Raw handles for Vulkan surface creation (Wayland, X11/Xlib).
     pub fn raw_handles(&self) -> anyhow::Result<(RawWindowHandle, RawDisplayHandle)> {
         let window_handle = self
             .window
@@ -402,7 +388,6 @@ impl HostWindow {
         Ok((window_handle, display_handle))
     }
 
-    /// Converts SDL window-coordinate pointer values to pixel coordinates.
     fn pointer_scale(&self) -> (f64, f64) {
         let (pixel_w, pixel_h) = self.window.size_in_pixels();
         let (logical_w, logical_h) = self.window.size();
@@ -417,7 +402,6 @@ impl HostWindow {
     }
 }
 
-/// Owns the SDL3 video context, window, event pump and Calloop bridge.
 pub struct NativeWindowLoop {
     host: HostWindow,
     _sdl: sdl3::Sdl,
@@ -478,7 +462,6 @@ impl NativeWindowLoop {
         }));
     }
 
-    /// Drains SDL events into semantic compositor input/window events.
     fn poll(&mut self) {
         let mut events = Vec::new();
         while let Some(event) = self.pump.poll_event() {
@@ -776,7 +759,6 @@ impl EventSource for NativeWindowLoop {
     }
 }
 
-/// Maps an SDL3 HID-usage scancode to a Linux evdev keycode.
 fn scancode_to_evdev(scancode: Scancode) -> u32 {
     use Scancode::*;
     match scancode {

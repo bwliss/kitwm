@@ -27,7 +27,6 @@ use crate::native_window::{
 };
 use crate::state::Kitwm;
 
-/// A compositor shortcut activated by a key press.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Shortcut {
     Binding(String, Vec<String>),
@@ -41,8 +40,6 @@ enum Shortcut {
     DismissError,
 }
 
-/// Pixel-relevant compositor state captured around a pointer-motion
-/// event, to decide whether the motion must dirty the frame.
 struct MotionSnapshot {
     pos: Point<f64, Logical>,
     focused: Option<smithay::desktop::Window>,
@@ -51,8 +48,6 @@ struct MotionSnapshot {
     fs_bar_near: bool,
 }
 
-/// VT number (1..12) for an F1..F12 press, checking both the
-/// modified keysym and the raw level-0 keysyms.
 fn vt_number(handle: &KeysymHandle<'_>) -> Option<i32> {
     let modified = handle.modified_sym().raw();
     if (xkb::KEY_F1..=xkb::KEY_F12).contains(&modified) {
@@ -69,8 +64,6 @@ fn vt_number(handle: &KeysymHandle<'_>) -> Option<i32> {
         })
 }
 
-/// logind Session.SwitchTo via busctl (libseat's logind backend
-/// returns Ok without switching on some setups; this is direct).
 fn logind_switch_vt(vt: i32) {
     let Ok(session_id) = std::env::var("XDG_SESSION_ID") else {
         atomical::log_warn_i!("kitwm: no XDG_SESSION_ID for logind VT switch");
@@ -97,7 +90,6 @@ fn logind_switch_vt(vt: i32) {
     }
 }
 
-/// Attempts every VT-switch avenue and logs each result.
 fn vt_switch(state: &mut crate::state::Kitwm, vt: i32) {
     atomical::log_prod!("kitwm: Ctrl+Alt+F VT switch requested vt={vt}");
     match state.drm_session.as_mut() {
@@ -111,8 +103,6 @@ fn vt_switch(state: &mut crate::state::Kitwm, vt: i32) {
     vt_activate_ioctl(vt);
 }
 
-/// Fallback VT switch via VT_ACTIVATE ioctl on /dev/tty0 (used
-/// when libseat/logind refuses the switch).
 fn vt_activate_ioctl(vt: i32) {
     use std::os::fd::{AsFd as _, AsRawFd as _};
     const VT_ACTIVATE: libc::c_ulong = 0x560A;
@@ -147,8 +137,6 @@ fn parse_mouse_button(name: &str) -> Option<MouseButton> {
     }
 }
 
-/// Maps an ASCII character to `(evdev keycode, shift_needed)` on the
-/// US layout. Used by `talkit input type`.
 fn char_to_keycode(ch: char) -> Option<(u32, bool)> {
     let lower = ch.to_ascii_lowercase();
     let shift = ch.is_ascii_uppercase();
@@ -203,7 +191,7 @@ fn char_to_keycode(ch: char) -> Option<(u32, bool)> {
         ' ' => 57,
         '\n' | '\r' => return Some((28, false)),
         '\t' => return Some((15, false)),
-        // Shifted US symbols.
+
         '!' => return Some((2, true)),
         '@' => return Some((3, true)),
         '#' => return Some((4, true)),
@@ -230,7 +218,6 @@ fn char_to_keycode(ch: char) -> Option<(u32, bool)> {
     Some((code, shift))
 }
 
-/// Resolves a key name or single character to a Linux evdev keycode.
 fn keycode_for_name(name: &str) -> Option<u32> {
     let key = name.trim().to_ascii_lowercase();
     let code = match key.as_str() {
@@ -301,7 +288,6 @@ fn keycode_for_token(token: &str) -> Option<u32> {
     keycode_for_name(token)
 }
 
-/// Parses `mod+mod+key` into held modifier keycodes and the main key.
 fn parse_key_chord(chord: &str) -> Result<(Vec<u32>, u32), String> {
     let parts: Vec<&str> = chord.split('+').collect();
     if parts.iter().any(|part| part.trim().is_empty()) {
@@ -324,9 +310,7 @@ fn parse_key_chord(chord: &str) -> Result<(Vec<u32>, u32), String> {
 }
 
 impl Kitwm {
-    /// Returns the location compositor-side chrome hover should use. While a
-    /// locked pointer keeps the real location pinned, accumulated relative
-    /// motion updates a virtual probe clamped to the output instead.
+
     #[must_use]
     pub fn chrome_pointer_location(&self) -> Point<f64, Logical> {
         if self.pointer_locked {
@@ -337,8 +321,6 @@ impl Kitwm {
         }
     }
 
-    /// Starts the locked-pointer state for `surface` and initializes the
-    /// virtual hover probe at the current pointer.
     pub fn begin_pointer_lock(
         &mut self,
         surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
@@ -355,15 +337,13 @@ impl Kitwm {
         }
     }
 
-    /// Ends the locked-pointer state and hides the virtual probe.
     pub fn end_pointer_lock(&mut self) {
         let was_locked =
             self.pointer_locked || self.locked_pointer_surface.is_some() || self.locked_pointer_probe.is_some();
         let surface = self.locked_pointer_surface.take();
         self.pointer_locked = false;
         self.locked_pointer_probe = None;
-        // a client that hid its cursor for the lock often never re-publishes
-        // one at unlock, so restore the pre-lock image instead of staying hidden
+
         if matches!(self.cursor_status, CursorImageStatus::Hidden)
             && let Some(before) = self.cursor_before_lock.take()
             && !matches!(before, CursorImageStatus::Hidden)
@@ -384,7 +364,6 @@ impl Kitwm {
         }
     }
 
-    /// Moves the virtual lock probe by a relative delta, clamped to output.
     pub fn move_locked_pointer_probe(&mut self, delta: Point<f64, Logical>) -> bool {
         let Some(output) = self.space.outputs().next() else {
             return false;
@@ -405,8 +384,6 @@ impl Kitwm {
         changed
     }
 
-    /// Finds an active locked-pointer constraint, using the surface under the
-    /// pinned pointer position first and the recorded locked surface second.
     fn active_locked_surface(
         &self,
     ) -> Option<(
@@ -431,8 +408,6 @@ impl Kitwm {
         active.then_some((surface, Point::from((0.0, 0.0))))
     }
 
-    /// Releases a stale pointer lock if its surface is gone, hidden, no longer
-    /// focused, or its constraint was deactivated client-side.
     fn sync_pointer_lock_state(&mut self) {
         if !self.pointer_locked {
             return;
@@ -476,10 +451,6 @@ impl Kitwm {
         }
     }
 
-    /// If the pointer is over a surface with an active locked-pointer
-    /// constraint, return that surface and its origin. Locked pointers keep a
-    /// fixed absolute position and report relative motion only, which XWayland
-    /// needs for captured mouse look in X11 games.
     fn locked_pointer_under(
         &self,
         pos: Point<f64, Logical>,
@@ -495,8 +466,6 @@ impl Kitwm {
         locked.then_some(under)
     }
 
-    /// Activates a pointer constraint under the pointer once it enters the
-    /// constraint's region (or the whole surface when no region was given).
     fn activate_constraint_at(
         &mut self,
         pos: Point<f64, Logical>,
@@ -542,8 +511,6 @@ impl Kitwm {
         }
     }
 
-    /// Whether the pointer is on a fullscreen client's narrow top-edge
-    /// titlebar trigger strip or its currently revealed titlebar.
     fn pointer_touches_fullscreen_bar(&self, pos: Point<f64, Logical>) -> bool {
         let bar_h = f64::from(self.titlebar_style.height.max(1));
         self.views
@@ -567,12 +534,6 @@ impl Kitwm {
             })
     }
 
-    /// Dirties the frame iff motion changed pixels beyond a
-    /// duplicate-position event: cursor/hover/focus/titlebar-hover
-    /// changes all redraw (the nested backend serves pure cursor
-    /// motion from its cached scene; see winit_vk). Motion that
-    /// changes nothing — duplicate positions from the host, hovers
-    /// already current — must not force a full render.
     fn mark_dirty_for_motion(&mut self, before: &MotionSnapshot, titlebar_changed: bool) {
         let pos_changed = self.pointer_location != before.pos;
         let fs_bar_changed = before.fs_bar_near
@@ -585,7 +546,7 @@ impl Kitwm {
         if other_changed {
             self.mark_dirty();
         } else if pos_changed {
-            // Pure cursor motion: dirty only for a cursor-only present.
+
             self.motion_pure_cursor |= !self.needs_redraw;
             self.needs_redraw = true;
             if let Some(ping) = &self.redraw_ping {
@@ -594,7 +555,6 @@ impl Kitwm {
         }
     }
 
-    /// Moves a dragged window; returns true when a drag is active.
     fn drag_titlebar_to(&mut self, position: Point<f64, Logical>) -> bool {
         let Some(drag) = self.titlebar_drag.clone() else {
             return false;
@@ -607,8 +567,7 @@ impl Kitwm {
         true
     }
 
-    /// Sets keyboard (and cursor) focus for the window under the pointer.
-    #[allow(dead_code)] // Retained convenience path for window-only pointer updates.
+    #[allow(dead_code)]
     fn update_pointer_focus(&mut self, pos: Point<f64, Logical>, serial: smithay::utils::Serial) {
         let hit = self.surface_under(pos);
         self.update_pointer_focus_with(pos, serial, hit.as_ref());
@@ -620,22 +579,12 @@ impl Kitwm {
         serial: smithay::utils::Serial,
         hit: Option<&(smithay::reexports::wayland_server::protocol::wl_surface::WlSurface, Point<f64, Logical>)>,
     ) {
-        // Follow the topmost hit (`surface_under`, band-correct), not the
-        // topmost window. The old windows-only `element_under` test stole
-        // keyboard focus to the window beneath a shell surface on every
-        // hover over the shell, so pointer focus (layer surface) and
-        // keyboard focus (window underneath) fought: shell surfaces with
-        // keyboard interactivity strobed enter/leave as the pointer
-        // crossed window boundaries under them, and clicks on the shell
-        // landed while keyboard focus sat elsewhere. When the topmost
-        // hit is a layer surface, leave keyboard focus alone (clicks and
-        // layer requests move it, as in wlroots).
+
         let Some((surface, _)) = hit.cloned() else {
             return;
         };
         if self.is_layer_owned_surface(&surface) {
-            // Hyprland: hovering an interactive layer surface focuses
-            // it (unless an exclusive one already holds focus).
+
             use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
             let interactive = self
                 .layer_keyboard_interactivity(&surface)
@@ -656,8 +605,7 @@ impl Kitwm {
             return;
         }
         if self.settings.input.focus_mode != "hover" {
-            // Restore focus from a stale layer surface (closed
-            // overlay that dropped interactivity) to the window.
+
             use smithay::wayland::seat::WaylandFocus as _;
             use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
             if let Some(keyboard) = self.seat.get_keyboard()
@@ -672,19 +620,17 @@ impl Kitwm {
                     .and_then(|w| w.wl_surface().map(|surf| surf.into_owned()));
                 keyboard.set_focus(self, target, serial);
             }
-            // Click-to-focus (default, traditional): hover never moves
-            // keyboard focus; presses focus+raise in PointerButton.
+
             return;
         }
         if let Some(window) = self.window_for_surface(&surface)
             && self.focused.as_ref() != Some(&window)
         {
-            // Hover focus must not raise the window to the front.
+
             self.focus_window_inner(Some(window), false);
         }
     }
 
-    /// Logical size of the primary output for synthetic pointer moves.
     fn injected_pointer_bounds(&self) -> (f64, f64) {
         self.space
             .outputs()
@@ -698,7 +644,6 @@ impl Kitwm {
             })
     }
 
-    /// Moves the pointer to an absolute logical output coordinate.
     pub(crate) fn inject_pointer_move(&mut self, x: f64, y: f64) {
         let (width, height) = self.injected_pointer_bounds();
         let x = x.clamp(0.0, (width - 1.0).max(0.0));
@@ -707,7 +652,6 @@ impl Kitwm {
         self.process_input_event(InputEvent::<NativeInput>::PointerMotionAbsolute { event });
     }
 
-    /// Moves the pointer relative to its current logical position.
     pub(crate) fn inject_pointer_move_relative(&mut self, dx: f64, dy: f64) {
         self.inject_pointer_move(
             self.pointer_location.x + dx,
@@ -715,27 +659,21 @@ impl Kitwm {
         );
     }
 
-    /// Presses or releases a pointer button.
     pub(crate) fn inject_pointer_button(&mut self, button: MouseButton, pressed: bool) {
         let event = InjectedButtonEvent::synthetic(button, pressed);
         self.process_input_event(InputEvent::<NativeInput>::PointerButton { event });
     }
 
-    /// Sends one wheel tick. Positive y scrolls up, positive x scrolls
-    /// right (translated to Wayland axis signs below).
     pub(crate) fn inject_pointer_scroll(&mut self, x: f64, y: f64) {
         let event = InjectedWheelEvent::synthetic_lines(x, y);
         self.process_input_event(InputEvent::<NativeInput>::PointerAxis { event });
     }
 
-    /// Presses or releases one evdev key through the normal keyboard
-    /// input path (focus, bindings, grabs and client delivery).
     pub(crate) fn inject_key(&mut self, code: u32, pressed: bool) {
         let event = InjectedKeyEvent::synthetic(code, pressed);
         self.process_input_event(InputEvent::<NativeInput>::Keyboard { event });
     }
 
-    /// Types ASCII text using the US layout mapping.
     pub(crate) fn inject_text(&mut self, text: &str) -> Result<(), String> {
         for ch in text.chars() {
             let Some((code, shift)) = char_to_keycode(ch) else {
@@ -755,10 +693,6 @@ impl Kitwm {
         Ok(())
     }
 
-    /// Handles `talkit input ...`: synthetic pointer and keyboard
-    /// events injected through the same path hardware events use.
-    /// The IPC socket lives in the user's private runtime directory
-    /// (`0600`), so only the session owner can invoke this.
     pub(crate) fn handle_input_request(&mut self, raw: &str) -> serde_json::Value {
         let usage = || {
             serde_json::json!({
@@ -902,11 +836,7 @@ impl Kitwm {
 
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         self.sync_pointer_lock_state();
-        // Pointer motion dirties the frame only when it changes
-        // pixels (see `mark_dirty_for_motion` in the motion arms):
-        // the unconditional dirty here forced a full-scene render
-        // for every duplicate/hoverless motion event. All other
-        // events keep the unconditional dirty.
+
         let motion = matches!(
             event,
             InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. }
@@ -984,9 +914,7 @@ impl Kitwm {
                             modifiers.alt,
                             modifiers.shift,
                         );
-                        // Track physical key state: smithay delivers
-                        // auto-repeat as further Pressed events, which
-                        // must not re-fire toggles/VT-switch/bindr.
+
                         let down_raw = handle.modified_sym().raw();
                         let key_repeat = key_state == KeyState::Pressed
                             && !state.keys_down.insert(down_raw);
@@ -994,9 +922,7 @@ impl Kitwm {
                             state.keys_down.remove(&down_raw);
                             crate::keybinds_sync::note_media_key_released(down_raw);
                         }
-                        // VT switching: in KD_GRAPHICS mode the kernel
-                        // does not switch on Ctrl+Alt+Fn, so the
-                        // compositor must ask libseat/logind itself.
+
                         if key_state == KeyState::Pressed && !key_repeat && modifiers.ctrl && modifiers.alt {
                             if let Some(vt) = vt_number(&handle) {
                                 vt_switch(state, vt);
@@ -1012,10 +938,7 @@ impl Kitwm {
                                     .collect::<Vec<_>>()
                             );
                         }
-                        // bindr (tap-Super launcher pattern): track a
-                        // lone Super press; fire on its release only if
-                        // no other key was pressed meanwhile, so it can
-                        // never conflict with SUPER+key bindings.
+
                         {
                             let raw = handle.modified_sym().raw();
                             let is_super = raw == xkb::KEY_Super_L || raw == xkb::KEY_Super_R;
@@ -1043,11 +966,7 @@ impl Kitwm {
                                 {
                                     let release_bindings =
                                         state.effective_bindrs.clone();
-                                    // Last definition wins, matching press
-                                    // binding lookup (`Keymap::lookup`):
-                                    // later config files (the trailing
-                                    // Bwliss overrides block) can override
-                                    // an earlier tap-Super binding.
+
                                     for binding in release_bindings.iter().rev() {
                                         let want_super = binding
                                             .mods
@@ -1137,9 +1056,7 @@ impl Kitwm {
                             state.mark_dirty();
                             return FilterResult::Intercept(Shortcut::KbGrab);
                         }
-                        // Fall back to the unmodified (level-0) keysym:
-                        // SUPER+SHIFT+1 produces `!` as modified sym,
-                        // but bindings are compiled with `1`.
+
                         let binding = state
                             .keymap
                             .lookup(modifiers, sym, &state.key_mode)
@@ -1172,7 +1089,7 @@ impl Kitwm {
                         if key_repeat {
                             return FilterResult::Forward;
                         }
-                        // Development fallback when no config was supplied.
+
                         if !state.keymap.is_empty() || !modifiers.logo {
                             return FilterResult::Forward;
                         }
@@ -1265,7 +1182,7 @@ impl Kitwm {
                         },
                     );
                     pointer.frame(self);
-                    // The lock-screen cursor must follow the pointer.
+
                     self.mark_dirty();
                     return;
                 }
@@ -1314,8 +1231,7 @@ impl Kitwm {
                     self.mark_dirty();
                     return;
                 }
-                // One hit-test per motion event, shared by hover,
-                // cursor and focus consumers below.
+
                 let hit = self.surface_under(pos);
                 let on_layer = hit
                     .as_ref()
@@ -1339,8 +1255,7 @@ impl Kitwm {
                 let pointer = self.seat.get_pointer().unwrap();
 
                 let under = if titlebar_hit.is_some() {
-                    // Over the kit-drawn bar: client gets a leave
-                    // (wlroots-style); chrome owns hover/cursor here.
+
                     None
                 } else {
                     hit.clone()
@@ -1399,7 +1314,7 @@ impl Kitwm {
                         },
                     );
                     pointer.frame(self);
-                    // The lock-screen cursor must follow the pointer.
+
                     self.mark_dirty();
                     return;
                 }
@@ -1440,8 +1355,7 @@ impl Kitwm {
                     self.mark_dirty();
                     return;
                 }
-                // One hit-test per motion event, shared by hover,
-                // cursor and focus consumers below.
+
                 let hit = self.surface_under(pos);
                 let on_layer = hit
                     .as_ref()
@@ -1465,8 +1379,7 @@ impl Kitwm {
                 let pointer = self.seat.get_pointer().unwrap();
 
                 let under = if titlebar_hit.is_some() {
-                    // Over the kit-drawn bar: client gets a leave
-                    // (wlroots-style); chrome owns hover/cursor here.
+
                     None
                 } else {
                     hit.clone()
@@ -1550,8 +1463,7 @@ impl Kitwm {
                     return;
                 }
                 if self.pointer_locked {
-                    // Locked pointer buttons belong to the capturing client,
-                    // never to titlebar/resize hit tests.
+
                     pointer.button(
                         self,
                         &ButtonEvent {
@@ -1566,10 +1478,7 @@ impl Kitwm {
                 }
 
                 if ButtonState::Pressed == button_state {
-                    // A click while Super is held means Super is being
-                    // used as a modifier (Super+click moves/resizes),
-                    // never a lone tap: cancel the pending launcher so
-                    // the drag does not also open it.
+
                     if let Some((_, other)) = self.super_tap.as_mut() {
                         *other = true;
                     }
@@ -1587,10 +1496,7 @@ impl Kitwm {
                         self.dismiss_config_error();
                         return;
                     }
-                    // A layer surface above a window (Top/Overlay band, or
-                    // a popup of one) owns presses in its area: titlebar
-                    // drags and edge resizes of the window beneath must
-                    // not intercept clicks meant for the shell.
+
                     let hit = self.surface_under(position);
                     press_hit = Some(hit.clone());
                     let on_layer = hit
@@ -1606,10 +1512,7 @@ impl Kitwm {
                         );
                         tracing::debug!(%who, on_layer, x = position.x, y = position.y, button, "PointerButton hit");
                     }
-                    // Super+drag moves/resizes the window under the
-                    // pointer (Hyprland-style), focusing it first; the
-                    // old code always dragged the focused window even
-                    // when the click landed on a different one.
+
                     if !on_layer && self.kb_modifiers.0 {
                         const BTN_LEFT: u32 = 0x110;
                         const BTN_RIGHT: u32 = 0x111;
@@ -1695,10 +1598,7 @@ impl Kitwm {
                             self.titlebar_action(&window, button);
                             return;
                         }
-                        // A press on the revealed fullscreen bar away
-                        // from the buttons is consumed here: no drag
-                        // and no double-click maximize on a fullscreen
-                        // window (either would fight the reveal slide).
+
                         let is_fullscreen = self
                             .views
                             .iter()
@@ -1747,12 +1647,7 @@ impl Kitwm {
                         return;
                     }
                     if !on_layer {
-                        // Focus the owner of the topmost hit first: a
-                        // click on a window popup outside the window's
-                        // bbox must focus its parent, not whatever window
-                        // happens to lie beneath the popup. The bbox test
-                        // remains as the fallback for frame/shadow clicks
-                        // that hit no client surface.
+
                         let owner = hit
                             .as_ref()
                             .and_then(|(surface, _)| self.window_for_surface(surface));
@@ -1776,12 +1671,6 @@ impl Kitwm {
                     return;
                 }
 
-                // A layer can map, unmap, or change its input region under a
-                // stationary pointer (menus, notifications, bar/dock reveal).
-                // Press hit-testing already uses a fresh surface_under, but
-                // pointer.button targets the last focused surface; refresh
-                // pointer focus first so the press cannot leak through to the
-                // window and start a client-side edge resize.
                 if let Some(hit) = press_hit {
                     let position = self.pointer_location;
                     let target = hit.as_ref().map(|(surface, _)| surface.clone());
@@ -1797,8 +1686,7 @@ impl Kitwm {
                                 time: event.time(),
                             },
                         );
-                        // Keep serials ordered on the wire: the fresh
-                        // focus/motion precedes this press.
+
                         serial = SERIAL_COUNTER.next_serial();
                     }
                 }

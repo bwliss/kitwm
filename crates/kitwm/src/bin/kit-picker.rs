@@ -1,26 +1,4 @@
-//! `kit-picker` — Kit-native screen-share chooser for xdg-desktop-portal-wlr.
-//!
-//! Implements the xdpw "simple" chooser contract
-//! (`chooser_type=simple` in `~/.config/xdg-desktop-portal-wlr/Kit`):
-//! xdg-desktop-portal-wlr execs this binary with no stdin list; the picker
-//! enumerates `wl_output`s and `ext-foreign-toplevel-list-v1` handles itself
-//! and prints exactly one line to stdout, then exits 0:
-//!
-//! ```text
-//! Monitor: <wl_output name>
-//! Window: <ext-foreign-toplevel-list identifier>
-//! ```
-//!
-//! Declining (Esc, titlebar close, empty list confirmed) exits 0 with no
-//! stdout output, which xdpw treats as a cancelled capture. Diagnostics
-//! go to stderr only.
-//!
-//! Rendering is software rasterisation into a `wl_shm` ARGB8888 buffer
-//! (rounded-rect SDF anti-aliasing in the same style as kitwm's titlebar),
-//! with fontdue text from a system font (nothing is embedded). Colors come
-//! from `~/.config/kit/matugen_colors.py` when present, else from the
-//! `kit.ui(...)` hexes in `~/.config/kit/config.py`, else Material 3
-//! baseline dark defaults.
+//! `kit-picker` — Kit-native screen-share chooser for.
 
 #![allow(clippy::too_many_lines)]
 
@@ -84,8 +62,6 @@ fn premultiply(color: Rgba, scale: f32) -> Rgba {
     ]
 }
 
-/// Blend a premultiplied RGBA float color into one ARGB8888 pixel
-/// (little-endian byte order B, G, R, A).
 fn blend_px(dst: &mut [u8], src: Rgba) {
     let inv = 1.0 - src[3];
     dst[0] = ((src[2] * 255.0) + f32::from(dst[0]) * inv).round() as u8;
@@ -94,10 +70,8 @@ fn blend_px(dst: &mut [u8], src: Rgba) {
     dst[3] = ((src[3] * 255.0) + f32::from(dst[3]) * inv).round() as u8;
 }
 
-// ── palette ────────────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // all M3 roles are parsed; not every one is painted
+#[allow(dead_code)]
 struct Palette {
     surface: Rgba,
     surface_container: Rgba,
@@ -125,7 +99,7 @@ fn parse_hex6(text: &str) -> Option<[u8; 3]> {
 }
 
 fn quoted_before(text: &str) -> Option<String> {
-    // Last quoted token ending before `text`'s end (the key in `"k": "#v"`).
+
     let bytes = text.as_bytes();
     let mut i = bytes.len();
     while i > 0 {
@@ -146,20 +120,19 @@ fn quoted_before(text: &str) -> Option<String> {
     None
 }
 
-/// Parse `"key": "#rrggbb"` / `'key' = "#rrggbb"` style assignments.
 fn parse_color_assignments(text: &str, into: &mut HashMap<String, [u8; 3]>) {
     for line in text.lines() {
         let Some(hash) = line.find('#') else { continue };
         let Some(rgb) = parse_hex6(&line[hash..]) else {
             continue;
         };
-        // Drop the value's opening quote so `quoted_before` finds the key.
+
         let head = line[..hash]
             .trim_end()
             .trim_end_matches(['"', '\''])
             .trim_end();
         let Some(key) = quoted_before(head) else {
-            // `key = "#hex"` without quotes on the key.
+
             let lhs = head.trim_end_matches(['=', ':', ' ']);
             let key = lhs
                 .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -218,7 +191,6 @@ fn relative_luminance(c: Rgba) -> f32 {
     0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
 }
 
-/// Readable ink on a filled chip/container of color `bg`.
 fn on_color_for(bg: Rgba) -> Rgba {
     if relative_luminance(bg) > 0.35 {
         rgba([0x1c, 0x1b, 0x1f], 1.0)
@@ -240,7 +212,7 @@ fn load_palette() -> Palette {
             }
         }
     }
-    // Material 3 baseline (dark) fallbacks for any missing role.
+
     let get = |key: &str, default: [u8; 3]| rgba(*colors.get(key).unwrap_or(&default), 1.0);
     let surface = get("surface", [0x14, 0x12, 0x18]);
     let surface_container = get("surface_container", [0x21, 0x1f, 0x26]);
@@ -266,8 +238,6 @@ fn load_palette() -> Palette {
         outline_variant: get("outline_variant", [0x49, 0x45, 0x4f]),
     }
 }
-
-// ── fonts ──────────────────────────────────────────────────────────────────
 
 fn find_font(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
     fn walk(dir: &Path, names: &[&str], depth: usize, budget: &mut usize) -> Option<PathBuf> {
@@ -332,8 +302,7 @@ impl Fonts {
                 .ok()
                 .map(Arc::new)
         };
-        // Bundled kit fonts first (Roboto Flex + Material Symbols),
-        // system faces only as fallback.
+
         let regular = embedded(include_bytes!("../../assets/fonts/RobotoFlex-Regular.ttf"))
             .or_else(|| {
                 find_font(
@@ -369,8 +338,6 @@ impl Fonts {
     }
 }
 
-// ── canvas ─────────────────────────────────────────────────────────────────
-
 struct Canvas<'a> {
     px: &'a mut [u8],
     stride: usize,
@@ -379,9 +346,6 @@ struct Canvas<'a> {
     s: f64,
 }
 
-/// M3 expressive springs (ExpressiveMotionTokens): spatial specs are
-/// underdamped (default zeta 0.8/stiffness 380, fast 0.6/800), effects
-/// critically damped (1.0/1600). Semi-implicit Euler substeps.
 fn spring_step(x: &mut f64, v: &mut f64, target: f64, dt: f64, zeta: f64, stiffness: f64) {
     let steps = ((dt / (1.0 / 240.0)).ceil() as u32).clamp(1, 64);
     let h = dt / steps as f64;
@@ -401,7 +365,6 @@ fn spring_settled(x: f64, v: f64, target: f64) -> bool {
     (x - target).abs() < 0.05 && v.abs() < 0.5
 }
 
-/// M3 emphasized easing: cubic-bezier(0.2, 0, 0, 1), Newton-solved.
 fn emphasized(t: f64) -> f64 {
     if t <= 0.0 {
         return 0.0;
@@ -420,7 +383,7 @@ fn emphasized(t: f64) -> f64 {
         if x.abs() < 1e-6 {
             break;
         }
-        // d/du of x(u): 3(1-u)^2 x1 + 6(1-u)u (x2-x1) + 3u^2 (1-x2)
+
         let d = 3.0 * (1.0 - u) * (1.0 - u) * x1
             + 6.0 * (1.0 - u) * u * (x2 - x1)
             + 3.0 * u * u * (1.0 - x2);
@@ -604,8 +567,6 @@ impl Canvas<'_> {
     }
 }
 
-// ── model ──────────────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone)]
 struct OutputInfo {
     global_name: u32,
@@ -683,7 +644,7 @@ struct Entry {
     kind: EntryKind,
     title: String,
     subtitle: String,
-    /// Leading chip glyph: monitor icon for displays, app initial otherwise.
+
     chip_initial: Option<char>,
     key: String,
 }
@@ -713,7 +674,7 @@ struct App {
     fractional_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     xdg_output_mgr: Option<wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1>,
     outputs: Vec<OutputInfo>,
-    /// (xdg_output object id, index into outputs)
+
     xdg_outputs: Vec<(wayland_client::backend::ObjectId, usize)>,
     tops: Vec<TopInfo>,
     foreign_finished: bool,
@@ -737,20 +698,20 @@ struct App {
     configured: bool,
     scale_mode: ScaleMode,
     dirty: bool,
-    /// None = running, Some(Some(line)) = chosen, Some(None) = cancelled.
+
     result: Option<Option<String>>,
-    /// On-screen row rects from the last layout (logical px): (entry, x, y, w, h).
+
     row_rects: Vec<(usize, f64, f64, f64, f64)>,
     cancel_rect: Option<(f64, f64, f64, f64)>,
     share_rect: Option<(f64, f64, f64, f64)>,
-    /// Active tab: 0 = Screens, 1 = Windows.
+
     tab: usize,
     tab_keys: [Option<String>; 2],
     tab_rects: [(f64, f64, f64, f64); 2],
     tab_switch_at: Option<Instant>,
     shown_at: Option<Instant>,
     last_draw_at: Option<Instant>,
-    /// Tab indicator spring (fast spatial: zeta 0.6, stiffness 800).
+
     ind_x: f64,
     ind_w: f64,
     ind_vx: f64,
@@ -758,7 +719,7 @@ struct App {
     ind_tx: f64,
     ind_tw: f64,
     ind_init: bool,
-    /// Selection pill spring (default spatial: zeta 0.8, stiffness 380).
+
     hl_y: f64,
     hl_h: f64,
     hl_vy: f64,
@@ -878,7 +839,7 @@ impl App {
             });
         }
         self.entries = entries;
-        // Restore selection by stable key when possible.
+
         if let Some(key) = &self.selected_key {
             if let Some(pos) = self.entries.iter().position(|e| &e.key == key) {
                 self.selected = pos;
@@ -887,8 +848,7 @@ impl App {
         if !self.entries.is_empty() && self.selected >= self.entries.len() {
             self.selected = self.entries.len() - 1;
         }
-        // Selection must live in the active tab; flip tabs if the
-        // current one is empty but the other has entries.
+
         let in_tab = |e: &Entry, tab: usize| {
             matches!(e.kind, EntryKind::Monitor { .. }) == (tab == 0)
         };
@@ -1003,9 +963,8 @@ fn chip_initial_for(app_id: &str, title: &str) -> Option<char> {
         .map(|c| c.to_ascii_uppercase())
 }
 
-/// Height (logical px) the content needs at zero scroll, including footer.
 fn sections_height(entries: &[Entry]) -> f64 {
-    // Tabbed: the window fits the taller tab; the list scrolls.
+
     let n_monitors = entries
         .iter()
         .filter(|e| matches!(e.kind, EntryKind::Monitor { .. }))
@@ -1021,11 +980,9 @@ fn sections_height(entries: &[Entry]) -> f64 {
 
 fn desired_height(entries: &[Entry]) -> i32 {
     let h = sections_height(entries).round() as i32;
-    // Portrait-ish picker: tall window, list scrolls when long.
+
     h.clamp(560, 800)
 }
-
-// ── dispatch ───────────────────────────────────────────────────────────────
 
 impl Dispatch<wl_registry::WlRegistry, ()> for App {
     fn event(
@@ -1231,7 +1188,6 @@ impl Dispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()> for Ap
         }
     }
 
-    // `toplevel` (opcode 0) is a server-created child object.
     event_created_child!(App, ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, [
         0 => (ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ())
     ]);
@@ -1317,7 +1273,7 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for App {
                 old_buffer.destroy();
                 old_pool.destroy();
                 if addr != 0 {
-                    // SAFETY: addr/len came from our own mmap in draw().
+
                     unsafe {
                         libc::munmap(addr as *mut libc::c_void, len);
                     }
@@ -1365,14 +1321,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
             ..
         } = event
         {
-            // Accept both raw evdev codes and evdev+8 (xkb) codes.
+
             match key {
-                1 | 9 => state.cancel(),                 // Esc
-                28 | 36 | 96 | 104 => state.confirm_selected(), // Enter / KpEnter
-                103 | 111 => state.move_selection(-1), // Up
-                108 | 116 => state.move_selection(1),   // Down
-                15 | 23 => state.switch_tab(1 - state.tab), // Tab
-                105 | 106 => state.switch_tab(1 - state.tab), // Left/Right
+                1 | 9 => state.cancel(),
+                28 | 36 | 96 | 104 => state.confirm_selected(),
+                103 | 111 => state.move_selection(-1),
+                108 | 116 => state.move_selection(1),
+                15 | 23 => state.switch_tab(1 - state.tab),
+                105 | 106 => state.switch_tab(1 - state.tab),
                 _ => {}
             }
         }
@@ -1438,7 +1394,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     } else if in_rect(&state.cancel_rect) {
                         state.cancel();
                     } else {
-                        // BTN_LEFT: select + confirm.
+
                         if let Some(idx) = state.hover.or(Some(state.selected)) {
                             state.selected = idx;
                         }
@@ -1580,8 +1536,6 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
     }
 }
 
-// ── rendering ──────────────────────────────────────────────────────────────
-
 struct LayoutRow {
     entry: usize,
     x: f64,
@@ -1595,8 +1549,7 @@ fn compute_layout(
     width: f64,
     scroll: f64,
 ) -> (Vec<LayoutRow>, Vec<(String, f64, f64)>, f64) {
-    // Returns (rows on screen, section headers (label, x, baseline_y) in
-    // unscrolled content coords, content bottom in unscrolled coords).
+
     let mut rows = Vec::new();
     let mut cursor = LIST_TOP;
     let row_w = width - PAD * 2.0;
@@ -1641,21 +1594,21 @@ impl App {
             return;
         };
         let name = CString::new("kit-picker-buffer").unwrap();
-        // SAFETY: plain libc calls with valid arguments.
+
         let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
             atomical::log_error!("kit-picker: memfd_create failed");
             return;
         }
-        // SAFETY: fd is a fresh memfd.
+
         let rc = unsafe { libc::ftruncate(fd, need as libc::off_t) };
         if rc != 0 {
-            // SAFETY: fd still owned by us.
+
             unsafe { libc::close(fd) };
             atomical::log_error!("kit-picker: ftruncate failed");
             return;
         }
-        // SAFETY: fresh memfd of exactly `need` bytes, private mapping.
+
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -1667,19 +1620,19 @@ impl App {
             )
         };
         if ptr == libc::MAP_FAILED {
-            // SAFETY: fd still owned by us.
+
             unsafe { libc::close(fd) };
             atomical::log_error!("kit-picker: mmap failed");
             return;
         }
         let pool = shm.create_pool(
-            // SAFETY: fd is a valid memfd we own.
+
             unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
             need as i32,
             qh,
             (),
         );
-        // SAFETY: fd still owned by us; the pool duplicated it.
+
         unsafe { libc::close(fd) };
         let buffer = pool.create_buffer(
             0,
@@ -1725,7 +1678,7 @@ impl App {
         let buffer_proxy = slot.buffer.clone();
         let addr = slot.addr;
         let len = slot.len;
-        // SAFETY: addr/len are our own live mmap of len bytes.
+
         let pixels: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) };
         pixels.fill(0);
 
@@ -1772,7 +1725,6 @@ impl App {
         let clip_all = (0.0, 0.0, width, height);
         let clip_list = (0.0, LIST_TOP, width, viewport_bottom);
 
-        // Scroll so the selected row stays visible.
         let (pre_rows, _, content_bottom) = compute_layout(self, width, self.scroll);
         if let Some(sel) = pre_rows.iter().find(|r| r.entry == self.selected) {
             let mut scroll = self.scroll;
@@ -1807,7 +1759,7 @@ impl App {
         let bold = self.fonts.bold.clone();
         let symbols = self.fonts.symbols.clone();
         let symbols_filled = self.fonts.symbols_filled.clone();
-        // Header: tonal icon chip beside the headline (kit card language).
+
         {
             let chip = 44.0;
             canvas.fill_rounded(PAD, PAD, chip, chip, 16.0, pal.primary_container, full);
@@ -1834,7 +1786,6 @@ impl App {
             );
         }
 
-        // Tab bar: segmented pill with a spring-driven indicator.
         {
             let seg_w = (width - PAD * 2.0) * 0.5;
             let tab_y = TAB_BAR_Y;
@@ -1904,7 +1855,6 @@ impl App {
             }
         }
 
-        // Section headers (shift with scroll).
         for (label, hx, hy) in &headers {
             if let Some(font) = &bold {
                 canvas.draw_text(
@@ -1920,7 +1870,7 @@ impl App {
         }
 
         self.row_rects.clear();
-        // Selection pill: springs between rows (default spatial).
+
         if let Some(sel) = rows.iter().find(|r| r.entry == self.selected) {
             if !self.hl_init || (self.scroll - self.last_scroll).abs() > 0.01 {
                 self.hl_y = sel.y;
@@ -1945,7 +1895,7 @@ impl App {
         }
         self.last_scroll = self.scroll;
         for (pos, row) in rows.iter().enumerate() {
-            // Tab-switch stagger: rows fade/rise in, emphasized ease.
+
             let (dy, row_alpha) = match self.tab_switch_at {
                 Some(at) => {
                     let elapsed = now.duration_since(at).as_millis() as f64 - pos as f64 * 30.0;
@@ -2039,8 +1989,6 @@ impl App {
             }
         }
 
-        // Footer divider + hint.
-        // Scrollbar thumb (only when content overflows the viewport).
         {
             let viewport_bottom = height - FOOTER_H;
             let visible = viewport_bottom - LIST_TOP;
@@ -2073,7 +2021,7 @@ impl App {
         let mut div = pal.outline_variant;
         div[3] = 0.6;
         canvas.fill_rounded(PAD, footer_y, width - PAD * 2.0, 1.0, 0.5, div, clip_all);
-        // Dialog actions: tonal Cancel + filled Share, bottom-right.
+
         {
             let btn_h = 40.0;
             let btn_y = height - FOOTER_H + (FOOTER_H - btn_h) * 0.5 + 4.0;
@@ -2240,8 +2188,6 @@ fn draw_row_contents(
     }
 }
 
-// ── event loop helpers ─────────────────────────────────────────────────────
-
 fn pump_for(
     queue: &mut wayland_client::EventQueue<App>,
     app: &mut App,
@@ -2259,14 +2205,14 @@ fn pump_for(
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                // SAFETY: pfd points to valid stack storage for the call.
+
                 let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
                 if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
                     match guard.read() {
                         Ok(_) | Err(_) => {}
                     }
                 }
-                // Dropping the guard without reading cancels the read.
+
             }
             None => {
                 if let Err(e) = queue.dispatch_pending(app) {
@@ -2283,8 +2229,6 @@ fn pump_for(
     }
 }
 
-// ── main ───────────────────────────────────────────────────────────────────
-
 fn dispatch_timeout(
     queue: &mut wayland_client::EventQueue<App>,
     app: &mut App,
@@ -2298,7 +2242,7 @@ fn dispatch_timeout(
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: pfd points to valid stack storage for the call.
+
             let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
                 match guard.read() {
@@ -2346,7 +2290,6 @@ fn main() {
         std::process::exit(1);
     }
 
-    // xdg-output names as a fallback for wl_output v4 names.
     if let Some(mgr) = app.xdg_output_mgr.clone() {
         let proxies: Vec<wl_output::WlOutput> = app.outputs.iter().map(|o| o.proxy.clone()).collect();
         for (idx, output) in proxies.iter().enumerate() {
@@ -2359,12 +2302,10 @@ fn main() {
     }
     app.rebuild_entries();
 
-    // Wait briefly for output/toplevel `done` batches to land.
     let deadline = Instant::now() + Duration::from_millis(1500);
     pump_for(&mut queue, &mut app, deadline);
     app.rebuild_entries();
 
-    // Initial integer scale from the first output.
     if let Some(first) = app.outputs.first() {
         app.scale_mode = ScaleMode::Integer(first.scale.max(1));
     }
@@ -2415,8 +2356,6 @@ fn main() {
     app.toplevel = Some(toplevel);
     surface.commit();
 
-    // Frame loop: block on events when idle; while an animation
-    // runs, wake on a short timer so springs/eases advance at 120Hz.
     while app.result.is_none() {
         if app.dirty && app.configured {
             app.draw(&qh);

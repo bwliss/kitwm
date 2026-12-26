@@ -1,21 +1,8 @@
 //! Titlebar app-icon resolution.
-//!
-//! Ported from the mango fork's proven resolver, generalized: the
-//! preferred icon theme list is configuration (`appearance.
-//! icon_theme_priority`, then the GTK icon theme from
-//! settings.ini, then hicolor), never hardcoded theme names.
-//!
-//! Resolution order mirrors the fork: desktop-file lookup by app
-//! id (then by `StartupWMClass`), icon name from the desktop
-//! entry, theme search across the standard icon roots (preferred
-//! themes incl. their prefix variants first, hicolor last), then
-//! pixmaps. Images decode via the `image` crate (PNG/JPEG) or
-//! `rsvg-convert` subprocess (SVG), downscaled to at most 256px.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Decoded premultiply-on-draw icon pixels (straight RGBA8).
 #[derive(Debug)]
 pub struct DecodedIcon {
     pub w: u32,
@@ -54,13 +41,12 @@ fn search_theme_dir(theme_dir: &Path, name: &str) -> Option<PathBuf> {
     try_icon_file(theme_dir, name)
 }
 
-#[allow(dead_code)] // Retained for icon-theme lookup roots not used by the active resolver.
+#[allow(dead_code)]
 fn search_icon_root(root: &Path, name: &str, preferred: &[String]) -> Option<PathBuf> {
     if let Some(hit) = try_icon_file(root, name) {
         return Some(hit);
     }
-    // Preferred themes in order: exact dir, then prefix variants
-    // (sorted, so the bare name precedes suffixed variants).
+
     let mut entries: Vec<String> = Vec::new();
     if let Ok(read) = std::fs::read_dir(root) {
         for entry in read.flatten() {
@@ -84,10 +70,7 @@ fn search_icon_root(root: &Path, name: &str, preferred: &[String]) -> Option<Pat
             }
         }
     }
-    // No configured/GTK theme hit in this root: try the themes the user
-    // actually has here before falling back to hicolor. Local roots are
-    // searched before system roots, so a user-installed theme wins over
-    // the system hicolor copy without needing to be named in config.
+
     for entry in &entries {
         if entry != "hicolor" && !preferred.iter().any(|p| entry.starts_with(p.as_str())) {
             if let Some(hit) = search_theme_dir(&root.join(entry), name) {
@@ -119,7 +102,6 @@ fn data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// `IconTheme` from kdeglobals, if any.
 fn kde_icon_theme() -> Option<String> {
     let path = home_dir().join(".config/kdeglobals");
     let content = std::fs::read_to_string(path).ok()?;
@@ -135,7 +117,6 @@ fn kde_icon_theme() -> Option<String> {
     None
 }
 
-/// `gtk-icon-theme-name` from the GTK settings.ini files, if any.
 fn gtk_icon_theme() -> Option<String> {
     for base in [home_dir().join(".config/gtk-4.0/settings.ini"), home_dir().join(".config/gtk-3.0/settings.ini")] {
         let Ok(content) = std::fs::read_to_string(&base) else {
@@ -156,7 +137,6 @@ fn gtk_icon_theme() -> Option<String> {
     None
 }
 
-/// Parses `[Desktop Entry]` keys of one desktop file.
 fn parse_desktop_file(path: &Path) -> Option<(Option<String>, Option<String>)> {
     let content = std::fs::read_to_string(path).ok()?;
     let mut icon = None;
@@ -184,7 +164,6 @@ fn parse_desktop_file(path: &Path) -> Option<(Option<String>, Option<String>)> {
     (icon.is_some() || wm_class.is_some()).then_some((icon, wm_class))
 }
 
-/// Desktop-entry display name for an app id (letter fallback icons).
 pub fn desktop_display_name(app_id: &str) -> Option<String> {
     if app_id.is_empty() {
         return None;
@@ -257,7 +236,6 @@ pub fn desktop_display_name(app_id: &str) -> Option<String> {
     found
 }
 
-/// Resolves the icon name/path for an app id via desktop files.
 fn desktop_icon_name(app_id: &str) -> Option<String> {
     if app_id.is_empty() {
         return None;
@@ -266,7 +244,7 @@ fn desktop_icon_name(app_id: &str) -> Option<String> {
         .iter()
         .map(|d| d.join("applications"))
         .collect();
-    // Direct id lookup (exact, then with .desktop suffix).
+
     for dir in &app_dirs {
         for candidate in [app_id.to_string(), format!("{app_id}.desktop")] {
             let path = dir.join(&candidate);
@@ -279,7 +257,7 @@ fn desktop_icon_name(app_id: &str) -> Option<String> {
             }
         }
     }
-    // StartupWMClass scan (X11 classes often differ from desktop ids).
+
     for dir in &app_dirs {
         let Ok(read) = std::fs::read_dir(dir) else {
             continue;
@@ -348,12 +326,7 @@ fn icon_path_for_name(name: &str, preferred: &[String]) -> Option<PathBuf> {
         PathBuf::from("/usr/share/icons"),
         PathBuf::from("/usr/local/share/icons"),
     ];
-    // Resolve preferred themes (then their Inherits chain, e.g. a theme
-    // inheriting hicolor) before hicolor itself, across every root so a
-    // system-installed preferred theme beats a local hicolor copy. Other
-    // unrelated installed themes are only consulted after hicolor: the
-    // old alphabetical scan picked e.g. Pixie's SVG over the real
-    // hicolor icon named by a .desktop file.
+
     let mut themes: Vec<String> = Vec::new();
     fn visit_theme(
         theme: &str,
@@ -368,9 +341,7 @@ fn icon_path_for_name(name: &str, preferred: &[String]) -> Option<PathBuf> {
             visit_theme(&inherited, roots, themes);
         }
     }
-    // Depth-first per preferred theme: a theme's own Inherits chain (the
-    // active GTK/KDE theme inheriting hicolor) wins before the next
-    // fallback theme such as stale KDE config or unrelated installed ones.
+
     for preferred_theme in preferred {
         visit_theme(preferred_theme, &roots, &mut themes);
     }
@@ -384,7 +355,7 @@ fn icon_path_for_name(name: &str, preferred: &[String]) -> Option<PathBuf> {
             }
         }
     }
-    // Unrelated installed themes are a last resort after hicolor.
+
     let mut extra: Vec<String> = Vec::new();
     for root in &roots {
         let Ok(read) = std::fs::read_dir(root) else {
@@ -430,9 +401,6 @@ fn icon_path_for_name(name: &str, preferred: &[String]) -> Option<PathBuf> {
     None
 }
 
-/// Loads and downscales an icon file to at most 256px. PNG/JPEG via
-/// the `image` crate; SVG via `rsvg-convert` subprocess (cached by
-/// callers, so this runs once per app id).
 pub fn load_icon_file(path: &Path) -> Option<DecodedIcon> {
     let ext = path
         .extension()
@@ -453,8 +421,7 @@ pub fn load_icon_file(path: &Path) -> Option<DecodedIcon> {
         }
         image::load_from_memory(&output.stdout).ok()?
     } else if ext == "xpm" {
-        // XPM support intentionally omitted: pixmap-era themes are
-        // vanishingly rare and PNG/SVG cover the same search paths.
+
         return None;
     } else {
         image::open(path).ok()?
@@ -473,10 +440,6 @@ pub fn load_icon_file(path: &Path) -> Option<DecodedIcon> {
     })
 }
 
-/// Filters an icon down so its longest edge fits `max_edge`
-/// (Lanczos3, aspect preserved, premultiplied alpha). Returns
-/// `None` for degenerate or already-small input, leaving the
-/// caller the original.
 pub fn downscale_for_slot(
     icon: &DecodedIcon,
     max_edge: u32,
@@ -490,9 +453,7 @@ pub fn downscale_for_slot(
     }
     let new_w = ((f64::from(icon.w) * scale).round() as u32).max(1);
     let new_h = ((f64::from(icon.h) * scale).round() as u32).max(1);
-    // Filter with premultiplied alpha: resizing straight RGBA lets
-    // the colour of transparent border pixels bleed into antialiased
-    // icon edges (the pale fringe around dark rounded tiles).
+
     let mut image = image::RgbaImage::from_raw(icon.w, icon.h, icon.rgba.clone())?;
     for pixel in image.pixels_mut() {
         let alpha = u32::from(pixel[3]);
@@ -520,7 +481,6 @@ pub fn downscale_for_slot(
     }))
 }
 
-/// Decodes an icon by name/path through the theme roots.
 pub fn resolve_name(name: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>> {
     let mut prefs: Vec<String> = preferred.to_vec();
     if let Some(gtk_theme) = gtk_icon_theme() {
@@ -537,7 +497,6 @@ pub fn resolve_name(name: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>
     load_icon_file(&path).map(Arc::new)
 }
 
-/// Full resolution: app id -> decoded icon (cached by callers).
 pub fn resolve(app_id: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>> {
     let icon_name = desktop_icon_name(app_id)?;
     resolve_name(&icon_name, preferred)

@@ -498,7 +498,7 @@ fn grid_exact_zero_gaps() {
         &arrange(LayoutKind::Grid, area, &specs(&[1, 2]), &options),
         &[rect(0.0, 0.0, 50.0, 100.0), rect(50.0, 0.0, 50.0, 100.0)],
     );
-    // ceil(sqrt(5)) = 3 columns, 2 rows; the last row keeps cell size.
+
     let third = 100.0 / 3.0;
     check_all(
         &arrange(LayoutKind::Grid, area, &specs(&[1, 2, 3, 4, 5]), &options),
@@ -525,7 +525,7 @@ fn vertical_grid_exact_zero_gaps() {
         &arrange(LayoutKind::VerticalGrid, area, &specs(&[1, 2]), &options),
         &[rect(0.0, 0.0, 100.0, 50.0), rect(0.0, 50.0, 100.0, 50.0)],
     );
-    // ceil(sqrt(5)) = 3 rows, 2 columns, filled column-major.
+
     let third = 100.0 / 3.0;
     check_all(
         &arrange(
@@ -557,8 +557,7 @@ fn fair_exact_zero_gaps() {
         &arrange(LayoutKind::Fair, area, &specs(&[1, 2]), &options),
         &[rect(0.0, 0.0, 50.0, 100.0), rect(50.0, 0.0, 50.0, 100.0)],
     );
-    // Square area: 3 columns, 2 equal-height rows; the partial last row
-    // stretches to the full width.
+
     let third = 100.0 / 3.0;
     check_all(
         &arrange(LayoutKind::Fair, area, &specs(&[1, 2, 3, 4, 5]), &options),
@@ -571,7 +570,6 @@ fn fair_exact_zero_gaps() {
         ],
     );
 
-    // Wide area: ceil(sqrt(4 * 2)) = 3 columns, so 2 rows.
     let wide = rect(0.0, 0.0, 200.0, 100.0);
     let wide_third = 200.0 / 3.0;
     check_all(
@@ -598,8 +596,7 @@ fn vertical_fair_exact_zero_gaps() {
         &arrange(LayoutKind::VerticalFair, area, &specs(&[1, 2]), &options),
         &[rect(0.0, 0.0, 100.0, 50.0), rect(0.0, 50.0, 100.0, 50.0)],
     );
-    // Square area: 3 rows, 2 equal-width columns filled column-major; the
-    // partial last column stretches to the full height.
+
     let third = 100.0 / 3.0;
     check_all(
         &arrange(
@@ -631,8 +628,7 @@ fn deck_exact_zero_gaps() {
         &arrange(LayoutKind::Deck, area, &specs(&[1, 2]), &options),
         &[rect(0.0, 0.0, 50.0, 100.0), rect(50.0, 0.0, 50.0, 100.0)],
     );
-    // Every stack client gets the same full-height rectangle beside the
-    // master; they overlap each other.
+
     check_all(
         &arrange(LayoutKind::Deck, area, &specs(&[1, 2, 3, 4, 5]), &options),
         &[
@@ -644,7 +640,6 @@ fn deck_exact_zero_gaps() {
         ],
     );
 
-    // master_count = 0: every client is stack, all on the whole area.
     let no_masters = LayoutOptions {
         master_count: 0,
         ..opts()
@@ -694,13 +689,12 @@ fn center_master_exact_zero_gaps() {
         &arrange(LayoutKind::CenterMaster, area, &specs(&[1]), &options),
         &[rect(0.0, 0.0, 100.0, 100.0)],
     );
-    // One stack client: right column, left column empty, master centred.
+
     check_all(
         &arrange(LayoutKind::CenterMaster, area, &specs(&[1, 2]), &options),
         &[rect(25.0, 0.0, 50.0, 100.0), rect(75.0, 0.0, 25.0, 100.0)],
     );
-    // Factor 0.5: master 50 wide centred, side columns 25 each. Stack
-    // clients alternate left/right (mango parity for n = 5).
+
     check_all(
         &arrange(
             LayoutKind::CenterMaster,
@@ -722,7 +716,6 @@ fn center_master_exact_zero_gaps() {
 fn center_master_degenerate_master_counts() {
     let area = rect(0.0, 0.0, 100.0, 100.0);
 
-    // No masters: stack alternates between two equal covering columns.
     let no_masters = LayoutOptions {
         master_count: 0,
         ..opts()
@@ -741,7 +734,6 @@ fn center_master_degenerate_master_counts() {
         ],
     );
 
-    // Masters only: factored-width column centred in the area.
     let all_masters = LayoutOptions {
         master_count: 3,
         ..opts()
@@ -796,7 +788,6 @@ fn right_master_exact_zero_gaps() {
 fn new_layouts_exact_nonzero_gaps() {
     let area = rect(0.0, 0.0, 100.0, 100.0);
     let options = opts_gaps(10.0, 10.0);
-    // Usable area: x/y 10, size 80. Inner gap 10.
 
     check_all(
         &arrange(LayoutKind::Grid, area, &specs(&[1, 2, 3, 4, 5]), &options),
@@ -872,7 +863,7 @@ fn new_layouts_exact_nonzero_gaps() {
             rect(10.0, 55.0, 35.0, 35.0),
         ],
     );
-    // Three columns over 80px with two 10px gaps: sides 15, master 30.
+
     check_all(
         &arrange(
             LayoutKind::CenterMaster,
@@ -1528,7 +1519,6 @@ fn many_dwindle_clients_do_not_recurse() {
     }
 }
 
-/// Tiny deterministic PRNG for property-style tests; no external dependency.
 struct Lcg(u64);
 
 impl Lcg {

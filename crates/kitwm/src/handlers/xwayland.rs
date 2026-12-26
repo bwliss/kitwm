@@ -1,8 +1,4 @@
 //! XWayland integration.
-//!
-//! Smithay's XWM helpers own the X11 protocol details; Kit plays the window
-//! manager role and feeds X11 surfaces into the same `Window`/`Space` pipeline
-//! as Wayland toplevels.
 
 use smithay::desktop::Window;
 use smithay::utils::{Logical, Rectangle};
@@ -30,9 +26,7 @@ impl XwmHandler for Kitwm {
     fn new_override_redirect_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
 
     fn map_window_request(&mut self, _xwm: XwmId, surface: X11Surface) {
-        // Fully transparent/tiny unnamed X11 helper windows (gsr-ui's
-        // cursor/monitor probes) are answer probes, not user windows:
-        // ack their configure without managing or drawing them.
+
         let unnamed_tiny = {
             let geo = surface.last_configure();
             surface.title().is_empty()
@@ -52,8 +46,7 @@ impl XwmHandler for Kitwm {
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, surface: X11Surface) {
         let location = surface.last_configure().loc;
         let x11_id = surface.window_id();
-        // Match the existing space element by X11 window id: each
-        // Window::new_x11_window call allocates a fresh Window identity.
+
         let existing = self.x11_window_for_id(x11_id);
         if let Some(window) = existing {
             self.space.relocate_element(&window, location);
@@ -62,8 +55,7 @@ impl XwmHandler for Kitwm {
             self.space.map_element(window.clone(), location, false);
         }
         self.assign_or_workspace(&surface);
-        // Apply recorded X11 stacking constraints; the whole OR band is
-        // raised above managed clients in X11 order.
+
         self.reorder_or_windows();
         self.mark_dirty();
     }
@@ -95,11 +87,7 @@ impl XwmHandler for Kitwm {
         let id = surface.window_id();
         self.x11_or_above.remove(&id);
         self.x11_or_workspaces.remove(&id);
-        // X11Surface's PartialEq requires both surfaces to be alive and
-        // Smithay calls handle_destroyed() before this callback, so
-        // comparing by surface value never matched a destroyed window.
-        // Match by X11 window id instead; otherwise killed X11 apps left
-        // permanent ghost client entries.
+
         let managed = self
             .x11_window_for_id(id)
             .filter(|window| self.window_is_managed(window));
@@ -150,8 +138,7 @@ impl XwmHandler for Kitwm {
         height: Option<u32>,
         _reorder: Option<Reorder>,
     ) {
-        // Layout owns positions; accept the requested size and let arrange_views
-        // apply the final geometry.
+
         let mut geometry = surface.last_configure();
         if let Some(width) = width {
             geometry.size.w = width as i32;
@@ -170,13 +157,9 @@ impl XwmHandler for Kitwm {
         above: Option<u32>,
     ) {
         if surface.is_override_redirect() {
-            // Record the X11 stacking hint even before MapNotify (Wine
-            // configures the splash/menu windows before mapping them).
+
             self.x11_or_above.insert(surface.window_id(), above);
-            // ConfigureNotify fires before MapNotify for newly created
-            // override-redirect windows; only update an already-mapped
-            // element. Mapping on configure created duplicate elements and
-            // let unmapped helper windows accumulate in the space.
+
             let window = self
                 .space
                 .elements()
@@ -192,10 +175,7 @@ impl XwmHandler for Kitwm {
             }
             self.mark_dirty();
         } else {
-            // Kit owns managed window geometry; arrange_views reconfigures
-            // from layout. Echoing a configure on every ConfigureNotify
-            // created a configure feedback loop with clients that resize
-            // themselves in response (Wine/GTK/AE), starving input.
+
         }
     }
 
@@ -312,9 +292,7 @@ impl XwmHandler for Kitwm {
 }
 
 impl Kitwm {
-    /// Finds a managed or unmanaged window by its X11 window id. Never
-    /// compares `X11Surface` values: that `PartialEq` requires both
-    /// surfaces to still be alive and fails after `handle_destroyed()`.
+
     pub(crate) fn x11_window_for_id(&self, id: u32) -> Option<Window> {
         self.views
             .iter()
@@ -338,10 +316,6 @@ impl Kitwm {
             })
     }
 
-    /// Records which workspace an override-redirect X11 window belongs to.
-    /// Prefer the focused/latest managed window of the same process or
-    /// class (so AE splash/menus stay with AE's window even if the user
-    /// already switched away); fall back to the active workspace.
     fn assign_or_workspace(&mut self, surface: &X11Surface) {
         let id = surface.window_id();
         if self.x11_or_workspaces.contains_key(&id) {
@@ -398,8 +372,6 @@ impl Kitwm {
         self.x11_or_workspaces.insert(id, owner);
     }
 
-    /// Rebuilds the override-redirect X11 window band above managed clients
-    /// in the order implied by recorded X11 `above_sibling` hints.
     pub(crate) fn reorder_or_windows(&mut self) {
         let mut ors: Vec<Window> = self
             .space
@@ -408,7 +380,7 @@ impl Kitwm {
             .cloned()
             .collect();
         let id_of = |w: &Window| w.x11_surface().map(|s| s.window_id());
-        // Bounded relaxation of stacking constraints.
+
         for _ in 0..(ors.len() * ors.len() + 1) {
             let mut moved = false;
             for i in 0..ors.len() {
@@ -450,14 +422,12 @@ impl Kitwm {
                 break;
             }
         }
-        // Raise the band above every managed element, preserving `ors`
-        // bottom-to-top order.
+
         for window in ors {
             self.space.raise_element(&window, false);
         }
     }
 
-    /// Marks an X11 window fullscreen/maximized in Kit's tag model.
     fn set_x11_fullscreen(&mut self, surface: &X11Surface, fullscreen: bool) {
         if let Some(window) = self.x11_window_for_id(surface.window_id()) {
             self.set_window_fullscreen(&window, fullscreen);

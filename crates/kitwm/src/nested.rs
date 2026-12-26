@@ -1,6 +1,4 @@
-//! Nested compositor backend hosted in an SDL3 window (Vulkan primary path).
-//! The Smithay/winit GLES fallback is compiled only with the optional
-//! `winit-gles` feature.
+//! Nested compositor backend hosted in an SDL3 window (Vulkan.
 
 use std::time::Duration;
 
@@ -17,7 +15,6 @@ use crate::{
     nested_vk::VulkanNested,
 };
 
-/// Starts the nested backend in an SDL3 host window, preferring Vulkan.
 pub fn init_nested(
     event_loop: &mut EventLoop<'static, Kitwm>,
     state: &mut Kitwm,
@@ -46,8 +43,6 @@ pub fn init_nested(
     }
 }
 
-/// SDL3-owned host window: no EGL surface is created; presentation goes
-/// through the Vulkan swapchain on the SDL3 window's raw surface.
 fn init_vulkan(
     event_loop: &mut EventLoop<'static, Kitwm>,
     state: &mut Kitwm,
@@ -61,9 +56,6 @@ fn init_vulkan(
     state.maximize_capture_available = true;
     state.fade_capture_available = true;
 
-    // Redraw pacing: wake the loop whenever state becomes dirty and request a
-    // redraw on the SDL3 host. State changes outside input handling ping this
-    // source to re-arm rendering on a static desktop.
     let (redraw_ping, ping_source) = smithay::reexports::calloop::ping::make_ping()?;
     state.redraw_ping = Some(redraw_ping);
     let ping_window = window.clone();
@@ -83,8 +75,6 @@ fn init_vulkan(
     let output = make_output(state, mode, Transform::Normal, "sdl3", "SDL3");
     let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
-    // Register the dmabuf global before XWayland starts so its DRI3 path sees
-    // linux-dmabuf at startup.
     vulkan.ensure_dmabuf_global(state);
 
     event_loop
@@ -141,7 +131,6 @@ fn init_vulkan(
             NativeWindowEvent::Focus => {}
         })?;
 
-    // Fast periodic wake for SDL3 event polling and paced layer callbacks.
     {
         use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
         let timer = Timer::from_duration(Duration::from_millis(4));

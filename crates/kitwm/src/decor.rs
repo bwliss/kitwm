@@ -1,10 +1,4 @@
 //! Window borders, shadows and rounded-corner masks.
-//!
-//! Borders and shadows are cached shared-memory textures. A window only
-//! rebuilds them when its geometry or effective decoration changes, so moving
-//! and animating windows stays cheap. The rounded mask is generated with the
-//! same signed-distance math as the GPU shaders and is used by tests and by the
-//! content clip.
 
 use glint::ShadowMask;
 use glint::style::{CornerRadius, ShadowStyle};
@@ -20,67 +14,63 @@ use smithay::utils::{Buffer, Logical, Point, Rectangle, Size, Transform};
 use crate::settings::{Settings, WindowStyle};
 use crate::view::ClientEntry;
 
-/// A cached decoration texture positioned relative to the window content.
 #[derive(Clone, Debug)]
 pub struct Decoration {
-    /// Shared-memory texture.
+
     pub buffer: MemoryRenderBuffer,
-    /// Texture size in pixels.
+
     pub size: Size<i32, Buffer>,
-    /// Offset from the content rectangle's top-left.
+
     pub offset: Point<i32, smithay::utils::Logical>,
-    /// Content size the texture was built for. Draw sites stretch the
-    /// cached texture by the content-size delta while a rebuild is
-    /// deferred (interactive resize), keeping it attached to the window.
+
     pub built_content: Size<i32, smithay::utils::Logical>,
 }
 
-/// Effective decoration values after base, maximized and event overrides.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Effective {
-    /// Corner radius in pixels.
+
     pub radius: i32,
-    /// Whether a border is drawn.
+
     pub border_enabled: bool,
-    /// Border width in pixels.
+
     pub border_width: i32,
-    /// Focused border colour and opacity.
+
     pub border_color: [f32; 3],
-    /// Focused border opacity.
+
     pub border_opacity: f32,
-    /// Unfocused border colour and opacity.
+
     pub border_color_unfocused: [f32; 3],
-    /// Unfocused border opacity.
+
     pub border_opacity_unfocused: f32,
-    /// Focused border gradient stops.
+
     pub border_gradient: Vec<[f32; 3]>,
-    /// Unfocused border gradient stops.
+
     pub border_gradient_unfocused: Vec<[f32; 3]>,
-    /// Gradient angle in degrees.
+
     pub border_angle: f32,
-    /// Whether the border surrounds the titlebar too.
+
     pub border_include_titlebar: bool,
-    /// Whether a shadow is drawn.
+
     pub shadow_enabled: bool,
-    /// Shadow blur in pixels.
+
     pub shadow_blur: f32,
-    /// Shadow horizontal offset.
+
     pub shadow_offset_x: f32,
-    /// Shadow vertical offset.
+
     pub shadow_offset_y: f32,
-    /// Shadow colour.
+
     pub shadow_color: [f32; 3],
-    /// Shadow opacity.
+
     pub shadow_opacity: f32,
-    /// Window opacity multiplier.
+
     pub opacity: f32,
-    /// Game mode resolved from style layers or the runtime toggle.
+
     pub game_mode: bool,
 }
 
 impl Effective {
     fn key(&self, width: i32, height: i32, focused: bool, resolved: &WindowStyle) -> u64 {
-        // FNV-1a over the values that affect the generated pixels.
+
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         let mut byte = |value: u8| {
             hash ^= u64::from(value);
@@ -136,7 +126,6 @@ impl Effective {
     }
 }
 
-/// Resolves the decoration values for one client.
 #[must_use]
 pub fn effective(settings: &Settings, client: &ClientEntry, _focused: bool) -> Effective {
     let appearance = &settings.appearance;
@@ -256,13 +245,13 @@ pub fn effective(settings: &Settings, client: &ClientEntry, _focused: bool) -> E
     let game_mode = client.game_mode || resolved.game_mode.unwrap_or(false);
     effective.game_mode = game_mode;
     if game_mode {
-        // Game mode strips all eyecandy for this window only.
+
         effective.radius = 0;
         effective.border_enabled = false;
         effective.shadow_enabled = false;
     }
     if client.fullscreen || client.fake_fullscreen {
-        // Fullscreen is edge-to-edge: no border, shadow or corner cut-out.
+
         effective.radius = 0;
         effective.border_enabled = false;
         effective.shadow_enabled = false;
@@ -270,20 +259,11 @@ pub fn effective(settings: &Settings, client: &ClientEntry, _focused: bool) -> E
     effective
 }
 
-/// Game-mode resolution shared rule: the last layer that sets the
-/// flag wins, and the runtime toggle ORs on top of it (matching
-/// `effective`, which ORs `client.game_mode` with the merged style).
-/// The previous `effective_light` let an explicit `Some(false)` in
-/// any layer clear the runtime toggle, so the content clip could
-/// keep a corner radius while `effective` stripped border/shadow
-/// (or vice versa) for the same window.
 fn resolve_game_mode(runtime: bool, layers: &[Option<bool>]) -> bool {
     let resolved = layers.iter().rev().find_map(|g| *g).unwrap_or(false);
     runtime || resolved
 }
 
-/// Lightweight (radius, opacity, game_mode) resolution for per-frame
-/// draw paths: same merge order as `effective`, no style/gradient clones.
 pub fn effective_light(settings: &Settings, client: &ClientEntry) -> (i32, f32, bool) {
     let appearance = &settings.appearance;
     let mut radius = appearance.border_radius;
@@ -345,11 +325,7 @@ fn build_border_pixels(
     if !border_width.is_finite() || border_width <= 0.0 {
         return pixels;
     }
-    // Degenerate sizes have no hole: the inner rect vanishes and the
-    // ring saturates into a solid fill (which, stretched to a grown
-    // window from the hysteresis cache, covers the whole client).
-    // Clamp the width so a >=3px hole always survives; sizes too
-    // small for that get no border at all.
+
     let min_dim = wf.min(hf);
     if min_dim <= 3.0 {
         return pixels;
@@ -385,20 +361,15 @@ fn build_border_pixels(
     } else {
         [0.0; 4]
     };
-    // Gradient direction/extent hoisted out of the pixel loop (the old
-    // conversion recomputed sin/cos per ink pixel via `gradient_color`).
+
     let grad_dir = gradient_direction(wf, hf, angle, gradient.len());
-    // (Sampling/coverage are `#[inline(always)]` fns below: closures
-    // are not inlined in unoptimised builds.)
+
     let spans_ok = outer_r.iter().all(|v| v.is_finite())
         && (!has_inner || inner_r.iter().all(|v| v.is_finite()));
     let stride = width as usize * 4;
     for py in 0..height {
         let cy = py as f32 + 0.5;
-        // Pixel segments to evaluate this row: outer soft span minus
-        // the inner hole (soft(inner) == 1 there ⇒ coverage 0). Hole
-        // boundary pixels stay in the segments, so span rounding
-        // errors degrade to exact per-pixel coverage, never holes.
+
         let segments: [(i32, i32); 2];
         if spans_ok {
             match rounded_offset_row_span(cy, wf, hf, outer_r, 0.75) {
@@ -456,10 +427,6 @@ fn build_border_pixels(
     pixels
 }
 
-/// One rectangle of the shadow interior hole, in scaled (half-res
-/// when applicable) pixels with the origin at the silhouette's
-/// top-left. Canvas pixel `(mx, my)` sits at `(mx + mask_off_x,
-/// my + mask_off_y)` in this frame, and its centre is at `+0.5`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ShadowHole {
     x: f32,
@@ -478,31 +445,18 @@ impl ShadowHole {
             .max(self.radii.bottom_left)
     }
 
-    /// Deep inside: inset by the largest corner radius on every
-    /// side, so coverage is exactly 1 regardless of per-corner radii.
     fn deep_inside(&self, u: f32, v: f32) -> bool {
         let r = self.max_radius();
         let (lx, ly) = (u - self.x, v - self.y);
         lx > r && ly > r && lx < self.w - r && ly < self.h - r
     }
 
-    /// More than the 1px coverage filter outside this rectangle.
     fn far_outside(&self, u: f32, v: f32) -> bool {
         let (lx, ly) = (u - self.x, v - self.y);
         lx < -1.0 || ly < -1.0 || lx > self.w + 1.0 || ly > self.h + 1.0
     }
 }
 
-/// Builds the interior hole rectangles (relative to the silhouette
-/// top-left) matching the drawn footprint: the attached titlebar
-/// rect (when present) unioned with the *visible* content rect
-/// (frame content inset by the client's shadow margins, exactly
-/// the rect the scene content clip uses). A single hole rect over
-/// the whole frame left a rim at the visible edge of CSD windows
-/// (compositor shadow jumped from subtracted to full blurred
-/// strength across the transparent margin ring, where the client's
-/// own shadow had already faded out) and at the bar/content
-/// junction whenever the bar bottom radius notched the footprint.
 #[allow(clippy::too_many_arguments)]
 fn shadow_hole_rects(
     sil: Rectangle<i32, Logical>,
@@ -537,9 +491,6 @@ fn shadow_hole_rects(
     holes
 }
 
-/// Fraction of the shadow to keep at silhouette-frame point
-/// `(u, v)`: 0 deep inside the footprint, 1 far outside it, and a
-/// 1px-AA ramp on the footprint edge (`1 - max coverage`).
 fn shadow_hole_keep(u: f32, v: f32, holes: &[ShadowHole]) -> f32 {
     if holes.iter().any(|h| h.deep_inside(u, v)) {
         return 0.0;
@@ -556,28 +507,20 @@ fn shadow_hole_keep(u: f32, v: f32, holes: &[ShadowHole]) -> f32 {
     1.0 - coverage.clamp(0.0, 1.0)
 }
 
-/// Client shadow/surface margins (e.g. Electron ~28px), mirroring
-/// scene's `visible_margins`: how much of the frame content rect is
-/// transparent margin around the visible surface.
 fn visible_margins(
     window: &smithay::desktop::Window,
     content: Size<i32, Logical>,
 ) -> (i32, i32, i32, i32) {
     let g = window.geometry();
-    // Kit's frame content rect is the xdg geometry (visible) rect,
-    // and the buffer is placed so the geometry lands exactly on it
-    // (window_inset). No margin inset applies: insetting the clip
-    // by the geometry location cropped into the visible content
-    // (content shifted bottom-right behind a frost strip).
+
     if content.w == g.size.w && content.h == g.size.h {
         return (0, 0, 0, 0);
     }
-    // An origin-anchored geometry is the visible rect; a larger frame is a
-    // stretched lagging buffer (e.g. client-side scale mismatch), not margin.
+
     if g.loc.x == 0 && g.loc.y == 0 {
         return (0, 0, 0, 0);
     }
-    // Legacy buffer-coordinate frame: derive the margins.
+
     let ml = (-g.loc.x).clamp(0, 256);
     let mt = (-g.loc.y).clamp(0, 256);
     let mr = (content.w - g.size.w - ml).clamp(0, 256);
@@ -585,10 +528,6 @@ fn visible_margins(
     (ml, mt, mr, mb)
 }
 
-/// Frame content inset by the margins above. Falls back to the
-/// full content rect when the margins would eat the whole surface
-/// (hostile geometry), matching the scene clip's `.max(1)` sizes
-/// without producing a degenerate hole.
 fn visible_content_rect(
     content: Rectangle<i32, Logical>,
     margins: (i32, i32, i32, i32),
@@ -603,22 +542,12 @@ fn visible_content_rect(
     )
 }
 
-/// Half-res shadow canvas dims. Ceil (not truncation like the old
-/// `size / scale`): an odd sil size truncated the blurred rect by
-/// one logical pixel on the right/bottom edges only.
 fn shadow_canvas_dims(w: i32, h: i32, scale: i32) -> (u32, u32) {
     let scale = scale.max(1);
     let ceil_div = |v: i32| ((v.max(0) + scale - 1) / scale).max(1) as u32;
     (ceil_div(w), ceil_div(h))
 }
 
-
-/// GPU shadow parameters resolved without rasterizing: when this
-/// returns `Some`, the shadow is drawn by the vendored renderer's
-/// analytic shadow shader (`draw_shadow_direct`) instead of the CPU
-/// `ShadowMask` texture. Eligibility is exactness-driven: client
-/// margins must be zero (the shader hole is a single rect; the CPU
-/// path subtracts bar ∪ visible-content exactly).
 #[derive(Clone, Debug)]
 pub struct GpuShadowSpec {
     #[allow(dead_code)]
@@ -664,7 +593,7 @@ pub fn gpu_shadow_spec(
             opacity = appearance.maximized.shadow_opacity;
         }
     }
-    // Style layers in `effective` merge order.
+
     let mut layers: Vec<&WindowStyle> = vec![&client.style];
     if client.maximized {
         layers.push(&client.maximized_style);
@@ -707,9 +636,7 @@ pub fn gpu_shadow_spec(
     let attached = client.titlebar_visible
         && frame.bar.is_some()
         && settings.titlebar.attached;
-    // Visible silhouette: client margins are CSD shadow padding, not
-    // part of the window; deflate them so the GPU shadow hugs the
-    // window instead of the old CPU texture's padded rect.
+
     let (ml, mt, mr, mb) = margins;
     let bar_bottom = settings.titlebar.position.is_bottom();
     let sil = if attached {
@@ -766,14 +693,6 @@ pub fn gpu_shadow_spec(
     })
 }
 
-/// GPU border parameters: when `Some`, the border is drawn by the
-/// vendored gradient/rounding shader (`draw_border_direct`) instead
-/// of the CPU-rasterized ring texture. Multi-stop gradients (>2)
-/// stay on the CPU path (the shader interpolates two stops).
-/// GPU shadow spec for an arbitrary silhouette (genie flights and
-/// closing ghosts), where the client's live frame may be absent. The
-/// appearance section plus the client's resolved style supply the
-/// values; no frame geometry is read.
 #[must_use]
 pub fn gpu_shadow_spec_rect(
     settings: &Settings,
@@ -804,7 +723,7 @@ pub fn gpu_shadow_spec_rect(
 #[derive(Clone, Debug)]
 pub struct GpuBorderSpec {
     pub include_titlebar: bool,
-    /// Corner radii of the border rect `[TL,TR,BR,BL]`, logical px.
+
     pub radii: [f32; 4],
     pub width: f32,
     pub color_from: [f32; 3],
@@ -823,11 +742,6 @@ pub fn gpu_border_spec(
     gpu_border_spec_rect(settings, client, focused, frame.bar.is_some())
 }
 
-/// GPU border spec for a frame-free bake (genie flights, closing
-/// ghosts), where the client's live frame may be absent (e.g.
-/// minimized clients have `frame == None`). `bar_present` replaces
-/// the live-frame bar check: pass whether the bake draws a titlebar.
-/// Everything else mirrors [`gpu_border_spec`].
 #[must_use]
 pub fn gpu_border_spec_rect(
     settings: &Settings,
@@ -928,10 +842,7 @@ pub fn gpu_border_spec_rect(
     };
     let titlebar_visible = client.titlebar_visible && bar_present;
     let r = radius.max(0) as f32;
-    // Border rect follows the silhouette it wraps: with an attached
-    // bar its top corners are the bar's bottom (junction) radius,
-    // not the window radius — otherwise the ring bulges past the
-    // bar sides as a light square halo at the junction.
+
     let attached = titlebar_visible && settings.titlebar.attached;
     let bar_bottom = settings.titlebar.position.is_bottom();
     let radii = if include && titlebar_visible {
@@ -962,7 +873,6 @@ pub fn gpu_border_spec_rect(
     })
 }
 
-/// Rebuilds the shadow texture when necessary and returns it.
 pub fn shadow_for<'a>(
     client: &'a mut ClientEntry,
     settings: &Settings,
@@ -973,8 +883,7 @@ pub fn shadow_for<'a>(
     if content.size.w <= 0 || content.size.h <= 0 {
         return None;
     }
-    // GPU path: the analytic shadow shader draws this window; no
-    // CPU texture needed (scene draws it from the spec).
+
     if gpu_shadow_spec(settings, client, focused).is_some() {
         client.shadow = None;
         return None;
@@ -987,20 +896,14 @@ pub fn shadow_for<'a>(
     let attached_bar = client.titlebar_visible
         && frame.bar.is_some()
         && settings.titlebar.attached;
-    // One silhouette for the whole window: with an attached bar the
-    // shadow covers bar + content (outer rect), not just the content
-    // below the bar — content-only masks missed the titlebar strip
-    // and protruded past the sides as a separate blob.
+
     let sil = if attached_bar { frame.outer() } else { content };
     let top_radius = if attached_bar {
         settings.titlebar_effective_radii().0
     } else {
         effective.radius.max(0) as f32
     };
-    // The hole footprint depends on the client margins and the
-    // titlebar bottom radius, neither of which the style key
-    // covers — fold them in so a margin/bottom-radius change
-    // rebuilds instead of reusing a stale hole.
+
     let margins = visible_margins(&client.window, content.size);
     let hole_mix = |mut k: u64| {
         k = k.wrapping_mul(0x0000_0100_0000_01b3);
@@ -1018,9 +921,7 @@ pub fn shadow_for<'a>(
     if client.shadow_key == Some(key) {
         return client.shadow.as_ref();
     }
-    // Resize-drag hysteresis: while the size keeps changing, rebuild at
-    // most every ~120ms and stretch the cached shadow in between. The
-    // settled size always rebuilds (stable = same size seen twice).
+
     let mut style_key = effective.key(0, 0, focused, &client.style) ^ 0x51ed_2701;
     style_key ^= (settings.titlebar.radius.max(0) as u64) << 8;
     style_key ^= u64::from(attached_bar) << 1;
@@ -1047,8 +948,7 @@ pub fn shadow_for<'a>(
         return client.shadow.as_ref();
     }
     tracing::debug!(size = ?seen_size, frozen = client.decoration_frozen, "shadow rebuild");
-    // alpha stays 1.0: ShadowMask pre-multiplies by color[3] and the
-    // LUT below applies opacity too — squared strength, crushed gradient
+
     let style = ShadowStyle {
         sigma: effective.shadow_blur,
         offset_x: effective.shadow_offset_x,
@@ -1060,8 +960,7 @@ pub fn shadow_for<'a>(
             1.0,
         ],
     };
-    // Shadows are low-frequency; generating at half resolution keeps resize
-    // interactive while remaining visually indistinguishable after filtering.
+
     let scale = if sil.size.w * sil.size.h > 640 * 480 {
         2
     } else {
@@ -1090,27 +989,13 @@ pub fn shadow_for<'a>(
     };
     let shadow = ShadowMask::rounded_rect(width, height, shadow_radii, style).ok()?;
     let mask = shadow.mask();
-    // One premultiplication per distinct alpha byte (256 max) instead of
-    // per pixel over the whole padded shadow canvas.
+
     let mut lut = [[0u8; 4]; 256];
     for (byte, out) in lut.iter_mut().enumerate() {
         let opacity = byte as f32 / 255.0;
         *out = premultiplied(effective.shadow_color, opacity * effective.shadow_opacity);
     }
-    // Subtract the window footprint: the mask interior is solid,
-    // which leaks through translucent titlebars, client shadow
-    // margins and rounded-corner cutouts as an interior dark ring.
-    // Exterior alpha (outside the hole) is unchanged.
-    //
-    // Root cause of the attached-bar junction artifact: hole
-    // coordinates were taken relative to the *content* rect
-    // (`hole.loc - content.loc`) while canvas pixels are relative
-    // to the *silhouette* rect, shifting the hole up by the bar
-    // height for attached windows — shadow erased above the top
-    // edge and leaked unsubtracted through the bottom strip and
-    // bottom corners. Holes are now built relative to `sil` and
-    // match the drawn footprint (attached bar union visible
-    // content), with per-rect radii matching the scene clips.
+
     let holes = {
         let frame = client.frame.as_ref().expect("frame checked above");
         let (bar_top_radius, bottom_radius) = settings.titlebar_effective_radii();
@@ -1217,7 +1102,6 @@ pub fn shadow_for<'a>(
     client.shadow.as_ref()
 }
 
-/// Rebuilds the border texture when necessary and returns it.
 pub fn border_for<'a>(
     client: &'a mut ClientEntry,
     settings: &Settings,
@@ -1315,11 +1199,7 @@ pub fn border_for<'a>(
         &effective.border_gradient_unfocused
     };
     tracing::debug!(size = ?seen_size, frozen = client.decoration_frozen, "border rebuild");
-    // Band-limited raster: only pixels within the 1.5px soft filter of
-    // the ring are evaluated (centre-sampled signed-distance coverage,
-    // the same smoothstep `Mask::border` integrates over 4×4 taps);
-    // the interior is a single zero-fill. This replaces a full-surface
-    // `Mask::border` + per-pixel conversion on every resize frame.
+
     let pixels = build_border_pixels(
         outer.size.w,
         outer.size.h,
@@ -1349,12 +1229,8 @@ pub fn border_for<'a>(
     client.border.as_ref()
 }
 
-/// Samples a multi-stop linear gradient at a pixel.
-///
-/// The angle follows Hyprland's convention: 0 degrees runs left-to-right and
-/// 90 degrees runs bottom-to-top. Stops are evenly distributed.
 #[must_use]
-#[allow(dead_code)] // Kept for callers that need a single sampled gradient color.
+#[allow(dead_code)]
 pub fn gradient_color(
     x: f32,
     y: f32,
@@ -1369,8 +1245,7 @@ pub fn gradient_color(
     if colors.len() == 1 || width <= 0.0 || height <= 0.0 {
         return colors[0];
     }
-    // Shared sampler; the guards above preserve this function's
-    // empty/singleton contract on top of it.
+
     let dir = gradient_direction(width, height, angle, colors.len());
     gradient_sample(x, y, width, height, dir, colors, colors[0])
 }
@@ -1421,10 +1296,7 @@ mod tests {
 
     #[test]
     fn game_mode_runtime_toggle_or_s_stays_on() {
-        // `effective`: runtime || last-layer. The old
-        // `effective_light` let a layer `Some(false)` clear the
-        // runtime toggle, diverging the clip radius from the
-        // border/shadow strip decision.
+
         assert!(resolve_game_mode(true, &[Some(false)]));
         assert!(resolve_game_mode(true, &[None]));
         assert!(resolve_game_mode(false, &[Some(true)]));
@@ -1440,9 +1312,7 @@ mod tests {
 
     #[test]
     fn shadow_holes_match_visible_footprint_and_sil_frame() {
-        // Attached bar (38px) over CSD content with 28px margins on
-        // every side. Silhouette = outer (0,0,400,310); bar =
-        // (0,0,400,38); visible content = (28,66,344,216).
+
         let sil = rect(100, 200, 400, 310);
         let bar = rect(100, 200, 400, 38);
         let visible = rect(128, 266, 344, 216);
@@ -1465,33 +1335,26 @@ mod tests {
             1.0,
         );
         assert_eq!(holes.len(), 2);
-        // Relative to the silhouette top-left, NOT the content
-        // rect: the old content-relative origin shifted the hole
-        // up by the bar height.
+
         assert_eq!((holes[0].x, holes[0].y), (0.0, 0.0));
         assert_eq!((holes[1].x, holes[1].y), (28.0, 66.0));
-        // Above the top edge the shadow must survive (keep ~1);
-        // the shifted hole erased it in a bar-height band.
+
         assert!((shadow_hole_keep(200.0, -2.0, &holes) - 1.0).abs() < 0.01);
-        // Bar interior and visible-content interior are subtracted.
+
         assert_eq!(shadow_hole_keep(200.0, 19.0, &holes), 0.0);
         assert_eq!(shadow_hole_keep(200.0, 150.0, &holes), 0.0);
-        // Inside the visible rect near the bottom edge (old hole
-        // leaked this strip because the hole ended bar_h early).
+
         assert_eq!(shadow_hole_keep(200.0, 280.0, &holes), 0.0);
-        // Transparent margin ring beside/below the visible surface
-        // is OUTSIDE the footprint: compositor shadow continues
-        // under it instead of ending at the frame edge.
+
         assert_eq!(shadow_hole_keep(5.0, 150.0, &holes), 1.0);
         assert_eq!(shadow_hole_keep(200.0, 295.0, &holes), 1.0);
-        // Top-left corner cutout (outside the bar arc) keeps shadow.
+
         assert_eq!(shadow_hole_keep(0.0, 0.0, &holes), 1.0);
     }
 
     #[test]
     fn shadow_holes_half_scale_and_detached() {
-        // Half-res: logical offsets halve; a detached bar adds no
-        // hole (its shadow lives in the bar texture).
+
         let sil = rect(0, 0, 400, 300);
         let visible = rect(0, 0, 400, 300);
         let holes = shadow_hole_rects(
@@ -1519,11 +1382,7 @@ mod tests {
 
     #[test]
     fn shadow_expansion_covers_blur_support_at_half_res() {
-        // Artifact (6): the canvas expansion must reach at least
-        // the blur kernel support or the shadow clips hard at the
-        // canvas edge. Glint sizes the padding from the box
-        // support (`3 * box_radius(sigma) + 2`); verify at the
-        // half-res scale decor actually builds, odd sizes included.
+
         for &(w, h, sigma, ox, oy) in &[
             (801, 601, 16.0f32, 0.0f32, 4.0f32),
             (1024, 768, 24.0, 0.0, 6.0),
@@ -1564,10 +1423,7 @@ mod tests {
 
     #[test]
     fn border_ring_is_symmetric_and_gradient_monotonic() {
-        // Square window, uniform radius: top and left edge profiles
-        // are the same SDF, so centre-sampled alphas must match
-        // exactly (a per-side rounding difference would show as a
-        // 1px thin/thick side).
+
         let pixels = build_border_pixels(
             100,
             100,
@@ -1583,9 +1439,7 @@ mod tests {
             assert_eq!(alpha(i, 0), alpha(0, i), "top/left profile at {i}");
             assert_eq!(alpha(i, 99), alpha(99, i), "bottom/right at {i}");
         }
-        // Fractional logical width (as reached when a scaled
-        // texture lands on a fractional output grid): left/right
-        // profiles stay mirror-identical on odd widths.
+
         let pixels = build_border_pixels(
             101,
             81,
@@ -1600,9 +1454,7 @@ mod tests {
         for y in 5..76 {
             assert_eq!(a2(0, y), a2(100, y), "left/right at y={y}");
         }
-        // Gradient (angle 0, red->blue) is monotonic along the top
-        // edge and continuous through the corner: no seam between
-        // the top run and the side run at the arc.
+
         let gradient = vec![[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
         let pixels = build_border_pixels(
             100,
@@ -1622,10 +1474,7 @@ mod tests {
             assert!(r <= prev_r, "top-edge R not monotonic at x={x}: {p:?}");
             prev_r = r;
         }
-        // The fully-covered diagonal corner pixel (3,3) (see the
-        // hollow-ring test in bench_tests) sits between the left
-        // stop and the first straight-top pixel: the linear field
-        // has no step where the top run meets the arc.
+
         assert!(px(3, 3)[0] >= px(12, 0)[0]);
     }
 }
@@ -1638,9 +1487,7 @@ mod bench_tests {
     #[test]
     #[ignore = "timing bench: cargo test -p kitwm bench_ -- --ignored --nocapture"]
     fn bench_border_raster_1700x1000() {
-        // Baseline (pre-optimisation, `Mask::border` + per-pixel
-        // conversion loop): 867 ms. This bench now times the
-        // band-limited replacement end-to-end (same geometry/gradient).
+
         let gradient = vec![[0.286, 0.278, 0.243], [0.5, 0.45, 0.4]];
         let n = 10;
         let start = Instant::now();
@@ -1681,8 +1528,7 @@ mod bench_tests {
         assert!(alpha(99, 40) > 150, "right edge {}", alpha(99, 40));
         assert!(alpha(50, 0) > 150, "top edge {}", alpha(50, 0));
         assert!(alpha(50, 79) > 150, "bottom edge {}", alpha(50, 79));
-        // Arc pixel (2,2) sits on the soft ramp; (3,3) is fully inside
-        // the ring along the diagonal (2px border × √2 reach).
+
         let corner = alpha(2, 2);
         assert!(corner > 0 && corner < 255, "corner AA {corner}");
         assert_eq!(alpha(3, 3), 255, "diagonal ring pixel");
@@ -1691,11 +1537,7 @@ mod bench_tests {
 
     #[test]
     fn border_raster_is_hollow_at_every_size() {
-        // The centre must stay transparent for every built size,
-        // including degenerate ones (min_dim <= 2*border_width) where
-        // the inner hole vanishes: those fall back to no border.
-        // A solid degenerate raster stretched to a grown window is
-        // the whole-window-cover bug.
+
         for &(w, h) in &[
             (1, 1),
             (2, 2),

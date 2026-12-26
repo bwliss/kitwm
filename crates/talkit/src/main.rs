@@ -1,8 +1,4 @@
-//! `talkit` — send one IPC request to Kit and print the JSON response.
-//!
-//! The remaining arguments are joined with spaces, a newline is appended, and
-//! the response is printed verbatim. `MANGO_INSTANCE_SIGNATURE` is accepted as
-//! a fallback so the old `mmsg` scripts can talk to a nested Kit during tests.
+//! `talkit` — send one IPC request to Kit and print the JSON.
 
 use std::io::Write;
 use std::os::unix::net::UnixStream;
