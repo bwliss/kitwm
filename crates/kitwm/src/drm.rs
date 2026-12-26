@@ -488,7 +488,7 @@ fn try_gbm_present(
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     Err(err) => {
-                        eprintln!("kitwm: GBM probe render failed: {err:?}");
+                        atomical::log_warn_ii!("kitwm: GBM probe render failed: {err:?}");
                         return None;
                     }
                 }
@@ -516,7 +516,7 @@ fn try_gbm_present(
                 - i32::from(pixels[0].min(pixels[1]).min(pixels[2])))
                 <= 32;
         if !ok {
-            eprintln!("kitwm: GBM probe pixel mismatch {pixels:?}; using readback present");
+            atomical::log_warn_ii!("kitwm: GBM probe pixel mismatch {pixels:?}; using readback present");
             return None;
         }
         Some(GbmPresent {
@@ -528,12 +528,11 @@ fn try_gbm_present(
     };
     match probe(renderer) {
         Some(gbm) => {
-            eprintln!("kitwm: GBM zero-copy present active");
-            tracing::info!("GBM zero-copy present active");
+            atomical::log_prod!("kitwm: GBM zero-copy present active");
             Some(gbm)
         }
         None => {
-            eprintln!("kitwm: GBM zero-copy present unavailable; using readback present");
+            atomical::log_warn_ii!("kitwm: GBM zero-copy present unavailable; using readback present");
             None
         }
     }
@@ -1069,14 +1068,21 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
     state.ensure_dmabuf_global(&mut renderer);
     state.start_xwayland(event_loop);
     loop {
+        state.poll_shm_commands();
         state.flush_window_sizes(false);
         crate::keybinds_sync::poll_media_repeat(state);
-        // Wake immediately on input/Wayland/IPC via epoll; sleep longer when
-        // idle so we do not spin at 125 Hz on a static desktop.
-        let dispatch_timeout = if state.frame_needed() || crate::keybinds_sync::media_repeat_active() {
-            Duration::from_millis(8)
+        // Wake immediately on input/Wayland/IPC via epoll and keep idle wait
+        // short so lock-free SHM commands from Bwliss-Shell land in < 8 ms.
+        let shm_pending = state
+            .control_channel
+            .as_ref()
+            .is_some_and(|ch| ch.has_pending());
+        let dispatch_timeout = if shm_pending {
+            Duration::ZERO
+        } else if state.frame_needed() || crate::keybinds_sync::media_repeat_active() {
+            Duration::from_millis(4)
         } else {
-            Duration::from_millis(32)
+            Duration::from_millis(8)
         };
         event_loop
             .dispatch(Some(dispatch_timeout), state)
@@ -1088,16 +1094,14 @@ fn inner(event_loop: &mut EventLoop<'static, Kitwm>, state: &mut Kitwm) -> anyho
             // Hard-exit watchdog so a stalled driver/libseat/Vulkan/PAM drop
             // or blocking atexit handler during logout can never leave the VT
             // stuck under SDDM.
-            let _ = std::thread::Builder::new()
-                .name("kit-exit-guard".to_owned())
-                .spawn(|| {
-                    std::thread::sleep(Duration::from_millis(600));
-                    // Safety: intentional immediate process termination on logout
-                    // timeout; bypasses potentially blocking Vulkan/driver atexit.
-                    unsafe {
-                        libc::_exit(0);
-                    }
-                });
+            let _ = atomical::spawn_named("kit-exit-guard", || {
+                std::thread::sleep(Duration::from_millis(600));
+                // Safety: intentional immediate process termination on logout
+                // timeout; bypasses potentially blocking Vulkan/driver atexit.
+                unsafe {
+                    libc::_exit(0);
+                }
+            });
             let active_at_exit = session_active.load(std::sync::atomic::Ordering::SeqCst);
             if flip_pending && active_at_exit {
                 let _ = wait_flip_timeout(&card, Duration::from_millis(40));

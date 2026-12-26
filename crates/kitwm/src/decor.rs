@@ -711,16 +711,28 @@ pub fn gpu_shadow_spec(
     // part of the window; deflate them so the GPU shadow hugs the
     // window instead of the old CPU texture's padded rect.
     let (ml, mt, mr, mb) = margins;
+    let bar_bottom = settings.titlebar.position.is_bottom();
     let sil = if attached {
         let outer = frame.outer();
-        Rectangle::new(
-            (outer.loc.x + ml, outer.loc.y).into(),
-            (
-                (outer.size.w - ml - mr).max(1),
-                (outer.size.h - mb).max(1),
+        if bar_bottom {
+            Rectangle::new(
+                (outer.loc.x + ml, outer.loc.y + mt).into(),
+                (
+                    (outer.size.w - ml - mr).max(1),
+                    (outer.size.h - mt).max(1),
+                )
+                    .into(),
             )
-                .into(),
-        )
+        } else {
+            Rectangle::new(
+                (outer.loc.x + ml, outer.loc.y).into(),
+                (
+                    (outer.size.w - ml - mr).max(1),
+                    (outer.size.h - mb).max(1),
+                )
+                    .into(),
+            )
+        }
     } else {
         Rectangle::new(
             (frame.content.loc.x + ml, frame.content.loc.y + mt).into(),
@@ -734,7 +746,11 @@ pub fn gpu_shadow_spec(
     let r = radius.max(0) as f32;
     let radii = if attached {
         let t = settings.titlebar_effective_radii().0;
-        [t, t, r, r]
+        if bar_bottom {
+            [r, r, t, t]
+        } else {
+            [t, t, r, r]
+        }
     } else {
         [r, r, r, r]
     };
@@ -917,12 +933,21 @@ pub fn gpu_border_spec_rect(
     // not the window radius — otherwise the ring bulges past the
     // bar sides as a light square halo at the junction.
     let attached = titlebar_visible && settings.titlebar.attached;
+    let bar_bottom = settings.titlebar.position.is_bottom();
     let radii = if include && titlebar_visible {
         let t = settings.titlebar_effective_radii().0;
-        [t, t, r, r]
+        if bar_bottom {
+            [r, r, t, t]
+        } else {
+            [t, t, r, r]
+        }
     } else if attached {
         let b = settings.titlebar_effective_radii().1;
-        [b, b, r, r]
+        if bar_bottom {
+            [r, r, b, b]
+        } else {
+            [b, b, r, r]
+        }
     } else {
         [r, r, r, r]
     };
@@ -988,6 +1013,7 @@ pub fn shadow_for<'a>(
     let mut key = effective.key(sil.size.w, sil.size.h, focused, &client.style) ^ 0x51ed_2701;
     key ^= (settings.titlebar.radius.max(0) as u64) << 8;
     key ^= u64::from(attached_bar) << 1;
+    key ^= u64::from(settings.titlebar.position.is_bottom()) << 2;
     key = hole_mix(key);
     if client.shadow_key == Some(key) {
         return client.shadow.as_ref();
@@ -998,6 +1024,7 @@ pub fn shadow_for<'a>(
     let mut style_key = effective.key(0, 0, focused, &client.style) ^ 0x51ed_2701;
     style_key ^= (settings.titlebar.radius.max(0) as u64) << 8;
     style_key ^= u64::from(attached_bar) << 1;
+    style_key ^= u64::from(settings.titlebar.position.is_bottom()) << 2;
     style_key = hole_mix(style_key);
     let seen_size = (sil.size.w, sil.size.h);
     let stable = client.shadow_seen_size == seen_size;
@@ -1045,18 +1072,23 @@ pub fn shadow_for<'a>(
     style.sigma /= scale as f32;
     style.offset_x /= scale as f32;
     style.offset_y /= scale as f32;
-    let shadow = ShadowMask::rounded_rect(
-        width,
-        height,
+    let bar_bottom = settings.titlebar.position.is_bottom();
+    let shadow_radii = if attached_bar && bar_bottom {
+        CornerRadius {
+            top_left: effective.radius.max(0) as f32 / scale as f32,
+            top_right: effective.radius.max(0) as f32 / scale as f32,
+            bottom_right: top_radius / scale as f32,
+            bottom_left: top_radius / scale as f32,
+        }
+    } else {
         CornerRadius {
             top_left: top_radius / scale as f32,
             top_right: top_radius / scale as f32,
             bottom_right: effective.radius.max(0) as f32 / scale as f32,
             bottom_left: effective.radius.max(0) as f32 / scale as f32,
-        },
-        style,
-    )
-    .ok()?;
+        }
+    };
+    let shadow = ShadowMask::rounded_rect(width, height, shadow_radii, style).ok()?;
     let mask = shadow.mask();
     // One premultiplication per distinct alpha byte (256 max) instead of
     // per pixel over the whole padded shadow canvas.
@@ -1084,20 +1116,37 @@ pub fn shadow_for<'a>(
         let (bar_top_radius, bottom_radius) = settings.titlebar_effective_radii();
         let eff_radius = effective.radius.max(0) as f32;
         let (bar_radii, content_radii) = if attached_bar {
-            (
-                CornerRadius {
-                    top_left: bar_top_radius,
-                    top_right: bar_top_radius,
-                    bottom_right: bottom_radius,
-                    bottom_left: bottom_radius,
-                },
-                CornerRadius {
-                    top_left: bottom_radius,
-                    top_right: bottom_radius,
-                    bottom_right: eff_radius,
-                    bottom_left: eff_radius,
-                },
-            )
+            if bar_bottom {
+                (
+                    CornerRadius {
+                        top_left: bottom_radius,
+                        top_right: bottom_radius,
+                        bottom_right: bar_top_radius,
+                        bottom_left: bar_top_radius,
+                    },
+                    CornerRadius {
+                        top_left: eff_radius,
+                        top_right: eff_radius,
+                        bottom_right: bottom_radius,
+                        bottom_left: bottom_radius,
+                    },
+                )
+            } else {
+                (
+                    CornerRadius {
+                        top_left: bar_top_radius,
+                        top_right: bar_top_radius,
+                        bottom_right: bottom_radius,
+                        bottom_left: bottom_radius,
+                    },
+                    CornerRadius {
+                        top_left: bottom_radius,
+                        top_right: bottom_radius,
+                        bottom_right: eff_radius,
+                        bottom_left: eff_radius,
+                    },
+                )
+            }
         } else {
             (
                 CornerRadius::ZERO,
@@ -1207,27 +1256,43 @@ pub fn border_for<'a>(
     let mut style_key = effective.key(0, 0, focused, &client.style);
     style_key ^= u64::from(effective.border_include_titlebar);
     style_key ^= (titlebar_visible as u64) << 1;
+    style_key ^= u64::from(settings.titlebar.position.is_bottom()) << 2;
     style_key ^= (settings.titlebar.radius.max(0) as u64) << 8;
     style_key ^= (settings.titlebar.bottom_radius.max(0) as u64) << 16;
     let seen_size = (outer.size.w, outer.size.h);
     let (bar_top_radius, bar_bottom_radius) = settings.titlebar_effective_radii();
+    let bar_bottom = settings.titlebar.position.is_bottom();
     let radius = if effective.border_include_titlebar && titlebar_visible {
-        CornerRadius {
-            top_left: bar_top_radius,
-            top_right: bar_top_radius,
-            bottom_right: effective.radius.max(0) as f32,
-            bottom_left: effective.radius.max(0) as f32,
+        if bar_bottom {
+            CornerRadius {
+                top_left: effective.radius.max(0) as f32,
+                top_right: effective.radius.max(0) as f32,
+                bottom_right: bar_top_radius,
+                bottom_left: bar_top_radius,
+            }
+        } else {
+            CornerRadius {
+                top_left: bar_top_radius,
+                top_right: bar_top_radius,
+                bottom_right: effective.radius.max(0) as f32,
+                bottom_left: effective.radius.max(0) as f32,
+            }
         }
     } else if titlebar_visible && settings.titlebar.attached {
-        // Border wraps content only: its top corners sit at the
-        // bar/content junction and must use the junction radius,
-        // not the window radius (which bulged past the bar sides
-        // as a light square halo).
-        CornerRadius {
-            top_left: bar_bottom_radius,
-            top_right: bar_bottom_radius,
-            bottom_right: effective.radius.max(0) as f32,
-            bottom_left: effective.radius.max(0) as f32,
+        if bar_bottom {
+            CornerRadius {
+                top_left: effective.radius.max(0) as f32,
+                top_right: effective.radius.max(0) as f32,
+                bottom_right: bar_bottom_radius,
+                bottom_left: bar_bottom_radius,
+            }
+        } else {
+            CornerRadius {
+                top_left: bar_bottom_radius,
+                top_right: bar_bottom_radius,
+                bottom_right: effective.radius.max(0) as f32,
+                bottom_left: effective.radius.max(0) as f32,
+            }
         }
     } else {
         CornerRadius::uniform(effective.radius.max(0) as f32)

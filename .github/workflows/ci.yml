@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build & test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-26.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: kit
+      - uses: actions/checkout@v7
+        with:
+          repository: bwliss/libatomical
+          token: ${{ secrets.ORG_READ_TOKEN || secrets.RELEASE_TOKEN || github.token }}
+          path: libatomical
+      - uses: actions/checkout@v7
+        with:
+          repository: bwliss/libglint
+          token: ${{ secrets.ORG_READ_TOKEN || secrets.RELEASE_TOKEN || github.token }}
+          path: libglint
+      - uses: actions/checkout@v7
+        with:
+          repository: bwliss/libsystematics
+          token: ${{ secrets.ORG_READ_TOKEN || secrets.RELEASE_TOKEN || github.token }}
+          path: libsystematics
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential pkg-config libwayland-dev wayland-protocols \
+            libxkbcommon-dev libpam0g-dev libgbm-dev libdrm-dev \
+            libinput-dev libseat-dev libudev-dev libsdl3-dev libvulkan-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            kit -> kit/target
+            kit/preload/kit-gtk-nocsd -> kit/preload/kit-gtk-nocsd/target
+      - run: cargo check --manifest-path kit/Cargo.toml --workspace --all-targets
+      - run: cargo test --manifest-path kit/Cargo.toml --workspace
+      - run: cargo test --manifest-path kit/preload/kit-gtk-nocsd/Cargo.toml

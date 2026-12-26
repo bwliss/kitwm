@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Kit's mango-compatible IPC socket"
 
 [dependencies]
+atomical = { path = "../../../libatomical" }
 calloop.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

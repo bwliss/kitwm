@@ -80,7 +80,8 @@ fn preload_allowed() -> bool {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map_or(true, |text| preload_decision(&exe, &text));
         if std::env::var_os("KIT_GTK_NOCSD_DEBUG").is_some() && !allowed {
-            eprintln!("kit-gtk-nocsd: preload disabled for exec {exe:?}");
+            atomical::logging::set_level(atomical::LogLevel::Diag);
+            atomical::log_diag!("kit-gtk-nocsd: preload disabled for exec {exe:?}");
         }
         allowed
     })
@@ -312,13 +313,15 @@ pub extern "C" fn g_object_set_property(
             let dbg = std::env::var_os("KIT_GTK_NOCSD_DEBUG").is_some();
             if name == "titlebar" {
                 if dbg {
-                    eprintln!("kit-gtk-nocsd: dropping titlebar property set");
+                    atomical::logging::set_level(atomical::LogLevel::Diag);
+                    atomical::log_diag!("kit-gtk-nocsd: dropping titlebar property set");
                 }
                 return;
             }
             if name == "decorated" {
                 if dbg {
-                    eprintln!("kit-gtk-nocsd: forcing decorated=false via property");
+                    atomical::logging::set_level(atomical::LogLevel::Diag);
+                    atomical::log_diag!("kit-gtk-nocsd: forcing decorated=false via property");
                 }
                 static SET_DECORATED: OnceLock<Option<SetDecoratedFn>> = OnceLock::new();
                 if let Some(f) = cached(&SET_DECORATED, "gtk_window_set_decorated") {
@@ -387,7 +390,8 @@ fn strip_titlebar(window: *mut GtkWindow) {
         let current = unsafe { get_tb(window) };
         if !current.is_null() {
             if dbg {
-                eprintln!("kit-gtk-nocsd: hiding titlebar at present");
+                atomical::logging::set_level(atomical::LogLevel::Diag);
+                atomical::log_diag!("kit-gtk-nocsd: hiding titlebar at present");
             }
             // Hide, do not detach: detaching frees the app's
             // headerbar widget, and GTK may crash when a later
@@ -458,7 +462,7 @@ fn register_window(window: *mut GtkWindow) {
 
 fn start_watcher() {
     let started = WATCHER_STARTED.get_or_init(|| {
-        std::thread::spawn(watcher_loop);
+        let _ = atomical::spawn_named("kit-gtk-nocsd", watcher_loop);
         true
     });
     let _ = started;
@@ -471,7 +475,8 @@ fn watcher_loop() {
         let now = titlebar_flag_on();
         if now != prev {
             if std::env::var_os("KIT_GTK_NOCSD_DEBUG").is_some() {
-                eprintln!("kit-gtk-nocsd: flag transition -> {now}");
+                atomical::logging::set_level(atomical::LogLevel::Diag);
+                atomical::log_diag!("kit-gtk-nocsd: flag transition -> {now}");
             }
             // Schedule visibility sync on the GTK main thread.
             static IDLE_ADD: OnceLock<
@@ -510,7 +515,8 @@ unsafe extern "C" fn sync_titlebar_visibility(data: *mut c_void) -> i32 {
         None => return 0,
     };
     if std::env::var_os("KIT_GTK_NOCSD_DEBUG").is_some() {
-        eprintln!("kit-gtk-nocsd: sync visibility show={show}");
+        atomical::logging::set_level(atomical::LogLevel::Diag);
+        atomical::log_diag!("kit-gtk-nocsd: sync visibility show={show}");
     }
     let windows: Vec<usize> = tracked()
         .lock()
@@ -519,7 +525,7 @@ unsafe extern "C" fn sync_titlebar_visibility(data: *mut c_void) -> i32 {
     for addr in windows {
         let tb = unsafe { get_tb(addr as *mut GtkWindow) };
         if std::env::var_os("KIT_GTK_NOCSD_DEBUG").is_some() {
-            eprintln!("kit-gtk-nocsd: window {addr:#x} titlebar={tb:p} show={show}");
+            atomical::log_diag!("kit-gtk-nocsd: window {addr:#x} titlebar={tb:p} show={show}");
         }
         if !tb.is_null() {
             unsafe { set_visible(tb, show) };

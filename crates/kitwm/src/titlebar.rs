@@ -185,6 +185,9 @@ pub struct Style {
     pub bottom_outline_color: [f32; 3],
     /// Separator opacity, 0..=1.
     pub bottom_outline_opacity: f32,
+    /// Horizontal edge where the titlebar is attached (`top` or `bottom`).
+    #[serde(default)]
+    pub position: glint::titlebar::TitlebarPosition,
 }
 
 impl Default for Style {
@@ -267,6 +270,7 @@ impl Default for Style {
             bottom_outline_width: 1,
             bottom_outline_color: [1.0, 1.0, 1.0],
             bottom_outline_opacity: 0.16,
+            position: glint::titlebar::TitlebarPosition::Top,
         }
     }
 }
@@ -2172,7 +2176,8 @@ impl Bar {
             } else {
                 0
             },
-            if self.icon.is_some() { 1 } else { 0 },
+            if self.icon.is_some() { 1 } else { 0 }
+                | if style.position.is_bottom() { 2 } else { 0 },
         );
         if self.style_key == key
             && self.title == title
@@ -2262,12 +2267,21 @@ impl Bar {
         let stride = texture_width as usize * 4;
         let mut pixels = vec![0u8; stride * texture_height as usize];
 
-        let radii = [
-            style.radius as f32,
-            style.radius as f32,
-            bottom as f32,
-            bottom as f32,
-        ];
+        let radii = if style.position.is_bottom() {
+            [
+                bottom as f32,
+                bottom as f32,
+                style.radius as f32,
+                style.radius as f32,
+            ]
+        } else {
+            [
+                style.radius as f32,
+                style.radius as f32,
+                bottom as f32,
+                bottom as f32,
+            ]
+        };
         let bar_bounds = (
             shadow_pad,
             shadow_pad,
@@ -2305,8 +2319,11 @@ impl Bar {
             if let Some(rc) = rc {
                 for py in 0..texture_height {
                     let by = py as f32 - shadow_pad as f32 + 0.5;
-                    // Attached: nothing below the bar paints at all.
-                    if style.attached && by > self.height as f32 {
+                    // Attached: nothing on the content side of the bar paints at all.
+                    if style.attached
+                        && ((!style.position.is_bottom() && by > self.height as f32)
+                            || (style.position.is_bottom() && by < 0.0))
+                    {
                         continue;
                     }
                     let Some((olo, ohi)) =
@@ -2440,15 +2457,15 @@ impl Bar {
             let x0 = (shadow_pad + inset) as f32;
             let x1 = (shadow_pad + width - inset) as f32;
             if x1 > x0 {
+                let (y0, y1) = if style.position.is_bottom() {
+                    (shadow_pad, shadow_pad + thickness)
+                } else {
+                    (shadow_pad + self.height - thickness, shadow_pad + self.height)
+                };
                 fill_rounded(
                     &mut pixels,
                     stride,
-                    (
-                        x0 as i32,
-                        shadow_pad + self.height - thickness,
-                        x1.ceil() as i32,
-                        shadow_pad + self.height,
-                    ),
+                    (x0 as i32, y0, x1.ceil() as i32, y1),
                     x1 - x0,
                     thickness as f32,
                     [thickness as f32 * 0.5; 4],

@@ -600,9 +600,9 @@ pub struct Kitwm {
     applied_xkb: (String, String, String),
     /// Cross-process lock-free state segment published for Bwliss-Shell.
     pub atomical: Option<std::sync::Arc<std::sync::Mutex<atomical::SharedStateWriter>>>,
-    /// Cross-process lock-free control signal watched for live keybind reloads.
-    pub keybinds_sig: Option<atomical::KeybindsSignal>,
-    /// Last applied `keybinds_sig.version()`.
+    /// Cross-process lock-free control ring watched for shell commands & keybind reloads.
+    pub control_channel: Option<atomical::ControlChannel>,
+    /// Last applied `control_channel.keybinds_version()`.
     pub keybinds_last_rev: u64,
     /// Effective release bindings (`settings.bindrs` + `keybinds.json` overrides).
     pub effective_bindrs: Vec<crate::settings::BindingConfig>,
@@ -863,8 +863,11 @@ impl Kitwm {
             &settings.bindrs,
             user_binds_path.as_deref(),
         );
-        let keybinds_sig = atomical::KeybindsSignal::open_or_create_default();
-        let keybinds_last_rev = keybinds_sig.as_ref().map_or(0, |s| s.version());
+        let control_channel = atomical::ControlChannel::create_fresh_default()
+            .or_else(atomical::ControlChannel::open_or_create_default);
+        let keybinds_last_rev = control_channel
+            .as_ref()
+            .map_or(0, |c| c.keybinds_version());
 
         Self {
             start_time,
@@ -1033,7 +1036,7 @@ impl Kitwm {
             atomical: atomical::SharedStateWriter::create_default()
                 .ok()
                 .map(|w| std::sync::Arc::new(std::sync::Mutex::new(w))),
-            keybinds_sig,
+            control_channel,
             keybinds_last_rev,
             effective_bindrs: init_release,
             workers: atomical::WorkerPool::new(atomical::WorkerPoolConfig {
@@ -3459,8 +3462,155 @@ impl Kitwm {
         }
     }
 
+    /// Drains lock-free shell -> compositor commands from `bwliss-atomical.ctl`.
+    pub fn poll_shm_commands(&mut self) {
+        let mut cmds = Vec::new();
+        let mut keybinds_changed = None;
+        if let Some(ch) = self.control_channel.as_ref() {
+            let rev = ch.keybinds_version();
+            if rev != self.keybinds_last_rev {
+                keybinds_changed = Some(rev);
+            }
+            if ch.has_pending() {
+                ch.drain(&mut cmds);
+            }
+        }
+        if let Some(rev) = keybinds_changed {
+            self.keybinds_last_rev = rev;
+            self.rebuild_keymap();
+            tracing::info!(rev, "reloaded user keybinds via libatomical");
+        }
+        if cmds.is_empty() {
+            return;
+        }
+        for cmd in cmds {
+            self.execute_shm_command(cmd);
+        }
+        self.mark_dirty();
+        self.publish_shm_state();
+    }
+
+    fn execute_shm_command(&mut self, cmd: atomical::ShmCommand) {
+        use atomical::shm_cmd_kind;
+        match cmd.kind {
+            shm_cmd_kind::VIEW_TAG => {
+                let tag = cmd.arg0 as u32;
+                if (1..=31).contains(&tag) {
+                    self.switch_tag(tag - 1);
+                }
+            }
+            shm_cmd_kind::TOGGLE_TAG => {
+                let tag = cmd.arg0 as u32;
+                if (1..=31).contains(&tag) {
+                    self.dispatch_binding("toggleview", &[tag.to_string()]);
+                }
+            }
+            shm_cmd_kind::FOCUS_CLIENT => {
+                if cmd.arg0 != 0 {
+                    self.dispatch_binding("focusid", &["client".to_owned(), cmd.arg0.to_string()]);
+                }
+            }
+            shm_cmd_kind::CLOSE_CLIENT => {
+                if let Some(window) = self.window_by_id(cmd.arg0) {
+                    self.close_window(&window);
+                }
+            }
+            shm_cmd_kind::MOVE_CLIENT_TO_TAG => {
+                if cmd.arg0 != 0 && cmd.arg1 <= 31 {
+                    self.dispatch_binding(
+                        "tag",
+                        &[
+                            cmd.arg1.to_string(),
+                            "client".to_owned(),
+                            cmd.arg0.to_string(),
+                        ],
+                    );
+                }
+            }
+            shm_cmd_kind::RESTORE_CLIENT => {
+                if let Some(window) = self.window_by_id(cmd.arg0) {
+                    let icon = (cmd.rect[2] > 0 && cmd.rect[3] > 0).then(|| {
+                        smithay::utils::Rectangle::new(
+                            (cmd.rect[0], cmd.rect[1]).into(),
+                            (cmd.rect[2], cmd.rect[3]).into(),
+                        )
+                    });
+                    crate::genie::restore(self, &window, icon);
+                }
+            }
+            shm_cmd_kind::MINIMIZE_CLIENT => {
+                if let Some(window) = self.window_by_id(cmd.arg0) {
+                    crate::genie::minimize(self, &window);
+                }
+            }
+            shm_cmd_kind::SWITCH_KB_LAYOUT => {
+                self.dispatch_binding("switch_keyboard_layout", &[]);
+            }
+            shm_cmd_kind::RELOAD_CONFIG => {
+                self.reload_config();
+            }
+            shm_cmd_kind::TOGGLE_FLOATING => {
+                if cmd.arg0 != 0 {
+                    if let Some(window) = self.window_by_id(cmd.arg0) {
+                        self.focus_window_inner(Some(window), false);
+                    }
+                }
+                self.toggle_floating();
+            }
+            shm_cmd_kind::TOGGLE_FULLSCREEN => {
+                if cmd.arg0 != 0 {
+                    if let Some(window) = self.window_by_id(cmd.arg0) {
+                        self.focus_window_inner(Some(window), false);
+                    }
+                }
+                self.toggle_fullscreen();
+            }
+            shm_cmd_kind::TOGGLE_MAXIMIZED => {
+                if cmd.arg0 != 0 {
+                    if let Some(window) = self.window_by_id(cmd.arg0) {
+                        self.focus_window_inner(Some(window), false);
+                    }
+                }
+                self.toggle_maximize();
+            }
+            shm_cmd_kind::GENIE_TARGET_UPSERT => {
+                let appid = cmd.text_str().trim();
+                if !appid.is_empty() && cmd.rect[2] > 0 && cmd.rect[3] > 0 {
+                    let rect = smithay::utils::Rectangle::new(
+                        (cmd.rect[0], cmd.rect[1]).into(),
+                        (cmd.rect[2], cmd.rect[3]).into(),
+                    );
+                    if let Some(existing) = self
+                        .genie_targets
+                        .iter_mut()
+                        .find(|(id, _)| id.eq_ignore_ascii_case(appid))
+                    {
+                        existing.1 = rect;
+                    } else {
+                        self.genie_targets.push((appid.to_owned(), rect));
+                    }
+                }
+            }
+            shm_cmd_kind::GENIE_TARGETS_CLEAR => {
+                self.genie_targets.clear();
+            }
+            shm_cmd_kind::DISPATCH_ACTION => {
+                let raw = cmd.text_str().trim();
+                if !raw.is_empty() {
+                    let mut parts = raw.split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty());
+                    if let Some(action) = parts.next() {
+                        let args: Vec<String> = parts.map(str::to_owned).collect();
+                        self.dispatch_binding(action, &args);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Checks the configuration tree for changes and reloads it.
     pub fn poll_config(&mut self) {
+        self.poll_shm_commands();
         if let Some(child) = self.python_config.as_mut() {
             if let Ok(Some(status)) = child.try_wait() {
                 tracing::debug!(?status, "Python configuration process exited");
@@ -3470,14 +3620,6 @@ impl Kitwm {
                         "The Python configuration interpreter exited with {status}."
                     ));
                 }
-            }
-        }
-        if let Some(sig) = self.keybinds_sig.as_ref() {
-            let rev = sig.version();
-            if rev != self.keybinds_last_rev {
-                self.keybinds_last_rev = rev;
-                self.rebuild_keymap();
-                tracing::info!(rev, "reloaded user keybinds via libatomical");
             }
         }
         if self.last_config_poll.elapsed() < std::time::Duration::from_millis(250) {
@@ -4782,62 +4924,199 @@ impl Kitwm {
         self.arrange_views();
     }
 
-    /// Pings IPC watch subscribers that state changed (throttled).
-    pub fn publish_ipc(&self) {
-        if let Some(atomical) = &self.atomical {
-            if let Ok(mut writer) = atomical.lock() {
-                let layouts = self.keyboard_layouts();
-                let index = self.kb_layout_index.min(layouts.len().saturating_sub(1));
-                let layout = layouts.get(index).copied().unwrap_or("us");
-                let active_ws = self
-                    .views
-                    .first()
-                    .map(|view| view.active_tags.trailing_zeros().saturating_add(1))
-                    .unwrap_or(1);
-                let output_count = self.views.len().max(1) as u32;
-                let fullscreen = u8::from(
-                    self.views
+    /// Publishes the full compositor workspace, client, focus, layout, and blur
+    /// state in one atomic `libatomical` seqlock transaction so Bwliss-Shell sees
+    /// workspace tags, focused window, and dock clients in exact lockstep.
+    pub fn publish_shm_state(&self) {
+        let Some(atomical) = &self.atomical else {
+            return;
+        };
+        let Ok(mut writer) = atomical.lock() else {
+            return;
+        };
+        let layouts = self.keyboard_layouts();
+        let index = self.kb_layout_index.min(layouts.len().saturating_sub(1));
+        let layout = layouts.get(index).copied().unwrap_or("us");
+
+        let primary_view = self
+            .focused
+            .as_ref()
+            .and_then(|win| {
+                self.views
+                    .iter()
+                    .find(|v| v.clients.iter().any(|c| &c.window == win))
+            })
+            .or_else(|| self.views.first());
+        let (active_tags_mask, occupied_tags_mask, tag_count, monitor_name, active_special) =
+            match primary_view {
+                Some(view) => {
+                    let occupied = view
+                        .clients
                         .iter()
-                        .flat_map(|v| v.clients.iter())
-                        .any(|c| c.fullscreen),
-                );
-                let locked = u8::from(self.session_locked);
-                let inhibitors = self.idle_inhibited_surfaces.len() as u32;
-                let focused_meta: Option<(u64, String, String)> =
-                    self.focused.as_ref().and_then(|win| {
-                        let (title, app_id) = window_title(win);
-                        self.views
-                            .iter()
-                            .flat_map(|v| v.clients.iter())
-                            .find(|c| &c.window == win)
-                            .map(|c| (c.id, title, app_id))
-                    });
-                writer.update(|s| {
-                    s.client_rev = s.client_rev.wrapping_add(1);
-                    s.workspace_rev = s.workspace_rev.wrapping_add(1);
-                    s.active_workspace = active_ws;
-                    s.output_count = output_count;
-                    s.fullscreen = fullscreen;
-                    s.locked = locked;
-                    s.inhibitor_count = inhibitors;
-                    s.set_kb_layout(layout);
-                    if let Some((id, ref title, ref app_id)) = focused_meta {
-                        s.set_focused_window(id, title, app_id);
-                    } else {
-                        s.set_focused_window(0, "", "");
-                    }
-                });
+                        .filter(|c| c.special.is_none())
+                        .fold(0u32, |acc, c| acc | c.tags);
+                    (
+                        view.active_tags,
+                        occupied,
+                        view.tag_count,
+                        view.output.name(),
+                        view.active_special.as_deref().unwrap_or("").to_owned(),
+                    )
+                }
+                None => (1, 0, 9, String::new(), String::new()),
+            };
+
+        let output_count = self.views.len().max(1) as u32;
+        let fullscreen = u8::from(
+            self.views
+                .iter()
+                .flat_map(|v| v.clients.iter())
+                .any(|c| c.fullscreen && !c.minimized),
+        );
+        let locked = u8::from(self.session_locked);
+        let inhibitors = self.idle_inhibited_surfaces.len() as u32;
+
+        let focused_meta: Option<(u64, String, String)> = self.focused.as_ref().and_then(|win| {
+            let (title, app_id) = window_title(win);
+            self.views
+                .iter()
+                .flat_map(|v| v.clients.iter())
+                .find(|c| &c.window == win)
+                .map(|c| (c.id, title, app_id))
+        });
+
+        let mut summaries = Vec::with_capacity(
+            self.views
+                .iter()
+                .map(|v| v.clients.len())
+                .sum::<usize>()
+                .min(atomical::MAX_SHM_CLIENTS),
+        );
+        'clients: for view in &self.views {
+            let mon = view.output.name();
+            for client in &view.clients {
+                if summaries.len() >= atomical::MAX_SHM_CLIENTS {
+                    break 'clients;
+                }
+                let (title, app_id) = window_title(&client.window);
+                let location = client
+                    .frame
+                    .as_ref()
+                    .map(|frame| frame.content.loc)
+                    .or_else(|| self.space.element_location(&client.window));
+                let size = client
+                    .frame
+                    .as_ref()
+                    .map(|frame| frame.content.size)
+                    .unwrap_or_else(|| toplevel_geometry(&client.window).size);
+                let pid = window_root_surface(&client.window)
+                    .and_then(|surface| {
+                        use smithay::reexports::wayland_server::Resource as _;
+                        surface.client()
+                    })
+                    .and_then(|c| c.get_credentials(&self.display_handle).ok())
+                    .map_or(0, |cred| cred.pid.max(0) as u32);
+                let z_order = self
+                    .space
+                    .elements()
+                    .position(|w| w == &client.window)
+                    .map_or(client.z_order as u32, |i| i as u32);
+                let mut flags = 0u16;
+                if self.focused.as_ref() == Some(&client.window) {
+                    flags |= atomical::client_flags::FOCUSED;
+                }
+                if client.minimized {
+                    flags |= atomical::client_flags::MINIMIZED;
+                }
+                if client.floating {
+                    flags |= atomical::client_flags::FLOATING;
+                }
+                if client.fullscreen {
+                    flags |= atomical::client_flags::FULLSCREEN;
+                }
+                if client.maximized {
+                    flags |= atomical::client_flags::MAXIMIZED;
+                }
+                if client.special.as_deref() == Some("scratchpad") {
+                    flags |= atomical::client_flags::SCRATCHPAD;
+                }
+                let tags_mask = if client.special.is_some() {
+                    0
+                } else {
+                    client.tags
+                };
+                let mut summary = atomical::ShmClientSummary {
+                    id: client.id,
+                    pid,
+                    tags_mask,
+                    x: location.map_or(0, |p| p.x),
+                    y: location.map_or(0, |p| p.y),
+                    width: size.w.max(0) as u32,
+                    height: size.h.max(0) as u32,
+                    z_order,
+                    flags,
+                    ..Default::default()
+                };
+                summary.set_strings(&app_id, &title, &mon);
+                summaries.push(summary);
             }
         }
+
+        let fx = &self.settings.effects;
+        let blur = atomical::ShmBlurSettings {
+            enabled: u8::from(fx.blur_enabled),
+            xray: u8::from(fx.blur_xray),
+            layers: u8::from(fx.blur_layers),
+            layer_xray: u8::from(fx.blur_layer_xray),
+            popups: u8::from(fx.blur_popups),
+            noise_mono: u8::from(fx.blur_noise_mono),
+            passes: fx.blur_passes,
+            downsample: u8::from(fx.blur_downsample),
+            radius: fx.blur_radius as f32,
+            noise: fx.blur_noise as f32,
+        };
+
+        writer.update(|s| {
+            s.client_rev = s.client_rev.wrapping_add(1);
+            s.workspace_rev = s.workspace_rev.wrapping_add(1);
+            s.output_count = output_count;
+            s.fullscreen = fullscreen;
+            s.locked = locked;
+            s.inhibitor_count = inhibitors;
+            s.set_workspace_state(
+                active_tags_mask,
+                occupied_tags_mask,
+                0,
+                tag_count,
+                &monitor_name,
+                &active_special,
+            );
+            s.set_kb_layout(layout);
+            s.blur = blur;
+            if let Some((id, ref title, ref app_id)) = focused_meta {
+                s.set_focused_window(id, title, app_id);
+            } else {
+                s.set_focused_window(0, "", "");
+            }
+            s.set_clients(&summaries);
+        });
+    }
+
+    /// Pings IPC watch subscribers and updates shared memory immediately.
+    pub fn publish_ipc(&self) {
+        self.publish_shm_state();
         if let Some(ipc) = &self.ipc {
             ipc.events().publish("changed".to_string());
         }
     }
 
     fn publish_ipc_throttled(&mut self) {
+        self.publish_shm_state();
         if self.last_ipc_publish.elapsed() >= std::time::Duration::from_millis(50) {
             self.last_ipc_publish = std::time::Instant::now();
-            self.publish_ipc();
+            if let Some(ipc) = &self.ipc {
+                ipc.events().publish("changed".to_string());
+            }
         }
     }
 
@@ -5050,6 +5329,7 @@ impl Kitwm {
                         bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                         border_width: 0,
                         scale: 1.0,
+                        position: self.titlebar_style.position,
                     },
                 );
                     let bar = plan.bar_rect.map(|rect| rect.to_smithay());
@@ -5109,6 +5389,7 @@ impl Kitwm {
                                 bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                                 border_width: 0,
                                 scale: 1.0,
+                                position: self.titlebar_style.position,
                             },
                         );
                         let bar = plan.bar_rect.map(|rect| rect.to_smithay());
@@ -5158,6 +5439,7 @@ impl Kitwm {
                                 bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                                 border_width: 0,
                                 scale: 1.0,
+                                position: self.titlebar_style.position,
                             },
                         );
                         let content = plan.content_rect.to_smithay();
@@ -5202,14 +5484,20 @@ impl Kitwm {
                         } else {
                             0
                         };
-                        let bar_y = (location.y - bar_height).max(area.y.round() as i32 + dy);
-                        // Detached plan over the (possibly area-clamped)
-                        // content box the builder already settled on.
+                        let area_top = area.y.round() as i32 + dy;
+                        let content_y = if self.titlebar_style.position.is_bottom() {
+                            let area_bottom = (area.y + area.h).round() as i32 + dy;
+                            let max_y = (area_bottom - size.h - bar_height).max(area_top);
+                            location.y.clamp(area_top, max_y)
+                        } else {
+                            let bar_y = (location.y - bar_height).max(area_top);
+                            bar_y + bar_height
+                        };
                         let plan = crate::titlebar_frame::plan_titlebar_frame(
                             &crate::titlebar_frame::TitlebarFrameInput {
                                 outer: crate::titlebar_frame::IRect::new(
                                     location.x,
-                                    bar_y + bar_height,
+                                    content_y,
                                     size.w,
                                     size.h,
                                 ),
@@ -5220,6 +5508,7 @@ impl Kitwm {
                                 bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                                 border_width: 0,
                                 scale: 1.0,
+                                position: self.titlebar_style.position,
                             },
                         );
                         let bar = plan.bar_rect.map(|rect| rect.to_smithay());
@@ -5494,17 +5783,32 @@ impl Kitwm {
                 // fall through to the client surface beneath.
                 None if client.fullscreen && client.titlebar_visible => {
                     let bar_h = self.titlebar_style.height.max(1);
-                    if client.fs_bar_slide <= -bar_h {
-                        return None;
-                    }
-                    smithay::utils::Rectangle::new(
-                        (
-                            frame.content.loc.x,
-                            frame.content.loc.y + client.fs_bar_slide,
+                    if self.titlebar_style.position.is_bottom() {
+                        if client.fs_bar_slide >= bar_h {
+                            return None;
+                        }
+                        smithay::utils::Rectangle::new(
+                            (
+                                frame.content.loc.x,
+                                frame.content.loc.y + frame.content.size.h - bar_h
+                                    + client.fs_bar_slide,
+                            )
+                                .into(),
+                            (frame.content.size.w.max(1), bar_h).into(),
                         )
-                            .into(),
-                        (frame.content.size.w.max(1), bar_h).into(),
-                    )
+                    } else {
+                        if client.fs_bar_slide <= -bar_h {
+                            return None;
+                        }
+                        smithay::utils::Rectangle::new(
+                            (
+                                frame.content.loc.x,
+                                frame.content.loc.y + client.fs_bar_slide,
+                            )
+                                .into(),
+                            (frame.content.size.w.max(1), bar_h).into(),
+                        )
+                    }
                 }
                 None => return None,
             };
@@ -5563,6 +5867,7 @@ impl Kitwm {
                                 bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                                 border_width: 0,
                                 scale: 1.0,
+                                position: self.titlebar_style.position,
                             },
                         );
                         if let Some(bar_rect) = plan.bar_rect {
@@ -5923,6 +6228,7 @@ impl Kitwm {
                                 bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                                 border_width: 0,
                                 scale: 1.0,
+                                position: self.titlebar_style.position,
                             },
                         );
                         if let Some(bar_rect) = plan.bar_rect {
@@ -6107,22 +6413,7 @@ impl Kitwm {
             }
         }
         if previous != self.focused {
-            if let Some(atomical) = &self.atomical {
-                if let Ok(mut writer) = atomical.lock() {
-                    if let Some(win) = &self.focused {
-                        let (title, app_id) = window_title(win);
-                        let id = self
-                            .views
-                            .iter()
-                            .flat_map(|v| v.clients.iter())
-                            .find(|c| &c.window == win)
-                            .map_or(0, |c| c.id);
-                        writer.set_focused_window(id, &title, &app_id);
-                    } else {
-                        writer.set_focused_window(0, "", "");
-                    }
-                }
-            }
+            self.publish_shm_state();
             if let Some(previous) = previous {
                 self.emit_window_event("unfocus", &previous);
             }
@@ -6933,6 +7224,7 @@ impl Kitwm {
                                 bar_bottom_radius: self.settings.titlebar_effective_radii().1,
                                 border_width: 0,
                                 scale: 1.0,
+                                position: self.titlebar_style.position,
                             },
                         );
                         if let Some(bar_rect) = plan.bar_rect {
@@ -7102,6 +7394,38 @@ impl Kitwm {
         }
     }
 
+    fn resolve_gtk_nocsd_lib() -> Option<std::path::PathBuf> {
+        if let Some(explicit) = std::env::var_os("KIT_GTK_NOCSD_LIB") {
+            let p = std::path::PathBuf::from(explicit);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let mut candidates = Vec::with_capacity(12);
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(prefix) = exe.parent().and_then(std::path::Path::parent) {
+                candidates.push(prefix.join("lib/bwliss/kit-gtk-nocsd.so"));
+                candidates.push(prefix.join("lib64/bwliss/kit-gtk-nocsd.so"));
+                candidates.push(prefix.join("lib/kit-gtk-nocsd.so"));
+                candidates.push(prefix.join("lib64/kit-gtk-nocsd.so"));
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            candidates.push(std::path::PathBuf::from(home).join(".local/lib/bwliss/kit-gtk-nocsd.so"));
+        }
+        candidates.push(std::path::PathBuf::from("/usr/local/lib/kit-gtk-nocsd.so"));
+        candidates.push(std::path::PathBuf::from("/usr/local/lib/bwliss/kit-gtk-nocsd.so"));
+        candidates.push(std::path::PathBuf::from("/usr/lib/bwliss/kit-gtk-nocsd.so"));
+        candidates.push(std::path::PathBuf::from("/usr/lib64/bwliss/kit-gtk-nocsd.so"));
+        candidates.push(std::path::PathBuf::from(
+            "/usr/lib/x86_64-linux-gnu/bwliss/kit-gtk-nocsd.so",
+        ));
+        candidates.push(std::path::PathBuf::from(
+            "/usr/lib/aarch64-linux-gnu/bwliss/kit-gtk-nocsd.so",
+        ));
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
     /// Injects the GTK no-CSD preload into spawned children, but
     /// only while titlebars are enabled (the shim self-gates on
     /// `KIT_GTK_NOCSD`). Already-running apps are handled by the
@@ -7115,10 +7439,10 @@ impl Kitwm {
         // told the server provides decorations. Set this regardless of
         // the GTK shim's presence.
         cmd.env("MOZ_GTK_TITLEBAR_DECORATION", "server");
-        const LIB: &str = "/usr/local/lib/kit-gtk-nocsd.so";
-        if !std::path::Path::new(LIB).exists() {
+        let Some(lib_path) = Self::resolve_gtk_nocsd_lib() else {
             return;
-        }
+        };
+        let lib = lib_path.to_string_lossy();
         cmd.env("KIT_GTK_NOCSD", "1");
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
             let dir = std::path::PathBuf::from(&runtime);
@@ -7129,11 +7453,11 @@ impl Kitwm {
         }
         let existing = std::env::var("LD_PRELOAD").unwrap_or_default();
         let combined = if existing.is_empty() {
-            LIB.to_string()
-        } else if existing.split(':').any(|p| p == LIB) {
+            lib.into_owned()
+        } else if existing.split(':').any(|p| p == lib.as_ref()) {
             existing
         } else {
-            format!("{LIB}:{existing}")
+            format!("{lib}:{existing}")
         };
         cmd.env("LD_PRELOAD", combined);
     }
@@ -10479,6 +10803,7 @@ impl Kitwm {
                     natural_visual: true,
                     titlebar_present: bar_elem.is_some() && self.settings.titlebar.attached,
                     titlebar_attached: self.settings.titlebar.attached,
+                    titlebar_position: self.settings.titlebar.position,
                     border_present: gpu_border.is_some() || client.border.is_some(),
                     border_includes_titlebar: self.settings.appearance.border_include_titlebar,
                     shadow_present: client.shadow.is_some(),
@@ -10843,6 +11168,7 @@ impl crate::handlers::window_export::WindowExportHandler for Kitwm {
             natural_visual: true,
             titlebar_present: bar_h > 0 && entry.titlebar_visible && self.settings.titlebar.attached,
             titlebar_attached: self.settings.titlebar.attached,
+            titlebar_position: self.settings.titlebar.position,
             border_present: crate::decor::gpu_border_spec_rect(
                 &self.settings,
                 entry,

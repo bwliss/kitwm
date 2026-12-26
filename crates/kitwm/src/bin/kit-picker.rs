@@ -357,7 +357,7 @@ impl Fonts {
             embedded(include_bytes!("../../assets/fonts/MaterialSymbolsRounded-Outlined.ttf"));
         let symbols_filled =
             embedded(include_bytes!("../../assets/fonts/MaterialSymbolsRounded-Filled.ttf"));
-        eprintln!(
+        atomical::log_diag!(
             "kit-picker: fonts regular={} medium={} bold={} symbols={}/{}",
             regular.is_some(),
             medium.is_some(),
@@ -936,12 +936,12 @@ impl App {
             .entries
             .get(self.selected)
             .and_then(|e| self.entry_line(e));
-        eprintln!("kit-picker: confirm {line:?}");
+        atomical::log_prod!("kit-picker: confirm {line:?}");
         self.result = Some(line);
     }
 
     fn cancel(&mut self) {
-        eprintln!("kit-picker: cancelled");
+        atomical::log_prod!("kit-picker: cancelled");
         if self.result.is_none() {
             self.result = Some(None);
         }
@@ -1042,7 +1042,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
                 interface,
                 version,
             } => {
-                eprintln!("kit-picker: global {name} {interface} v{version}");
+                atomical::log_diag!("kit-picker: global {name} {interface} v{version}");
                 match interface.as_str() {
                     "wl_compositor" => {
                         state.compositor = Some(registry.bind::<wl_compositor::WlCompositor, _, _>(
@@ -1514,7 +1514,7 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for App {
     ) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             if scale > 0 && state.scale_mode != ScaleMode::Fractional(scale) {
-                eprintln!("kit-picker: fractional scale {scale}/120");
+                atomical::log_diag!("kit-picker: fractional scale {scale}/120");
                 state.scale_mode = ScaleMode::Fractional(scale);
                 state.dirty = true;
             }
@@ -1573,7 +1573,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for App {
                 }
             }
             xdg_toplevel::Event::ConfigureBounds { width, height } => {
-                eprintln!("kit-picker: configure bounds {width}x{height}");
+                atomical::log_diag!("kit-picker: configure bounds {width}x{height}");
             }
             _ => {}
         }
@@ -1644,7 +1644,7 @@ impl App {
         // SAFETY: plain libc calls with valid arguments.
         let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
         if fd < 0 {
-            eprintln!("kit-picker: memfd_create failed");
+            atomical::log_error!("kit-picker: memfd_create failed");
             return;
         }
         // SAFETY: fd is a fresh memfd.
@@ -1652,7 +1652,7 @@ impl App {
         if rc != 0 {
             // SAFETY: fd still owned by us.
             unsafe { libc::close(fd) };
-            eprintln!("kit-picker: ftruncate failed");
+            atomical::log_error!("kit-picker: ftruncate failed");
             return;
         }
         // SAFETY: fresh memfd of exactly `need` bytes, private mapping.
@@ -1669,7 +1669,7 @@ impl App {
         if ptr == libc::MAP_FAILED {
             // SAFETY: fd still owned by us.
             unsafe { libc::close(fd) };
-            eprintln!("kit-picker: mmap failed");
+            atomical::log_error!("kit-picker: mmap failed");
             return;
         }
         let pool = shm.create_pool(
@@ -2270,14 +2270,14 @@ fn pump_for(
             }
             None => {
                 if let Err(e) = queue.dispatch_pending(app) {
-                    eprintln!("kit-picker: dispatch error {e:?}");
+                    atomical::log_error!("kit-picker: dispatch error {e:?}");
                     break;
                 }
                 continue;
             }
         }
         if let Err(e) = queue.dispatch_pending(app) {
-            eprintln!("kit-picker: dispatch error {e:?}");
+            atomical::log_error!("kit-picker: dispatch error {e:?}");
             break;
         }
     }
@@ -2310,21 +2310,21 @@ fn dispatch_timeout(
             match queue.dispatch_pending(app) {
                 Ok(_) => break,
                 Err(e) => {
-                    eprintln!("kit-picker: dispatch error {e:?}");
+                    atomical::log_error!("kit-picker: dispatch error {e:?}");
                     break;
                 }
             }
         },
     }
     if let Err(e) = queue.dispatch_pending(app) {
-        eprintln!("kit-picker: dispatch error {e:?}");
+        atomical::log_error!("kit-picker: dispatch error {e:?}");
     }
 }
 
 fn main() {
     let palette = load_palette();
     let fonts = Fonts::load();
-    eprintln!(
+    atomical::log_diag!(
         "kit-picker: surface={:?} primary={:?}",
         palette.surface, palette.primary
     );
@@ -2332,7 +2332,7 @@ fn main() {
     let conn = match Connection::connect_to_env() {
         Ok(conn) => conn,
         Err(e) => {
-            eprintln!("kit-picker: cannot connect to Wayland ({e:?})");
+            atomical::log_error!("kit-picker: cannot connect to Wayland ({e:?})");
             std::process::exit(1);
         }
     };
@@ -2342,7 +2342,7 @@ fn main() {
 
     let mut app = App::new(palette, fonts);
     if let Err(e) = queue.roundtrip(&mut app) {
-        eprintln!("kit-picker: registry roundtrip failed: {e:?}");
+        atomical::log_error!("kit-picker: registry roundtrip failed: {e:?}");
         std::process::exit(1);
     }
 
@@ -2355,7 +2355,7 @@ fn main() {
         }
     }
     if let Err(e) = queue.roundtrip(&mut app) {
-        eprintln!("kit-picker: second roundtrip failed: {e:?}");
+        atomical::log_warn_i!("kit-picker: second roundtrip failed: {e:?}");
     }
     app.rebuild_entries();
 
@@ -2370,7 +2370,7 @@ fn main() {
     }
 
     for output in &app.outputs {
-        eprintln!(
+        atomical::log_diag!(
             "kit-picker: output name={:?} xdg_name={:?} desc={:?} {}x{} scale={}",
             output.name,
             output.xdg_name,
@@ -2381,7 +2381,7 @@ fn main() {
         );
     }
     for top in &app.tops {
-        eprintln!(
+        atomical::log_diag!(
             "kit-picker: window id={:?} app_id={:?} title={:?} closed={}",
             top.identifier, top.app_id, top.title, top.closed
         );
@@ -2393,7 +2393,7 @@ fn main() {
     app.logical_h = app.desired_h;
 
     let (Some(compositor), Some(wm_base)) = (app.compositor.clone(), app.wm_base.clone()) else {
-        eprintln!("kit-picker: missing wl_compositor or xdg_wm_base");
+        atomical::log_error!("kit-picker: missing wl_compositor or xdg_wm_base");
         std::process::exit(1);
     };
     let surface = compositor.create_surface(&qh, ());
@@ -2427,7 +2427,7 @@ fn main() {
             match queue.blocking_dispatch(&mut app) {
                 Ok(_) => {}
                 Err(e) => {
-                    eprintln!("kit-picker: dispatch error {e:?}");
+                    atomical::log_error!("kit-picker: dispatch error {e:?}");
                     break;
                 }
             }

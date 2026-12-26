@@ -191,19 +191,10 @@ fn spawn(command: String) {
 }
 
 fn init_logging() {
-    let filter =
-        std::env::var("RUST_LOG").unwrap_or_else(|_| {
-            // Debug by default cost a formatted line per present (the
-            // cursor-only copy warning alone reached six figures a
-            // session); info keeps startup/reload/bind diagnostics.
-            if std::env::var_os("KIT_ZDEBUG").is_some() {
-                "kitwm=debug,smithay=warn".to_string()
-            } else {
-                "kitwm=info,smithay=warn".to_string()
-            }
-        });
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
-        .init();
+    let default_filter = if std::env::var_os("KIT_ZDEBUG").is_some() {
+        "kitwm=debug,smithay=warn"
+    } else {
+        "kitwm=info,smithay=warn"
+    };
+    atomical::logging::tracing_bridge::init_tracing(default_filter);
 }

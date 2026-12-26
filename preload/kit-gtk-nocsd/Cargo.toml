@@ -9,6 +9,7 @@ license = "GPL-3.0-or-later"
 crate-type = ["cdylib"]
 
 [dependencies]
+atomical = { path = "../../../libatomical" }
 regex = "1"
 
 # Standalone crate: built on its own, not part of the kitwm workspace.

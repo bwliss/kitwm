@@ -1359,11 +1359,8 @@ pub fn draw(
     Ok(())
 }
 
-/// Publishes mango-compatible `watch genie` completion event.
+/// Publishes genie completion over shared memory and legacy `watch genie` IPC.
 fn notify_done(state: &Kitwm, window: &Window, restore: bool) {
-    let Some(server) = state.ipc.as_ref() else {
-        return;
-    };
     let Some(client) = state
         .views
         .iter()
@@ -1373,13 +1370,20 @@ fn notify_done(state: &Kitwm, window: &Window, restore: bool) {
         return;
     };
     let (_, app_id) = crate::state::window_title(window);
-    let event = serde_json::json!({
-        "event": "done",
-        "id": client.id,
-        "appid": app_id,
-        "restore": restore,
-    });
-    server.events().publish(event.to_string());
+    if let Some(atomical) = state.atomical.as_ref() {
+        if let Ok(mut writer) = atomical.lock() {
+            writer.push_genie_done(client.id, restore, &app_id);
+        }
+    }
+    if let Some(server) = state.ipc.as_ref() {
+        let event = serde_json::json!({
+            "event": "done",
+            "id": client.id,
+            "appid": app_id,
+            "restore": restore,
+        });
+        server.events().publish(event.to_string());
+    }
 }
 
 #[cfg(test)]

@@ -34,6 +34,7 @@ fn fullscreen_bar_slide(
     client: &mut crate::view::ClientEntry,
     pointer: smithay::utils::Point<f64, smithay::utils::Logical>,
     bar_h: i32,
+    position: glint::titlebar::TitlebarPosition,
 ) -> i32 {
     use std::time::{Duration, Instant};
     const TRIGGER_STRIP: f64 = 4.0;
@@ -71,10 +72,20 @@ fn fullscreen_bar_slide(
     let current = client.fs_bar.as_ref().map_or(0.0, |fs| progress_of(fs));
     let x_inside = pointer.x >= content.loc.x as f64
         && pointer.x < (content.loc.x + content.size.w) as f64;
-    let in_strip = x_inside
-        && pointer.y >= content.loc.y as f64
-        && pointer.y < content.loc.y as f64 + TRIGGER_STRIP;
-    let bar_top = content.loc.y as f64 - (1.0 - f64::from(current)) * bar_h as f64;
+    let bottom = position.is_bottom();
+    let in_strip = if bottom {
+        let edge = (content.loc.y + content.size.h) as f64;
+        x_inside && pointer.y >= edge - TRIGGER_STRIP && pointer.y < edge
+    } else {
+        x_inside
+            && pointer.y >= content.loc.y as f64
+            && pointer.y < content.loc.y as f64 + TRIGGER_STRIP
+    };
+    let bar_top = if bottom {
+        (content.loc.y + content.size.h - bar_h) as f64 + (1.0 - f64::from(current)) * bar_h as f64
+    } else {
+        content.loc.y as f64 - (1.0 - f64::from(current)) * bar_h as f64
+    };
     let in_bar = current > 0.0
         && x_inside
         && pointer.y >= bar_top
@@ -118,7 +129,8 @@ fn fullscreen_bar_slide(
     {
         client.fs_bar = None;
     }
-    let slide = -(((1.0 - progress) * bar_h as f32).round() as i32);
+    let mag = ((1.0 - progress) * bar_h as f32).round() as i32;
+    let slide = if bottom { mag } else { -mag };
     client.fs_bar_slide = slide;
     slide
 }
@@ -2151,11 +2163,12 @@ pub fn draw_windows(
     let settings = &state.settings;
     {
         let bar_h = state.titlebar_style.height;
+        let bar_pos = state.titlebar_style.position;
         let pointer = state.chrome_pointer_location();
         for view in &mut state.views {
             for client in &mut view.clients {
                 if client.fullscreen {
-                    fullscreen_bar_slide(client, pointer, bar_h);
+                    fullscreen_bar_slide(client, pointer, bar_h, bar_pos);
                 }
             }
         }
@@ -2367,6 +2380,7 @@ pub fn draw_windows(
             natural_visual,
             titlebar_present: attached_bar,
             titlebar_attached: settings.titlebar.attached,
+            titlebar_position: settings.titlebar.position,
             border_present: client.border.is_some(),
             border_includes_titlebar: settings.appearance.border_include_titlebar,
             shadow_present: client.shadow.is_some(),
@@ -2420,15 +2434,22 @@ pub fn draw_windows(
                     )),
                     None if client.fullscreen && client.titlebar_visible => {
                         let bar_h = settings.titlebar.height.max(1);
-                        if client.fs_bar_slide <= -bar_h {
-                            return None;
-                        }
+                        let y = if settings.titlebar.position.is_bottom() {
+                            if client.fs_bar_slide >= bar_h {
+                                return None;
+                            }
+                            frame.content.loc.y + frame.content.size.h - bar_h
+                                + client.fs_bar_slide
+                                - pad
+                        } else {
+                            if client.fs_bar_slide <= -bar_h {
+                                return None;
+                            }
+                            frame.content.loc.y + client.fs_bar_slide - pad
+                        };
                         Some((
                             client.titlebar.buffer.clone(),
-                            smithay::utils::Point::from((
-                                frame.content.loc.x - pad,
-                                frame.content.loc.y + client.fs_bar_slide - pad,
-                            )),
+                            smithay::utils::Point::from((frame.content.loc.x - pad, y)),
                             smithay::utils::Size::from((
                                 frame.content.size.w.max(1) + pad * 2,
                                 bar_h + pad * 2,
@@ -3401,6 +3422,7 @@ pub fn draw_windows_local_blur(
     let settings = &state.settings;
     {
         let bar_h = state.titlebar_style.height;
+        let bar_pos = state.titlebar_style.position;
         let pointer = state.chrome_pointer_location();
         for view in &mut state.views {
             for client in &mut view.clients {
@@ -3415,7 +3437,7 @@ pub fn draw_windows_local_blur(
             continue;
         }
                 if client.fullscreen {
-                    fullscreen_bar_slide(client, pointer, bar_h);
+                    fullscreen_bar_slide(client, pointer, bar_h, bar_pos);
                 }
             }
         }
@@ -3623,14 +3645,20 @@ pub fn draw_windows_local_blur(
                 },
                 None if client.fullscreen && client.titlebar_visible => {
                     let bar_h = settings.titlebar.height.max(1);
-                    if client.fs_bar_slide <= -bar_h {
-                        return None;
-                    }
+                    let y = if settings.titlebar.position.is_bottom() {
+                        if client.fs_bar_slide >= bar_h {
+                            return None;
+                        }
+                        frame.content.loc.y + frame.content.size.h - bar_h + client.fs_bar_slide
+                            - client.titlebar.pad
+                    } else {
+                        if client.fs_bar_slide <= -bar_h {
+                            return None;
+                        }
+                        frame.content.loc.y + client.fs_bar_slide - client.titlebar.pad
+                    };
                     (
-                        smithay::utils::Point::from((
-                            frame.content.loc.x - client.titlebar.pad,
-                            frame.content.loc.y + client.fs_bar_slide - client.titlebar.pad,
-                        )),
+                        smithay::utils::Point::from((frame.content.loc.x - client.titlebar.pad, y)),
                         Size::from((
                             frame.content.size.w.max(1) + client.titlebar.pad * 2,
                             bar_h + client.titlebar.pad * 2,
@@ -3825,6 +3853,7 @@ pub fn draw_windows_local_blur(
             natural_visual,
             titlebar_present: attached_bar,
             titlebar_attached: settings.titlebar.attached,
+            titlebar_position: settings.titlebar.position,
             border_present: client.border.is_some(),
             border_includes_titlebar: settings.appearance.border_include_titlebar,
             shadow_present: client.shadow.is_some(),

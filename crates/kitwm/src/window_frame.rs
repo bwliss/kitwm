@@ -138,6 +138,8 @@ pub struct FrameInput {
     pub titlebar_present: bool,
     /// The titlebar is attached (touches the content).
     pub titlebar_attached: bool,
+    /// Which edge carries the titlebar (`Top` or `Bottom`).
+    pub titlebar_position: glint::titlebar::TitlebarPosition,
     /// A border decoration is drawn.
     pub border_present: bool,
     /// Whether the border wraps the titlebar (outer box) or only the
@@ -167,6 +169,7 @@ impl Default for FrameInput {
             natural_visual: false,
             titlebar_present: false,
             titlebar_attached: false,
+            titlebar_position: glint::titlebar::TitlebarPosition::Top,
             border_present: false,
             border_includes_titlebar: false,
             shadow_present: false,
@@ -658,19 +661,31 @@ pub fn plan_window_frame(input: &FrameInput) -> WindowFramePlan {
         None
     };
 
-    // Radii. Outer top corners take the titlebar radius while a bar is
-    // present; content top corners take the titlebar junction (bottom)
-    // radius only for an attached bar, else the base outer radius.
+    // Radii. Outer bar-edge corners take the titlebar radius while a bar is
+    // present; content junction corners take the titlebar junction radius
+    // only for an attached bar, else the base outer radius.
     let base_radii = input.outer_radii.map(sanitize_radius);
     let mut outer_radii = base_radii;
     if input.titlebar_present {
-        outer_radii[0] = sanitize_radius(input.titlebar_radius);
-        outer_radii[1] = outer_radii[0];
+        let r = sanitize_radius(input.titlebar_radius);
+        if input.titlebar_position.is_bottom() {
+            outer_radii[2] = r;
+            outer_radii[3] = r;
+        } else {
+            outer_radii[0] = r;
+            outer_radii[1] = r;
+        }
     }
     let mut content_radii = base_radii;
     if input.titlebar_present && input.titlebar_attached {
-        content_radii[0] = sanitize_radius(input.titlebar_bottom_radius);
-        content_radii[1] = content_radii[0];
+        let r = sanitize_radius(input.titlebar_bottom_radius);
+        if input.titlebar_position.is_bottom() {
+            content_radii[2] = r;
+            content_radii[3] = r;
+        } else {
+            content_radii[0] = r;
+            content_radii[1] = r;
+        }
     }
 
     let outer_margins_physical: Insets = (

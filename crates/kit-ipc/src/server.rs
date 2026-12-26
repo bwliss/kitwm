@@ -63,9 +63,9 @@ impl Server {
         let stop_thread = Arc::clone(&stop);
         let events = EventBus::default();
         let events_thread = events.clone();
-        let thread = thread::Builder::new()
-            .name("kit-ipc".into())
-            .spawn(move || accept_loop(listener, requests, stop_thread, events_thread))?;
+        let thread = atomical::spawn_named("kit-ipc", move || {
+            accept_loop(listener, requests, stop_thread, events_thread);
+        })?;
         tracing::info!(path = %path.display(), "IPC socket ready");
         Ok(Self {
             path,
@@ -124,7 +124,7 @@ fn accept_loop(
                 // block ordinary requests (or other watches).
                 let requests = requests.clone();
                 let events = events.clone();
-                thread::spawn(move || {
+                let _ = atomical::spawn_named("kit-ipc-client", move || {
                     if let Err(err) = handle_client(stream, &requests, &events) {
                         tracing::debug!(?err, "IPC client failed");
                     }
@@ -322,7 +322,7 @@ fn write_json(stream: &mut UnixStream, body: &str) -> io::Result<()> {
 }
 
 fn write_all(stream: &mut UnixStream, mut bytes: &[u8]) -> io::Result<()> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let deadline = atomical::Deadline::after(Duration::from_secs(3));
     while !bytes.is_empty() {
         match stream.write(bytes) {
             Ok(0) => {
@@ -334,7 +334,7 @@ fn write_all(stream: &mut UnixStream, mut bytes: &[u8]) -> io::Result<()> {
             Ok(written) => bytes = &bytes[written..],
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if std::time::Instant::now() >= deadline {
+                if deadline.expired() {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "IPC client stopped reading",

@@ -73,7 +73,7 @@ fn vt_number(handle: &KeysymHandle<'_>) -> Option<i32> {
 /// returns Ok without switching on some setups; this is direct).
 fn logind_switch_vt(vt: i32) {
     let Ok(session_id) = std::env::var("XDG_SESSION_ID") else {
-        eprintln!("kitwm: no XDG_SESSION_ID for logind VT switch");
+        atomical::log_warn_i!("kitwm: no XDG_SESSION_ID for logind VT switch");
         return;
     };
     let object = format!(
@@ -92,20 +92,20 @@ fn logind_switch_vt(vt: i32) {
         ])
         .status()
     {
-        Ok(status) => eprintln!("kitwm: logind SwitchTo({vt}) busctl status={status}"),
-        Err(err) => eprintln!("kitwm: logind SwitchTo({vt}) busctl spawn failed: {err}"),
+        Ok(status) => atomical::log_prod!("kitwm: logind SwitchTo({vt}) busctl status={status}"),
+        Err(err) => atomical::log_warn_ii!("kitwm: logind SwitchTo({vt}) busctl spawn failed: {err}"),
     }
 }
 
 /// Attempts every VT-switch avenue and logs each result.
 fn vt_switch(state: &mut crate::state::Kitwm, vt: i32) {
-    eprintln!("kitwm: Ctrl+Alt+F VT switch requested vt={vt}");
+    atomical::log_prod!("kitwm: Ctrl+Alt+F VT switch requested vt={vt}");
     match state.drm_session.as_mut() {
         Some(session) => match session.change_vt(vt) {
-            Ok(()) => eprintln!("kitwm: libseat change_vt({vt}) ok"),
-            Err(err) => eprintln!("kitwm: libseat change_vt({vt}) failed: {err:?}"),
+            Ok(()) => atomical::log_prod!("kitwm: libseat change_vt({vt}) ok"),
+            Err(err) => atomical::log_warn_ii!("kitwm: libseat change_vt({vt}) failed: {err:?}"),
         },
-        None => eprintln!("kitwm: no drm_session for VT switch"),
+        None => atomical::log_warn_i!("kitwm: no drm_session for VT switch"),
     }
     logind_switch_vt(vt);
     vt_activate_ioctl(vt);
@@ -124,13 +124,13 @@ fn vt_activate_ioctl(vt: i32) {
         Ok(file) => {
             let rc = unsafe { libc::ioctl(file.as_fd().as_raw_fd(), VT_ACTIVATE, vt) };
             if rc != 0 {
-                eprintln!(
+                atomical::log_warn_ii!(
                     "kitwm: VT_ACTIVATE({vt}) failed: {}",
                     std::io::Error::last_os_error()
                 );
             }
         }
-        Err(err) => eprintln!("kitwm: opening /dev/tty0 failed: {err}"),
+        Err(err) => atomical::log_warn_ii!("kitwm: opening /dev/tty0 failed: {err}"),
     }
 }
 
@@ -935,7 +935,7 @@ impl Kitwm {
                                     vt_switch(state, vt);
                                     return FilterResult::Intercept(());
                                 }
-                                eprintln!(
+                                atomical::log_diag!(
                                     "kitwm: ctrl+alt key modified={:#x} raw={:?}",
                                     handle.modified_sym().raw(),
                                     handle
@@ -1002,7 +1002,7 @@ impl Kitwm {
                                 vt_switch(state, vt);
                                 return FilterResult::Intercept(Shortcut::KbGrab);
                             }
-                            eprintln!(
+                            atomical::log_diag!(
                                 "kitwm: ctrl+alt key modified={:#x} raw={:?}",
                                 handle.modified_sym().raw(),
                                 handle

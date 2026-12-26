@@ -25,9 +25,10 @@
 
 #[allow(unused_imports)]
 pub use glint::titlebar::{
-    IRect, Slot, TitlebarFrame, TitlebarFrameInput, bar_slide_dy, bar_slide_offset,
-    centered_title_rect, plan_titlebar_frame, silhouette_rect, title_limits, title_rect,
-    traffic_cluster_width, traffic_hit_rects, traffic_left, traffic_light_layout,
+    IRect, Slot, TitlebarFrame, TitlebarFrameInput, TitlebarPosition, bar_slide_dy,
+    bar_slide_dy_for, bar_slide_offset, centered_title_rect, plan_titlebar_frame, silhouette_rect,
+    title_limits, title_rect, traffic_cluster_width, traffic_hit_rects, traffic_left,
+    traffic_light_layout,
 };
 
 #[cfg(test)]
@@ -44,6 +45,7 @@ mod tests {
             bar_bottom_radius: 4.0,
             border_width: 2,
             scale: 1.0,
+            position: TitlebarPosition::Top,
         }
     }
 

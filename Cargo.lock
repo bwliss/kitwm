@@ -244,6 +244,8 @@ name = "atomical"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1278,6 +1280,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 name = "kit-ipc"
 version = "0.1.0"
 dependencies = [
+ "atomical",
  "calloop",
  "thiserror 2.0.21",
  "tracing",
@@ -2707,6 +2710,7 @@ name = "systematics"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "atomical",
  "libc",
  "zbus",
 ]
@@ -2714,6 +2718,9 @@ dependencies = [
 [[package]]
 name = "talkit"
 version = "0.1.0"
+dependencies = [
+ "atomical",
+]
 
 [[package]]
 name = "tempfile"

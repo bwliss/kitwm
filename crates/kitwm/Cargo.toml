@@ -14,7 +14,7 @@ path = "src/bin/kit-picker.rs"
 
 [dependencies]
 anyhow.workspace = true
-atomical = { path = "../../../libatomical" }
+atomical = { path = "../../../libatomical", features = ["tracing"] }
 bitflags.workspace = true
 calloop.workspace = true
 glint = { path = "../../../libglint", features = ["compositor"] }

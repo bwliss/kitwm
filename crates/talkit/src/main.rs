@@ -32,7 +32,17 @@ input injection (same-user IPC socket only):
 The socket is read from KIT_INSTANCE_SIGNATURE (or MANGO_INSTANCE_SIGNATURE).
 ";
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            atomical::log_error!("talkit: {err}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
         print!("{USAGE}");

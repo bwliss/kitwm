@@ -493,7 +493,10 @@ def wallpaper(path: str) -> None:
 
 
 def titlebar(**values: Any) -> None:
-    """Sets titlebar values such as height, radius, bg, fg, font and slots.
+    """Sets titlebar values such as height, radius, position, bg, fg, font and slots.
+
+    ``position`` accepts ``"top"`` (default) or ``"bottom"`` to place the
+    titlebar along the bottom edge of windows.
 
     Letter fallback icons (used when an app has no resolvable icon) can
     pick their own font and weight: ``fallback_font="Roboto Flex"`` and
