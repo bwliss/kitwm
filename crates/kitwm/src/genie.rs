@@ -300,9 +300,56 @@ fn finish_in_flight(state: &mut Kitwm) {
     finalize(state, animation);
 }
 
-/// Starts folding a window into its dock target.
+/// Starts folding a window into its dock target. If the window lives on a
+/// different workspace, switch there first before starting the genie fold.
 pub fn minimize(state: &mut Kitwm, window: &Window) {
     finish_in_flight(state);
+    state.pending_minimize = None;
+    let client_info = state.views.first().and_then(|view| {
+        view.clients
+            .iter()
+            .find(|client| &client.window == window)
+            .map(|client| {
+                (
+                    client.minimized,
+                    client.special.clone(),
+                    client.tags,
+                    view.client_visible_on(client, view.active_tags),
+                    view.active_special.clone(),
+                )
+            })
+    });
+    if let Some((minimized, special, tags, visible, active_special)) = client_info {
+        if minimized {
+            return;
+        }
+        if let Some(name) = special {
+            if active_special.as_deref() != Some(name.as_str()) {
+                state.register_special(&name);
+                if let Some(view) = state.views.first_mut() {
+                    view.active_special = Some(name);
+                }
+                state.arrange_views();
+            }
+        } else if tags != 0 && (!visible || active_special.is_some()) {
+            if active_special.is_some() {
+                if let Some(view) = state.views.first_mut() {
+                    view.active_special = None;
+                }
+                state.arrange_views();
+            }
+            if !visible {
+                state.pending_minimize = Some(window.clone());
+                state.switch_tag(tags.trailing_zeros());
+                if state.workspace_transition.is_some() || state.pending_workspace_switch.is_some()
+                {
+                    state.mark_dirty();
+                    return;
+                }
+                state.pending_minimize = None;
+            }
+        }
+    }
     // Focus the window before its flight so the in-genie window is the
     // focused one throughout (synchronous seat focus — no roundtrip,
     // keeps the gesture snappy). Focus transfers on landing via
@@ -331,6 +378,7 @@ pub fn minimize(state: &mut Kitwm, window: &Window) {
 /// Starts unfolding a minimized window from a dock target.
 pub fn restore(state: &mut Kitwm, window: &Window, icon: Option<Rectangle<i32, Logical>>) {
     finish_in_flight(state);
+    state.pending_minimize = None;
     if !state.genie_enabled {
         state.set_minimized(window, false);
         return;

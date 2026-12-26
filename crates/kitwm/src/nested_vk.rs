@@ -252,6 +252,7 @@ fn cursor_path_blocked(state: &Kitwm) -> bool {
         || state.switcher.is_some()
         || state.pending_maximize.is_some()
         || state.pending_workspace_switch.is_some()
+        || state.pending_minimize.is_some()
         || state.workspace_transition.is_some()
         || state.genie.as_ref().is_some_and(|genie| genie.is_active())
     {

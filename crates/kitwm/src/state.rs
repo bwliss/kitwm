@@ -540,6 +540,8 @@ pub struct Kitwm {
     pub config_error: Option<crate::error_overlay::Overlay>,
     /// Workspace switch waiting for the old scene capture.
     pub pending_workspace_switch: Option<crate::workspace::PendingSwitch>,
+    /// Window waiting to minimize with genie once an off-workspace switch settles.
+    pub pending_minimize: Option<Window>,
     /// Captured old scene used by fade / slide-fade transitions.
     pub workspace_fade: Option<VulkanTexture>,
     /// Whether the active backend can capture the old scene for fade.
@@ -1005,6 +1007,7 @@ impl Kitwm {
             anim: crate::anim_tree::AnimationManager::new(),
             config_error: None,
             pending_workspace_switch: None,
+            pending_minimize: None,
             workspace_fade: None,
             fade_capture_available: false,
             pending_maximize: None,
@@ -5187,6 +5190,7 @@ impl Kitwm {
             || self.dnd_icon.is_some()
             || self.pending_maximize.is_some()
             || self.pending_workspace_switch.is_some()
+            || self.pending_minimize.is_some()
             || self.workspace_transition.is_some()
             || self.genie.as_ref().is_some_and(|genie| genie.is_active())
             || self.views.iter().any(|v| {
@@ -6854,6 +6858,18 @@ impl Kitwm {
             self.workspace_transition = None;
             self.workspace_fade = None;
             self.arrange_views();
+            if let Some(window) = self.pending_minimize.take() {
+                let visible_now = self.views.first().is_some_and(|view| {
+                    view.clients.iter().any(|client| {
+                        client.window == window
+                            && !client.minimized
+                            && view.client_visible_on(client, view.active_tags)
+                    })
+                });
+                if visible_now {
+                    crate::genie::minimize(self, &window);
+                }
+            }
         } else {
             self.arrange_views();
         }
@@ -7491,7 +7507,7 @@ impl Kitwm {
         self.focus_window(Some(window));
     }
 
-    fn register_special(&mut self, name: &str) {
+    pub(crate) fn register_special(&mut self, name: &str) {
         if let Some(view) = self.views.first_mut() {
             if !view.special_names.iter().any(|n| n == name) {
                 view.special_names.push(name.to_string());
