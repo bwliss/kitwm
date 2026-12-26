@@ -352,7 +352,7 @@ pub struct Cursor {
 impl Default for Cursor {
     fn default() -> Self {
         Self {
-            theme: std::env::var("XCURSOR_THEME").unwrap_or_else(|_| "Adwaita".into()),
+            theme: std::env::var("XCURSOR_THEME").unwrap_or_else(|_| "aosp-cursors".into()),
             size: std::env::var("XCURSOR_SIZE")
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -1474,6 +1474,10 @@ impl Settings {
             "slide" | "slidevert" | "slidefade" | "slidefadevert" | "fade" | "none"
         ) {
             self.workspaces.transition = "slide".into();
+            self.workspaces.percent = 100.0;
+        } else if !matches!(base_style, "slidefade" | "slidefadevert") {
+            self.workspaces.transition = base_style.to_owned();
+            self.workspaces.percent = 100.0;
         }
 
         self.bindings.truncate(4096);

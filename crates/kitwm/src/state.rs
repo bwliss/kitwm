@@ -865,8 +865,9 @@ impl Kitwm {
             &settings.bindrs,
             user_binds_path.as_deref(),
         );
-        let control_channel = atomical::ControlChannel::create_fresh_default()
-            .or_else(atomical::ControlChannel::open_or_create_default);
+        let display_tag = socket_name.to_string_lossy().into_owned();
+        let control_channel = atomical::ControlChannel::create_fresh_for_display(&display_tag)
+            .or_else(|| atomical::ControlChannel::open_or_create_for_display(&display_tag));
         let keybinds_last_rev = control_channel
             .as_ref()
             .map_or(0, |c| c.keybinds_version());
@@ -1036,7 +1037,7 @@ impl Kitwm {
             key_mode: "default".to_string(),
             kb_layout_index: 0,
             applied_xkb,
-            atomical: atomical::SharedStateWriter::create_default()
+            atomical: atomical::SharedStateWriter::create_for_display(&display_tag)
                 .ok()
                 .map(|w| std::sync::Arc::new(std::sync::Mutex::new(w))),
             control_channel,

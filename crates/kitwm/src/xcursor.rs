@@ -101,6 +101,10 @@ fn search_roots() -> Vec<PathBuf> {
     roots.push(PathBuf::from("/usr/local/share/icons"));
     roots.push(PathBuf::from("/usr/share/icons"));
     roots.push(PathBuf::from("/usr/share/pixmaps"));
+    let bundled = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/cursors"));
+    if bundled.is_dir() {
+        roots.push(bundled);
+    }
     roots
 }
 

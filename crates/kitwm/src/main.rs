@@ -105,6 +105,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         unsafe {
             std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
         }
+        // Export socket path so detached/restarted shells keep IPC access.
+        let _ = std::process::Command::new("dbus-update-activation-environment")
+            .args(["--systemd", "WAYLAND_DISPLAY", "KIT_INSTANCE_SIGNATURE"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
         return crate::drm::run_drm(&mut event_loop, &mut state);
     }
 

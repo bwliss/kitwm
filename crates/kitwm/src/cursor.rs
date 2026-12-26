@@ -234,7 +234,11 @@ fn theme_image(
     // does not upscale (and blur) the 1x image.
     let size = ((state.settings.cursor.size as f64 * scale).round() as u32).clamp(1, 1024);
     if state.cursor_theme_key != (theme_name.clone(), size) {
-        state.cursor_theme = crate::xcursor::Theme::load(&theme_name);
+        state.cursor_theme = crate::xcursor::Theme::load(&theme_name).or_else(|| {
+            (theme_name != "aosp-cursors")
+                .then(|| crate::xcursor::Theme::load("aosp-cursors"))
+                .flatten()
+        });
         state.cursor_theme_key = (theme_name, size);
         state.cursor_textures.clear();
     }
