@@ -36,6 +36,8 @@ pub struct Animation {
     duration: Duration,
 
     cached_snapshot: Option<(VulkanTexture, i32, i32, u64)>,
+
+    cached_shadow: Option<(VulkanTexture, i32, i32, u64, u32, [u32; 3], i32)>,
 }
 
 fn hard_timeout(duration: Duration) -> Duration {
@@ -293,6 +295,7 @@ pub fn minimize(state: &mut Kitwm, window: &Window) {
         started: Instant::now(),
         duration: Duration::from_millis(params.fold_ms),
         cached_snapshot: None,
+        cached_shadow: None,
     });
 }
 
@@ -342,6 +345,7 @@ pub fn restore(state: &mut Kitwm, window: &Window, icon: Option<Rectangle<i32, L
         started: Instant::now(),
         duration: Duration::from_millis(params.unfold_ms),
         cached_snapshot: None,
+        cached_shadow: None,
     });
 }
 
@@ -814,8 +818,8 @@ void main() {
     vec2 uv = clarion_v_coords;
     float sum = 0.0;
     float total = 0.0;
-    for (int i = -8; i <= 8; i++) {
-        float t = float(i) * 0.5;
+    for (int i = -16; i <= 16; i++) {
+        float t = float(i) * 0.25;
         float w = exp(-0.5 * t * t);
         sum += texture2D(clarion_tex, uv + tap_step * float(i)).a * w;
         total += w;
@@ -862,9 +866,9 @@ fn gaussian_shadow_pass(
         let full = [Rectangle::from_size(render_size)];
         frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
         let step = if finalize {
-            [0.0, sigma / (2.0 * render_size.h.max(1) as f32)]
+            [0.0, sigma / (4.0 * render_size.h.max(1) as f32)]
         } else {
-            [sigma / (2.0 * render_size.w.max(1) as f32), 0.0]
+            [sigma / (4.0 * render_size.w.max(1) as f32), 0.0]
         };
         let mut textures = std::collections::HashMap::new();
         textures.insert("clarion_tex".to_owned(), source.clone());
@@ -895,56 +899,18 @@ fn gaussian_shadow_pass(
     Some(output)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_warped_shadow(
+fn build_cached_shadow(
     renderer: &mut NativeRenderer,
-    grid: &[[f32; 2]],
-    segs: usize,
-    scale: f64,
-    frame_rect: Rectangle<i32, Logical>,
-    icon: Rectangle<i32, Logical>,
-    spec: &crate::decor::GpuShadowSpec,
     format: Fourcc,
+    scale: f64,
+    spec: &crate::decor::GpuShadowSpec,
     snapshot: &VulkanTexture,
-) -> Option<(
-    std::sync::Arc<glint::vulkan::Program>,
-    glint::vulkan::VulkanTexture,
-    Rectangle<i32, Physical>,
-    f32,
-    [f32; 3],
-)> {
+) -> Option<(VulkanTexture, i32)> {
     use smithay::backend::renderer::Frame as _;
-    let ox = f64::from(spec.offset_x) * scale;
-    let oy = f64::from(spec.offset_y) * scale;
     let sigma = (f64::from(spec.blur).max(0.0) * scale) as f32;
-
-    let support = (4.0 * sigma).ceil() as i32 + 2;
-
-    let x0 = f64::from(frame_rect.loc.x.min(icon.loc.x)) * scale + ox;
-    let y0 = f64::from(frame_rect.loc.y.min(icon.loc.y)) * scale + oy;
-    let x1 = f64::from(
-        (frame_rect.loc.x + frame_rect.size.w).max(icon.loc.x + icon.size.w),
-    ) * scale
-        + ox;
-    let y1 = f64::from(
-        (frame_rect.loc.y + frame_rect.size.h).max(icon.loc.y + icon.size.h),
-    ) * scale
-        + oy;
-    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
-        return None;
-    }
-    let loc = Point::<i32, Physical>::from((
-        x0.floor() as i32 - support,
-        y0.floor() as i32 - support,
-    ));
-    let end = Point::<i32, Physical>::from((
-        x1.ceil() as i32 + support,
-        y1.ceil() as i32 + support,
-    ));
-    let dest = Rectangle::<i32, Physical>::new(
-        loc,
-        Size::from(((end.x - loc.x).max(1), (end.y - loc.y).max(1))),
-    );
+    let pad = (4.0 * sigma).ceil() as i32 + 2;
+    let full_w = (snapshot.width as i32 + pad * 2).max(1);
+    let full_h = (snapshot.height as i32 + pad * 2).max(1);
     let program = if renderer.animation_program_ready(
         glint::vulkan::ProgramType::Resize,
         SHADOW_BLUR_FRAGMENT,
@@ -959,40 +925,12 @@ fn build_warped_shadow(
         );
         return None;
     };
-    let w = f64::from(dest.size.w);
-    let h = f64::from(dest.size.h);
-    let vertex = |index: usize| -> glint::vulkan::MeshGpuVertex {
-        let row = index / (segs + 1);
-        let col = index % (segs + 1);
-        let g = grid[index];
-        glint::vulkan::MeshGpuVertex {
-            position: [
-                ((f64::from(g[0]) * scale + ox - f64::from(dest.loc.x)) / w) as f32,
-                ((f64::from(g[1]) * scale + oy - f64::from(dest.loc.y)) / h) as f32,
-            ],
-            uv: [col as f32 / segs as f32, row as f32 / segs as f32],
-        }
-    };
-    let mut vertices = Vec::with_capacity(segs * segs * 6);
-    for row in 0..segs {
-        for col in 0..segs {
-            let a = row * (segs + 1) + col;
-            let b = a + 1;
-            let c = a + segs + 1;
-            let d = c + 1;
-            vertices.extend([vertex(a), vertex(b), vertex(c), vertex(b), vertex(d), vertex(c)]);
-        }
-    }
 
-    // render soft genie shadows at half resolution to cut fillrate and VRAM 4x
-    let s_w = ((dest.size.w + 1) / 2).max(1);
-    let s_h = ((dest.size.h + 1) / 2).max(1);
-    let s_sigma = sigma * 0.5;
-    let canvas_size: Size<i32, Buffer> = Size::from((s_w, s_h));
-    let mut warped = renderer.create_buffer(format, canvas_size).ok()?;
+    let canvas_size: Size<i32, Buffer> = Size::from((full_w, full_h));
+    let mut padded = renderer.create_buffer(format, canvas_size).ok()?;
     {
-        let render_size: Size<i32, Physical> = Size::from((s_w, s_h));
-        let mut fb = renderer.bind(&mut warped).ok()?;
+        let render_size: Size<i32, Physical> = Size::from((full_w, full_h));
+        let mut fb = renderer.bind(&mut padded).ok()?;
         let deadline = Instant::now() + Duration::from_millis(100);
         let mut frame = loop {
             match renderer.render(&mut fb, render_size, Transform::Normal) {
@@ -1005,34 +943,35 @@ fn build_warped_shadow(
         };
         let full = [Rectangle::from_size(render_size)];
         frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
+        let dst = Rectangle::<i32, Physical>::new(
+            (pad, pad).into(),
+            (snapshot.width as i32, snapshot.height as i32).into(),
+        );
+        let vertices = [
+            glint::vulkan::MeshGpuVertex { position: [0.0, 0.0], uv: [0.0, 0.0] },
+            glint::vulkan::MeshGpuVertex { position: [1.0, 0.0], uv: [1.0, 0.0] },
+            glint::vulkan::MeshGpuVertex { position: [0.0, 1.0], uv: [0.0, 1.0] },
+            glint::vulkan::MeshGpuVertex { position: [1.0, 0.0], uv: [1.0, 0.0] },
+            glint::vulkan::MeshGpuVertex { position: [1.0, 1.0], uv: [1.0, 1.0] },
+            glint::vulkan::MeshGpuVertex { position: [0.0, 1.0], uv: [0.0, 1.0] },
+        ]
+        .to_vec();
         frame
-            .draw_mesh_texture(
-                snapshot,
-                Rectangle::<i32, Physical>::from_size(render_size),
-                &full,
-                vertices,
-                [1.0, 1.0],
-                1.0,
-            )
+            .draw_mesh_texture(snapshot, dst, &[dst], vertices, [1.0, 1.0], 1.0)
             .ok()?;
         let _ = frame.finish().ok()?;
     }
 
     let horizontal = gaussian_shadow_pass(
-        renderer,
-        &program,
-        &warped,
-        format,
-        s_w,
-        s_h,
-        s_sigma,
-        false,
-        spec.color,
-        1.0,
+        renderer, &program, &padded, format, full_w, full_h, sigma, false, spec.color, 1.0,
     );
-    renderer.recycle_offscreen(warped);
+    renderer.recycle_offscreen(padded);
     let horizontal = horizontal?;
-    Some((program, horizontal, dest, s_sigma, spec.color))
+    let blurred = gaussian_shadow_pass(
+        renderer, &program, &horizontal, format, full_w, full_h, sigma, true, spec.color, 1.0,
+    );
+    renderer.recycle_offscreen(horizontal);
+    Some((blurred?, pad))
 }
 
 pub fn draw(
@@ -1241,12 +1180,122 @@ pub fn draw(
     let shadow_alpha = genie_spec
         .as_ref()
         .map_or(0.0, |spec| spec.opacity * alpha * live_alpha);
-    let warped_shadow = genie_spec.as_ref().and_then(|spec| {
-        let format = smithay::backend::renderer::Texture::format(target)
-            .unwrap_or(Fourcc::Abgr8888);
-        build_warped_shadow(
-            renderer, &grid, SEGS, scale, frame_rect, icon, spec, format, &snapshot,
-        )
+    let cached_shadow = genie_spec.as_ref().and_then(|spec| {
+        let blur_bits = spec.blur.to_bits();
+        let color_bits = [
+            spec.color[0].to_bits(),
+            spec.color[1].to_bits(),
+            spec.color[2].to_bits(),
+        ];
+        let snap_w = snapshot.width as i32;
+        let snap_h = snapshot.height as i32;
+        let reuse = animation.cached_shadow.as_ref().is_some_and(
+            |(_, cw, ch, cs, cb, cc, _)| {
+                *cw == snap_w
+                    && *ch == snap_h
+                    && *cs == scale_bits
+                    && *cb == blur_bits
+                    && *cc == color_bits
+            },
+        );
+        if reuse {
+            let entry = animation.cached_shadow.as_ref().unwrap();
+            Some((entry.0.clone(), entry.6, spec.offset_x, spec.offset_y))
+        } else {
+            let format = smithay::backend::renderer::Texture::format(target)
+                .unwrap_or(Fourcc::Abgr8888);
+            let (tex, pad_px) = build_cached_shadow(renderer, format, scale, spec, &snapshot)?;
+            animation.cached_shadow = Some((
+                tex.clone(),
+                snap_w,
+                snap_h,
+                scale_bits,
+                blur_bits,
+                color_bits,
+                pad_px,
+            ));
+            Some((tex, pad_px, spec.offset_x, spec.offset_y))
+        }
+    });
+    let shadow_mesh = cached_shadow.map(|(tex, pad_px, ox, oy)| {
+        let pad_log = (f64::from(pad_px) / scale).round() as i32;
+        let s_rect = crate::rules::layout_semantics::IRect::new(
+            frame_rect.loc.x - pad_log + ox.round() as i32,
+            frame_rect.loc.y - pad_log + oy.round() as i32,
+            frame_rect.size.w + pad_log * 2,
+            frame_rect.size.h + pad_log * 2,
+        );
+        let s_grid = crate::genie_warp::warp_grid_shader(
+            s_rect,
+            crate::rules::layout_semantics::IRect::new(
+                icon.loc.x,
+                icon.loc.y,
+                icon.size.w,
+                icon.size.h,
+            ),
+            f64::from(transform.warp_progress),
+            SEGS,
+            &shader_params,
+        );
+        let (mut sx0, mut sy0, mut sx1, mut sy1) = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for v in &s_grid {
+            sx0 = sx0.min(f64::from(v[0]));
+            sy0 = sy0.min(f64::from(v[1]));
+            sx1 = sx1.max(f64::from(v[0]));
+            sy1 = sy1.max(f64::from(v[1]));
+        }
+        let s_bbox = Rectangle::new(
+            (sx0.floor() as i32, sy0.floor() as i32).into(),
+            (
+                ((sx1.ceil() - sx0.floor()) as i32).max(1),
+                ((sy1.ceil() - sy0.floor()) as i32).max(1),
+            )
+                .into(),
+        );
+        let s_loc: Point<i32, Physical> = s_bbox.loc.to_physical_precise_round(scale);
+        let s_end: Point<i32, Physical> =
+            (s_bbox.loc + s_bbox.size).to_physical_precise_round(scale);
+        let s_dest = Rectangle::<i32, Physical>::new(
+            s_loc,
+            Size::from(((s_end.x - s_loc.x).max(1), (s_end.y - s_loc.y).max(1))),
+        );
+        let sw = f64::from(s_bbox.size.w.max(1));
+        let sh = f64::from(s_bbox.size.h.max(1));
+        let s_vertex = |index: usize| -> glint::vulkan::MeshGpuVertex {
+            let row = index / (SEGS + 1);
+            let col = index % (SEGS + 1);
+            let g = s_grid[index];
+            glint::vulkan::MeshGpuVertex {
+                position: [
+                    ((f64::from(g[0]) - f64::from(s_bbox.loc.x)) / sw) as f32,
+                    ((f64::from(g[1]) - f64::from(s_bbox.loc.y)) / sh) as f32,
+                ],
+                uv: [col as f32 / SEGS as f32, row as f32 / SEGS as f32],
+            }
+        };
+        let mut s_verts = Vec::with_capacity(SEGS * SEGS * 6);
+        for row in 0..SEGS {
+            for col in 0..SEGS {
+                let a = row * (SEGS + 1) + col;
+                let b = a + 1;
+                let c = a + SEGS + 1;
+                let d = c + 1;
+                s_verts.extend([
+                    s_vertex(a),
+                    s_vertex(b),
+                    s_vertex(c),
+                    s_vertex(b),
+                    s_vertex(d),
+                    s_vertex(c),
+                ]);
+            }
+        }
+        (tex, s_dest, s_verts)
     });
     let draw = (|| -> anyhow::Result<()> {
         let mut framebuffer = renderer.bind(target).context("binding the genie target")?;
@@ -1261,27 +1310,15 @@ pub fn draw(
             }
         };
 
-        if let Some((program, coverage, dest, sigma, color)) = &warped_shadow {
-            let mut textures = std::collections::HashMap::new();
-            textures.insert("clarion_tex".to_owned(), coverage.clone());
-            let step = [0.0, *sigma / (2.0 * coverage.height.max(1) as f32)];
-            let uniforms = [
-                Uniform::new("tap_step", UniformValue::_2f(step[0], step[1])),
-                Uniform::new(
-                    "shadow_color",
-                    UniformValue::_4f(color[0], color[1], color[2], 1.0),
-                ),
-                Uniform::new("alpha", UniformValue::_1f(shadow_alpha)),
-                Uniform::new("finalize", UniformValue::_1f(1.0)),
-            ];
+        if let Some((shadow_tex, s_dest, s_verts)) = shadow_mesh {
             frame
-                .draw_animation_shader(
-                    program,
-                    &textures,
-                    &uniforms,
-                    Rectangle::<f64, Buffer>::new((0.0, 0.0).into(), (1.0, 1.0).into()),
-                    *dest,
-                    &[Rectangle::from_size(dest.size)],
+                .draw_mesh_texture(
+                    &shadow_tex,
+                    s_dest,
+                    &[Rectangle::from_size(s_dest.size)],
+                    s_verts,
+                    [1.0, 1.0],
+                    shadow_alpha,
                 )
                 .context("drawing the genie shadow")?;
         }
@@ -1299,9 +1336,6 @@ pub fn draw(
         wait_frame(renderer, &sync);
         Ok(())
     })();
-    if let Some((_, coverage, _, _, _)) = warped_shadow {
-        renderer.recycle_offscreen(coverage);
-    }
     if let Err(err) = draw {
         tracing::warn!("genie draw failed: {err:#}");
         if animation.fold {
