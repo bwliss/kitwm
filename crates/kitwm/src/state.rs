@@ -2988,11 +2988,12 @@ impl Kitwm {
         );
     }
 
-    fn start_lazy_xwayland(&mut self, event_loop: &mut EventLoop<'static, Self>) -> bool {
+    fn start_lazy_xwayland_with_handle(
+        &mut self,
+        handle: smithay::reexports::calloop::LoopHandle<'static, Self>,
+        requested_display: Option<u32>,
+    ) -> bool {
         use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
-        let requested_display = std::env::var("KIT_XWAYLAND_DISPLAY")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok());
         let Some((display_number, lock_path, sock_path, fs_listener, abs_listener)) =
             Self::acquire_lazy_x11_sockets(requested_display)
         else {
@@ -3021,7 +3022,6 @@ impl Kitwm {
         let tokens = std::sync::Arc::new(std::sync::Mutex::new(
             Vec::<smithay::reexports::calloop::RegistrationToken>::new(),
         ));
-        let handle = event_loop.handle();
 
         let register = |raw_fd: i32| {
             let listeners = listeners.clone();
@@ -3064,6 +3064,36 @@ impl Kitwm {
             "lazy XWayland armed (0 MiB until first X11 client connects)"
         );
         true
+    }
+
+    fn start_lazy_xwayland(&mut self, event_loop: &mut EventLoop<'static, Self>) -> bool {
+        let requested_display = std::env::var("KIT_XWAYLAND_DISPLAY")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok());
+        self.start_lazy_xwayland_with_handle(event_loop.handle(), requested_display)
+    }
+
+    pub fn rearm_lazy_xwayland(&mut self) {
+        if !self.lazy_xwayland || self.quit_requested || self.xwm.is_some() {
+            return;
+        }
+        let Some(handle) = self.loop_handle.clone() else {
+            return;
+        };
+        let prev_display = self.xdisplay;
+        if let Some(d) = prev_display {
+            // Remove any leftover socket/lock from the exited Xwayland instance.
+            let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{d}"));
+            let _ = std::fs::remove_file(format!("/tmp/.X{d}-lock"));
+        }
+        let requested = prev_display.or_else(|| {
+            std::env::var("KIT_XWAYLAND_DISPLAY")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+        });
+        if self.start_lazy_xwayland_with_handle(handle, requested) {
+            tracing::info!(display = ?self.xdisplay, "XWayland unloaded (no X11 clients); lazy listener re-armed");
+        }
     }
 
     pub fn start_xwayland(&mut self, event_loop: &mut EventLoop<'static, Self>) {

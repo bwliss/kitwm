@@ -293,6 +293,13 @@ impl XwmHandler for Kitwm {
     fn ping_acked(&mut self, _xwm: XwmId, surface: X11Surface, _timestamp: u32) {
         self.handle_x11_pong(surface.window_id());
     }
+
+    fn disconnected(&mut self, _xwm: XwmId) {
+        self.xwm = None;
+        self.x11_or_above.clear();
+        self.x11_or_workspaces.clear();
+        self.rearm_lazy_xwayland();
+    }
 }
 
 impl Kitwm {

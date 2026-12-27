@@ -318,6 +318,7 @@ impl EmbeddedShell {
                     .iter()
                     .map(|e| e.as_ptr())
                     .collect();
+                let (lock_ctx, lock_fn, unlock_fn) = ctx_clone.device_lock.raw_callbacks();
                 let desc = glint::shared_vk::SharedVulkanDesc {
                     abi: glint::shared_vk::SHARED_VK_ABI,
                     vk_instance,
@@ -331,6 +332,9 @@ impl EmbeddedShell {
                     instance_ext_count: inst_exts.len(),
                     device_exts: dev_exts.as_ptr(),
                     device_ext_count: dev_exts.len(),
+                    lock_ctx,
+                    lock_fn: Some(lock_fn),
+                    unlock_fn: Some(unlock_fn),
                 };
                 tracing::info!(
                     family = desc.queue_family_index,
