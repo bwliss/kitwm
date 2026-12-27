@@ -9,10 +9,7 @@
     </picture>
   </a>
   <a href="https://github.com/bwliss/kitwm/actions/workflows/ci.yml">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/CI-GitHub%20Actions.svg?variant=secondary&size=sm&mode=dark&logo=githubactions">
-      <img alt="CI" src="https://shieldcn.dev/badge/CI-GitHub%20Actions.svg?variant=secondary&size=sm&mode=light&logo=githubactions">
-    </picture>
+    <img alt="GitHub Actions CI" src="https://github.com/bwliss/kitwm/actions/workflows/ci.yml/badge.svg?branch=main">
   </a>
   <a href="LICENSE">
     <picture>
@@ -27,7 +24,3 @@ Use the [Bwliss installer](https://github.com/bwliss/bwliss) to install the desk
 Run `kitwm -c gtk3-demo` from an existing desktop to try the nested SDL3 backend. Start `kitwm --drm` from a separate VT for direct display output. Kit uses hardware Vulkan, configures layouts and keybindings in Python, and can host X11 apps through XWayland.
 
 See [the parity harness](scripts/parity/README.md) for nested checks and [NOTICE](NOTICE) for renderer credits.
-
-for inquiries, contact hello@buwryy.net
-
-<p align="center">made with ♡ by <a href="https://github.com/buwryme">buwryme</a></p>
