@@ -5002,14 +5002,15 @@ impl Kitwm {
                             0
                         };
                         let area_top = area.y.round() as i32 + dy;
-                        let content_y = if self.titlebar_style.position.is_bottom() {
-                            let area_bottom = (area.y + area.h).round() as i32 + dy;
-                            let max_y = (area_bottom - size.h - bar_height).max(area_top);
-                            location.y.clamp(area_top, max_y)
-                        } else {
-                            let bar_y = (location.y - bar_height).max(area_top);
-                            bar_y + bar_height
-                        };
+                        let area_bottom = (area.y + area.h).round() as i32 + dy;
+                        let content_y = clamp_floating_content_y(
+                            location.y,
+                            size.h,
+                            bar_height,
+                            area_top,
+                            area_bottom,
+                            self.titlebar_style.position.is_bottom(),
+                        );
                         let plan = crate::titlebar_frame::plan_titlebar_frame(
                             &crate::titlebar_frame::TitlebarFrameInput {
                                 outer: crate::titlebar_frame::IRect::new(
@@ -5653,6 +5654,43 @@ impl Kitwm {
     }
 
     pub fn move_window_frame(&mut self, window: &Window, content: Point<i32, Logical>) {
+        // clamp to the output's non-exclusive zone so dragging against the bar never fights layout
+        let mut content = content;
+        let titlebar_bottom = self.titlebar_style.position.is_bottom();
+        let reserved_bar = self.titlebar_style.reserved();
+        let mut clamp_bounds: Option<(i32, i32, i32, i32)> = None;
+        for view in &self.views {
+            if let Some(client) = view.clients.iter().find(|client| &client.window == window) {
+                if client.floating && !client.fullscreen && !client.overlay {
+                    if let Some(output_geo) = self.space.output_geometry(&view.output) {
+                        let zone = layer_map_for_output(&view.output).non_exclusive_zone();
+                        let area_top = output_geo.loc.y + zone.loc.y;
+                        let area_bottom = area_top + zone.size.h.max(0);
+                        let content_h = client
+                            .frame
+                            .as_ref()
+                            .map_or_else(|| toplevel_geometry(window).size.h, |f| f.content.size.h);
+                        let bar_height = if client.titlebar_visible && !client.game_mode_active() {
+                            reserved_bar
+                        } else {
+                            0
+                        };
+                        clamp_bounds = Some((content_h, bar_height, area_top, area_bottom));
+                    }
+                }
+                break;
+            }
+        }
+        if let Some((content_h, bar_height, area_top, area_bottom)) = clamp_bounds {
+            content.y = clamp_floating_content_y(
+                content.y,
+                content_h,
+                bar_height,
+                area_top,
+                area_bottom,
+                titlebar_bottom,
+            );
+        }
         self.mark_dirty();
         self.space
             .relocate_element(window, content - window_inset(window));
@@ -8740,6 +8778,24 @@ pub fn window_size_limits(window: &Window) -> (Size<i32, Logical>, Size<i32, Log
 }
 
 #[must_use]
+pub fn clamp_floating_content_y(
+    content_y: i32,
+    content_h: i32,
+    bar_height: i32,
+    area_top: i32,
+    area_bottom: i32,
+    titlebar_bottom: bool,
+) -> i32 {
+    if titlebar_bottom {
+        let max_y = (area_bottom - content_h - bar_height).max(area_top);
+        content_y.clamp(area_top, max_y)
+    } else {
+        let bar_y = (content_y - bar_height).max(area_top);
+        bar_y + bar_height
+    }
+}
+
+#[must_use]
 pub fn clamp_window_size(window: &Window, size: Size<i32, Logical>) -> Size<i32, Logical> {
 
     if window_uses_buffer_content_size(window)
@@ -11537,5 +11593,15 @@ mod anim_helper_tests {
 
         let shrunk = maximize_rect_at(new, old, 2.0);
         assert_eq!((shrunk.size.w, shrunk.size.h), (1, 1));
+    }
+
+    #[test]
+    fn clamp_floating_content_y_keeps_window_clear_of_bar() {
+        assert_eq!(clamp_floating_content_y(20, 400, 32, 48, 1080, false), 80);
+        assert_eq!(clamp_floating_content_y(80, 400, 32, 48, 1080, false), 80);
+        assert_eq!(clamp_floating_content_y(200, 400, 32, 48, 1080, false), 200);
+        assert_eq!(clamp_floating_content_y(10, 400, 0, 48, 1080, false), 48);
+        assert_eq!(clamp_floating_content_y(20, 400, 32, 48, 1040, true), 48);
+        assert_eq!(clamp_floating_content_y(900, 400, 32, 48, 1040, true), 608);
     }
 }

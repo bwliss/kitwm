@@ -33,8 +33,8 @@ impl PointerGrab<Kitwm> for MoveSurfaceGrab {
         let delta = event.location - self.start_data.location;
         let new_location = self.initial_window_location.to_f64() + delta;
         let location = new_location.to_i32_round();
-        data.space.map_element(self.window.clone(), location, true);
         data.move_window_frame(&self.window, location);
+        data.space.raise_element(&self.window, true);
     }
 
     fn relative_motion(
