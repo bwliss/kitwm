@@ -18,6 +18,7 @@ fn fullscreen_bar_slide(
     pointer: smithay::utils::Point<f64, smithay::utils::Logical>,
     bar_h: i32,
     position: glint::titlebar::TitlebarPosition,
+    pointer_locked: bool,
 ) -> i32 {
     use std::time::{Duration, Instant};
     const TRIGGER_STRIP: f64 = 4.0;
@@ -29,6 +30,13 @@ fn fullscreen_bar_slide(
         client.fs_bar = None;
         client.fs_bar_slide = 0;
         return 0;
+    }
+    let bottom = position.is_bottom();
+    if pointer_locked {
+        client.fs_bar = None;
+        let slide = if bottom { bar_h } else { -bar_h };
+        client.fs_bar_slide = slide;
+        return slide;
     }
     let Some(content) = client.frame.as_ref().map(|frame| frame.content) else {
         return 0;
@@ -55,7 +63,6 @@ fn fullscreen_bar_slide(
     let current = client.fs_bar.as_ref().map_or(0.0, |fs| progress_of(fs));
     let x_inside = pointer.x >= content.loc.x as f64
         && pointer.x < (content.loc.x + content.size.w) as f64;
-    let bottom = position.is_bottom();
     let in_strip = if bottom {
         let edge = (content.loc.y + content.size.h) as f64;
         x_inside && pointer.y >= edge - TRIGGER_STRIP && pointer.y < edge
@@ -130,6 +137,7 @@ struct TitleSig {
     title: u64,
     app_id: u64,
     focused: bool,
+    fullscreen: bool,
     hover: Option<usize>,
     revision: u64,
     fp: u64,
@@ -614,6 +622,7 @@ fn refresh_window_chrome(
                 title: sig_hash(&title),
                 app_id: sig_hash(&app_id),
                 focused: is_focused,
+                fullscreen: client.fullscreen,
                 hover: client.titlebar.hover,
                 revision: style_revision,
                 fp,
@@ -663,6 +672,9 @@ fn refresh_window_chrome(
             if call_bar {
 
                 let mut bar_style = style.clone();
+                if client.fullscreen {
+                    bar_style.radius = 0;
+                }
                 if settings.titlebar.attached
                     && crate::decor::effective(settings, client, is_focused).shadow_enabled
                 {
@@ -1959,10 +1971,11 @@ pub fn draw_windows(
         let bar_h = state.titlebar_style.height;
         let bar_pos = state.titlebar_style.position;
         let pointer = state.chrome_pointer_location();
+        let pointer_locked = state.pointer_locked;
         for view in &mut state.views {
             for client in &mut view.clients {
                 if client.fullscreen {
-                    fullscreen_bar_slide(client, pointer, bar_h, bar_pos);
+                    fullscreen_bar_slide(client, pointer, bar_h, bar_pos, pointer_locked);
                 }
             }
         }
@@ -3070,6 +3083,7 @@ pub fn draw_windows_local_blur(
         id: u64,
         opaque: bool,
         titlebar_translucent: bool,
+        backdrop_below_epoch: u64,
     }
 
     if !pass_has_windows(
@@ -3094,6 +3108,7 @@ pub fn draw_windows_local_blur(
         let bar_h = state.titlebar_style.height;
         let bar_pos = state.titlebar_style.position;
         let pointer = state.chrome_pointer_location();
+        let pointer_locked = state.pointer_locked;
         for view in &mut state.views {
             for client in &mut view.clients {
 
@@ -3105,7 +3120,7 @@ pub fn draw_windows_local_blur(
             continue;
         }
                 if client.fullscreen {
-                    fullscreen_bar_slide(client, pointer, bar_h, bar_pos);
+                    fullscreen_bar_slide(client, pointer, bar_h, bar_pos, pointer_locked);
                 }
             }
         }
@@ -3169,6 +3184,7 @@ pub fn draw_windows_local_blur(
                 id: 0,
                 opaque: true,
                 titlebar_translucent: false,
+                backdrop_below_epoch: 0,
             });
             continue;
         };
@@ -3530,6 +3546,7 @@ pub fn draw_windows_local_blur(
             id: client.id,
             opaque,
             titlebar_translucent,
+            backdrop_below_epoch: client.backdrop_below_epoch,
         });
     }
 
@@ -3549,7 +3566,6 @@ pub fn draw_windows_local_blur(
     use smithay::backend::renderer::element::Element as _;
     use std::hash::{Hash as _, Hasher as _};
     let mut below_hasher = std::collections::hash_map::DefaultHasher::new();
-    state.xray_epoch_full.hash(&mut below_hasher);
     let fold_entry =
         |hasher: &mut std::collections::hash_map::DefaultHasher, entry: &Entry| {
             entry.id.hash(hasher);
@@ -3580,7 +3596,9 @@ pub fn draw_windows_local_blur(
     let mut plans: Vec<PatchPlan> = Vec::with_capacity(entries.len());
     let (mut bd_hits, mut bd_misses) = (0u32, 0u32);
     for entry in &entries {
-        let below_sig = below_hasher.finish();
+        let mut entry_hasher = below_hasher.clone();
+        entry.backdrop_below_epoch.hash(&mut entry_hasher);
+        let below_sig = entry_hasher.finish();
         if entry.alpha <= 0.001 {
             fold_entry(&mut below_hasher, entry);
             plans.push(PatchPlan::Invisible);
@@ -4501,6 +4519,9 @@ fn layer_mask_texture(
         }
     }
     let _ = frame.finish().ok()?;
+    if let Some((_, _, _, _, old_tex, _, _)) = state.layer_mask_cache.remove(&id) {
+        renderer.recycle_offscreen(old_tex);
+    }
     state.layer_mask_cache.insert(
         id.clone(),
         (

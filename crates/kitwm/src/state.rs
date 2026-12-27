@@ -2300,24 +2300,26 @@ impl Kitwm {
         }
         match layer_owned {
             Some(true) => {
-
-                let hits_window = match &commit_rects {
-                    Some(rects) => self
-                        .views
-                        .iter()
-                        .flat_map(|view| view.clients.iter())
-                        .filter_map(|client| client.frame.as_ref().map(|f| f.outer()))
-                        .any(|outer| rects.iter().any(|r| r.intersection(outer).is_some())),
-                    None => match layer_geo {
-                        None => true,
-                        Some(geo) => self
-                            .views
-                            .iter()
-                            .flat_map(|view| view.clients.iter())
-                            .filter_map(|client| client.frame.as_ref().map(|f| f.outer()))
-                            .any(|outer| geo.intersection(outer).is_some()),
-                    },
-                };
+                let mut hits_window = false;
+                for view in &mut self.views {
+                    for client in &mut view.clients {
+                        let Some(outer) = client.frame.as_ref().map(|f| f.outer()) else {
+                            continue;
+                        };
+                        let hits = match &commit_rects {
+                            Some(rects) => rects.iter().any(|r| r.intersection(outer).is_some()),
+                            None => match layer_geo {
+                                None => true,
+                                Some(geo) => geo.intersection(outer).is_some(),
+                            },
+                        };
+                        if hits {
+                            client.backdrop_below_epoch =
+                                client.backdrop_below_epoch.wrapping_add(1);
+                            hits_window = true;
+                        }
+                    }
+                }
                 if hits_window {
                     self.backdrop_version = self.backdrop_version.wrapping_add(1);
                     if Self::zdebug() {
@@ -4333,6 +4335,7 @@ impl Kitwm {
             dim_from: 0.0,
             dim_to: 0.0,
             dim_started: None,
+            backdrop_below_epoch: 0,
         });
 
         if tags != 0 {

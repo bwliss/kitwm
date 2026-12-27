@@ -1351,11 +1351,8 @@ fn inner(
         let mut ph_cursor = 0u128;
         let mut ph_captures = 0u128;
         let mut ph_exports = 0u128;
+        let mut ph_copy = 0u128;
         let mut did_cursor_only = false;
-        if let Some(gbm) = &gbm_present {
-            let next = (current + 1) % gbm.textures.len();
-            target = gbm.textures[next].clone();
-        }
         if state.session_locked && !state.frame_needed() {
 
             let refresh_hz = u64::from(mode.vrefresh().max(1));
@@ -1720,12 +1717,27 @@ fn inner(
         let flip_wait_start = std::time::Instant::now();
         let mut gbm_failed = false;
         let mut presented_via_gbm = false;
-        if let Some(gbm) = &gbm_present {
-
+        if let Some(gbm) = &mut gbm_present {
+            // Render the full frame into the VRAM-local OPTIMAL `target` and
+            // copy to the linear cross-GPU scanout buffer once before flip so
+            // blur captures and blending never stall on linear system memory.
+            let copy_tp = std::time::Instant::now();
+            let copy_ok = match copy_full_texture(&mut renderer, &mut gbm.textures[next], &target) {
+                Ok(()) => {
+                    ph_copy = copy_tp.elapsed().as_millis();
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "GBM scanout copy failed; falling back to readback present");
+                    gbm_failed = true;
+                    false
+                }
+            };
             let wait_idle =
                 std::env::var_os("KIT_GBM_WAIT_IDLE").is_none_or(|value| value != "0");
+            if copy_ok {
             match if wait_idle {
-                wait_target_idle(&mut renderer, &mut target)
+                wait_target_idle(&mut renderer, &mut gbm.textures[next])
             } else {
                 Ok(())
             } {
@@ -1802,6 +1814,7 @@ fn inner(
                     tracing::warn!(?err, "GBM present sync failed; falling back to readback present");
                     gbm_failed = true;
                 }
+            }
             }
         }
         if gbm_failed {
@@ -1930,6 +1943,7 @@ fn inner(
                 cursor = ph_cursor,
                 captures = ph_captures,
                 exports = ph_exports,
+                copy_scanout = ph_copy,
                 cursor_only = did_cursor_only,
                 "slow frame (drm)"
             );

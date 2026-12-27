@@ -201,6 +201,8 @@ pub struct ClientEntry {
     pub dim_to: f32,
 
     pub dim_started: Option<std::time::Instant>,
+
+    pub backdrop_below_epoch: u64,
 }
 
 impl ClientEntry {

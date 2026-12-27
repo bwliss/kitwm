@@ -512,6 +512,9 @@ impl Kitwm {
     }
 
     fn pointer_touches_fullscreen_bar(&self, pos: Point<f64, Logical>) -> bool {
+        if self.pointer_locked {
+            return false;
+        }
         let bar_h = f64::from(self.titlebar_style.height.max(1));
         self.views
             .iter()
@@ -1203,14 +1206,7 @@ impl Kitwm {
                     );
                     pointer.frame(self);
                     self.move_locked_pointer_probe(raw_delta);
-                    let now_near = self
-                        .pointer_touches_fullscreen_bar(self.chrome_pointer_location());
-                    let hover_changed = if before.fs_bar_near || now_near {
-                        self.update_titlebar_hover(self.chrome_pointer_location())
-                    } else {
-                        false
-                    };
-                    if before.fs_bar_near != now_near || hover_changed {
+                    if before.fs_bar_near {
                         self.mark_dirty();
                     }
                     return;
@@ -1339,9 +1335,7 @@ impl Kitwm {
                     }
                     pointer.frame(self);
                     self.locked_pointer_probe = Some(pos);
-                    let now_near = self
-                        .pointer_touches_fullscreen_bar(self.chrome_pointer_location());
-                    if before.fs_bar_near != now_near {
+                    if before.fs_bar_near {
                         self.mark_dirty();
                     }
                     return;
