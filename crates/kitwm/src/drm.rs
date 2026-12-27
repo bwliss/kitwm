@@ -532,7 +532,7 @@ fn wait_target_idle(
     let budget_ms: u64 = std::env::var("KIT_PRESENT_SYNC_WAIT_MS")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(100);
+        .unwrap_or(250);
     if budget_ms == 0 {
         sync.wait()
             .map_err(|_| anyhow::anyhow!("present fence wait interrupted"))?;

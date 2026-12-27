@@ -604,7 +604,7 @@ fn capture_window(
     let mut framebuffer = renderer
         .bind(&mut texture)
         .context("binding the genie snapshot")?;
-    let deadline = Instant::now() + Duration::from_millis(12);
+    let deadline = Instant::now() + Duration::from_millis(100);
     let mut frame = loop {
         match renderer.render(&mut framebuffer, render_size, Transform::Normal) {
             Ok(frame) => break frame,
@@ -732,7 +732,7 @@ fn capture_window(
     let mut fb = renderer
         .bind(&mut masked)
         .context("binding the genie mask target")?;
-    let deadline = Instant::now() + Duration::from_millis(12);
+    let deadline = Instant::now() + Duration::from_millis(100);
     let mut mframe = loop {
         match renderer.render(&mut fb, render_size, Transform::Normal) {
             Ok(frame) => break frame,
@@ -815,7 +815,7 @@ fn gaussian_shadow_pass(
     let render_size: Size<i32, Physical> = Size::from((width.max(1), height.max(1)));
     {
         let mut fb = renderer.bind(&mut output).ok()?;
-        let deadline = Instant::now() + Duration::from_millis(12);
+        let deadline = Instant::now() + Duration::from_millis(100);
         let mut frame = loop {
             match renderer.render(&mut fb, render_size, Transform::Normal) {
                 Ok(frame) => break frame,
@@ -955,7 +955,7 @@ fn build_warped_shadow(
     {
         let render_size: Size<i32, Physical> = Size::from((dest.size.w, dest.size.h));
         let mut fb = renderer.bind(&mut warped).ok()?;
-        let deadline = Instant::now() + Duration::from_millis(12);
+        let deadline = Instant::now() + Duration::from_millis(100);
         let mut frame = loop {
             match renderer.render(&mut fb, render_size, Transform::Normal) {
                 Ok(frame) => break frame,
@@ -1194,7 +1194,7 @@ pub fn draw(
     });
     let draw = (|| -> anyhow::Result<()> {
         let mut framebuffer = renderer.bind(target).context("binding the genie target")?;
-        let deadline = Instant::now() + Duration::from_millis(12);
+        let deadline = Instant::now() + Duration::from_millis(100);
         let mut frame = loop {
             match renderer.render(&mut framebuffer, size, Transform::Normal) {
                 Ok(frame) => break frame,
