@@ -591,7 +591,14 @@ fn try_gbm_present(
                 .ok()?;
             frame.finish().ok()?
         };
-        sync.wait().ok()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !sync.is_reached() {
+            if std::time::Instant::now() >= deadline {
+                atomical::log_warn_ii!("kitwm: GBM probe sync timed out; using readback present");
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let region = Rectangle::<i32, Buffer>::from_size(Size::<i32, Buffer>::from((1, 1)));
         let mapping = renderer.copy_texture(&textures[0], region, Fourcc::Argb8888).ok()?;
         let pixels = renderer.map_texture(&mapping).ok()?;
@@ -661,14 +668,15 @@ fn wait_target_idle(
     if sync.is_reached() {
         return Ok(());
     }
-    let budget_ms: Option<u64> = std::env::var("KIT_PRESENT_SYNC_WAIT_MS")
+    let budget_ms: u64 = std::env::var("KIT_PRESENT_SYNC_WAIT_MS")
         .ok()
-        .and_then(|value| value.parse().ok());
-    let Some(budget_ms) = budget_ms.filter(|&ms| ms > 0) else {
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(250);
+    if budget_ms == 0 {
         sync.wait()
             .map_err(|_| anyhow::anyhow!("present fence wait interrupted"))?;
         return Ok(());
-    };
+    }
     let deadline = std::time::Instant::now() + Duration::from_millis(budget_ms);
     while !sync.is_reached() {
         if std::time::Instant::now() >= deadline {
@@ -1056,6 +1064,15 @@ fn inner(
     )
     .context("setting CRTC")?;
     apply_hdr_metadata(&card, connector_handle, hdr_metadata);
+    unsafe {
+        std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
+    }
+    let _ = std::process::Command::new("dbus-update-activation-environment")
+        .args(["--systemd", "WAYLAND_DISPLAY", "KIT_INSTANCE_SIGNATURE"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
     tracing::info!("modeset done; entering render loop");
 
     match smithay::reexports::calloop::signals::Signals::new(&[

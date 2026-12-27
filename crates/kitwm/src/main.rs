@@ -135,17 +135,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     state.start_python_config();
 
     if options.drm {
-
+        // Clear WAYLAND_DISPLAY until DRM/Vulkan init finishes so Vulkan layers
+        // (e.g. device_select) cannot connect to our unserved socket and deadlock.
         unsafe {
-            std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
+            std::env::remove_var("WAYLAND_DISPLAY");
         }
-
-        let _ = std::process::Command::new("dbus-update-activation-environment")
-            .args(["--systemd", "WAYLAND_DISPLAY", "KIT_INSTANCE_SIGNATURE"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
         return crate::drm::run_drm(&mut event_loop, &mut state, options.command);
     }
 
