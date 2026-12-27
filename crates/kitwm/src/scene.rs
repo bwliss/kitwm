@@ -3069,6 +3069,7 @@ pub fn draw_windows_local_blur(
         dim: Option<(MemoryRenderBufferRenderElement<glint::vulkan::NativeRenderer>, f32)>,
         id: u64,
         opaque: bool,
+        titlebar_translucent: bool,
     }
 
     if !pass_has_windows(
@@ -3167,6 +3168,7 @@ pub fn draw_windows_local_blur(
                 dim: None,
                 id: 0,
                 opaque: true,
+                titlebar_translucent: false,
             });
             continue;
         };
@@ -3495,6 +3497,15 @@ pub fn draw_windows_local_blur(
             border_includes_titlebar: settings.appearance.border_include_titlebar,
             shadow_present: client.shadow.is_some(),
         });
+        let titlebar_translucent = titlebar.is_some()
+            && (settings.titlebar.opacity
+                * if is_focused {
+                    settings.titlebar.background[3]
+                } else {
+                    settings.titlebar.background_unfocused[3]
+                }
+                < 0.999
+                || plan.alpha < 0.999);
         entries.push(Entry {
             elements,
             shadow,
@@ -3518,6 +3529,7 @@ pub fn draw_windows_local_blur(
             dim,
             id: client.id,
             opaque,
+            titlebar_translucent,
         });
     }
 
@@ -3576,24 +3588,47 @@ pub fn draw_windows_local_blur(
         }
 
         let clamped = entry.outer_phys.intersection(Rectangle::from_size(size));
-
-        let frosted_chrome = entry.titlebar.is_some()
-            || entry
-                .outer_radii
-                .iter()
-                .chain(entry.content_radii.iter())
-                .any(|radius| *radius > 0.0);
+        let window_opaque = entry.opaque && entry.alpha > 0.999;
+        let bottom_tb = settings.titlebar.position.is_bottom();
         let plan = if entry.game
             || clamped.is_none()
-            || (entry.opaque && entry.alpha > 0.999 && !frosted_chrome)
+            || (window_opaque && !entry.titlebar_translucent)
         {
             PatchPlan::Bare
         } else if let Some((blurred, _sharp)) = xray_pair {
-
-            PatchPlan::Ready(blurred.clone(), false, clamped.unwrap())
+            let clamped = clamped.unwrap();
+            let rect = if window_opaque && entry.titlebar_translucent {
+                let content_h = entry
+                    .visual_phys
+                    .map_or(entry.content_phys.size.h, |visual| visual.size.h);
+                let band_h = (entry.outer_phys.size.h - content_h).clamp(1, clamped.size.h);
+                let y = if bottom_tb {
+                    clamped.loc.y + clamped.size.h - band_h
+                } else {
+                    clamped.loc.y
+                };
+                Rectangle::new((clamped.loc.x, y).into(), (clamped.size.w, band_h).into())
+            } else {
+                clamped
+            };
+            PatchPlan::Ready(blurred.clone(), false, rect)
         } else {
-
-            let capture_rect = clamped.unwrap();
+            let clamped = clamped.unwrap();
+            // opaque window bodies never reveal blur; capture only the translucent titlebar strip
+            let capture_rect = if window_opaque && entry.titlebar_translucent {
+                let content_h = entry
+                    .visual_phys
+                    .map_or(entry.content_phys.size.h, |visual| visual.size.h);
+                let band_h = (entry.outer_phys.size.h - content_h).clamp(1, clamped.size.h);
+                let y = if bottom_tb {
+                    clamped.loc.y + clamped.size.h - band_h
+                } else {
+                    clamped.loc.y
+                };
+                Rectangle::new((clamped.loc.x, y).into(), (clamped.size.w, band_h).into())
+            } else {
+                clamped
+            };
             let blur_key = (
                 settings.effects.blur_passes,
                 settings.effects.blur_radius,
@@ -3663,6 +3698,7 @@ pub fn draw_windows_local_blur(
         alpha: f32,
     }
 
+    let bottom_tb_pos = settings.titlebar.position.is_bottom();
     let full_viewport = Rectangle::from_size(size);
     let draw_entry = |frame: &mut glint::vulkan::NativeFrame<'_>,
                       entry: &Entry,
@@ -3721,51 +3757,67 @@ pub fn draw_windows_local_blur(
             };
             let inset_x = |v: i32| (f64::from(v) * draw_scale * prx).round() as i32;
             let inset_y = |v: i32| (f64::from(v) * draw_scale * pry).round() as i32;
-            let main_dest = Rectangle::new(
-                (
-                    patch_dest.loc.x + inset_x(ml),
-                    patch_dest.loc.y + inset_y(top_inset),
-                )
-                    .into(),
-                (
-                    (patch_dest.size.w - inset_x(ml + mr)).max(1),
-                    (patch_dest.size.h - inset_y(top_inset + mb)).max(1),
-                )
-                    .into(),
-            );
-            let main_src = Rectangle::<f64, Buffer>::new(
-                (
-                    f64::from(main_dest.loc.x - origin.0),
-                    f64::from(main_dest.loc.y - origin.1),
-                )
-                    .into(),
-                (
-                    f64::from(main_dest.size.w),
-                    f64::from(main_dest.size.h),
-                )
-                    .into(),
-            );
-
-            let radii_main = entry.outer_radii;
-            frame.set_texture_clip(None);
-            frame.set_corner_radii(radii_main.map(|r| r * draw_scale as f32));
-            frame.render_texture_from_to(
-                texture,
-                main_src,
-                main_dest,
-                full_damage,
-                &[],
-                smithay::utils::Transform::Normal,
-                1.0,
-            )?;
-            if entry.titlebar.is_some() {
-                let content_h = entry
-                    .visual_phys
-                    .map_or(entry.content_phys.size.h, |visual| visual.size.h);
-                let band_h =
-                    (entry.outer_phys.size.h - content_h).clamp(1, patch_dest.size.h);
+            let window_opaque = entry.opaque && entry.alpha > 0.999;
+            let content_h = entry
+                .visual_phys
+                .map_or(entry.content_phys.size.h, |visual| visual.size.h);
+            let band_h = if entry.titlebar.is_some() {
+                (entry.outer_phys.size.h - content_h).clamp(1, patch_dest.size.h)
+            } else {
+                0
+            };
+            let main_h = (patch_dest.size.h - inset_y(top_inset + mb) - band_h).max(0);
+            if !window_opaque && main_h > 0 {
+                let main_y = if entry.titlebar.is_some() && !bottom_tb_pos {
+                    patch_dest.loc.y + band_h
+                } else {
+                    patch_dest.loc.y + inset_y(top_inset)
+                };
+                let main_dest = Rectangle::new(
+                    (patch_dest.loc.x + inset_x(ml), main_y).into(),
+                    ((patch_dest.size.w - inset_x(ml + mr)).max(1), main_h).into(),
+                );
+                let main_src = Rectangle::<f64, Buffer>::new(
+                    (
+                        f64::from(main_dest.loc.x - origin.0),
+                        f64::from(main_dest.loc.y - origin.1),
+                    )
+                        .into(),
+                    (
+                        f64::from(main_dest.size.w),
+                        f64::from(main_dest.size.h),
+                    )
+                        .into(),
+                );
+                let radii_main = if entry.titlebar.is_some() {
+                    if bottom_tb_pos {
+                        [entry.outer_radii[0], entry.outer_radii[1], 0.0, 0.0]
+                    } else {
+                        [0.0, 0.0, entry.outer_radii[2], entry.outer_radii[3]]
+                    }
+                } else {
+                    entry.outer_radii
+                };
+                frame.set_texture_clip(None);
+                frame.set_corner_radii(radii_main.map(|r| r * draw_scale as f32));
+                frame.render_texture_from_to(
+                    texture,
+                    main_src,
+                    main_dest,
+                    full_damage,
+                    &[],
+                    smithay::utils::Transform::Normal,
+                    1.0,
+                )?;
+            }
+            if entry.titlebar.is_some() && band_h > 0 {
+                let band_y = if bottom_tb_pos {
+                    patch_dest.loc.y + patch_dest.size.h - band_h
+                } else {
+                    patch_dest.loc.y
+                };
                 let band_dest = Rectangle::new(
-                    patch_dest.loc,
+                    (patch_dest.loc.x, band_y).into(),
                     (patch_dest.size.w, band_h).into(),
                 );
                 let band_src = Rectangle::<f64, Buffer>::new(
@@ -3780,12 +3832,13 @@ pub fn draw_windows_local_blur(
                     )
                         .into(),
                 );
-                frame.set_corner_radii([
-                    entry.outer_radii[0] * draw_scale as f32,
-                    entry.outer_radii[1] * draw_scale as f32,
-                    0.0,
-                    0.0,
-                ]);
+                let band_radii = if bottom_tb_pos {
+                    [0.0, 0.0, entry.outer_radii[2], entry.outer_radii[3]]
+                } else {
+                    [entry.outer_radii[0], entry.outer_radii[1], 0.0, 0.0]
+                };
+                frame.set_texture_clip(None);
+                frame.set_corner_radii(band_radii.map(|r| r * draw_scale as f32));
                 frame.render_texture_from_to(
                     texture,
                     band_src,
@@ -4353,7 +4406,13 @@ fn layer_mask_texture(
 
     }
 
-    let (mask_rect, stored_bbox, max_alpha) = if huge {
+    let recently_masked = CHROME_GATE.with(|gate| {
+        gate.borrow()
+            .layer_mask_at
+            .get(&id)
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(120))
+    });
+    let (mask_rect, stored_bbox, max_alpha) = if huge || recently_masked {
 
         (
             Rectangle::from_size(Size::<i32, Physical>::from((
@@ -4813,45 +4872,67 @@ pub fn draw_layers(
         return Ok(());
     }
 
-    {
+    // hash only windows/genie overlapping each layer so unrelated motion does not re-blur static bars/widgets
+    fn layer_stamp_for(
+        state: &Kitwm,
+        band: smithay::wayland::shell::wlr_layer::Layer,
+        capture: Rectangle<i32, Physical>,
+        scale: f64,
+        layer_now: std::time::Instant,
+    ) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
-
-        let stamp = {
+        if matches!(
+            band,
+            smithay::wayland::shell::wlr_layer::Layer::Background
+                | smithay::wayland::shell::wlr_layer::Layer::Bottom
+        ) {
+            return 0;
+        }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let cap_logical = Rectangle::new(
+            (
+                (f64::from(capture.loc.x) / scale).floor() as i32,
+                (f64::from(capture.loc.y) / scale).floor() as i32,
+            )
+                .into(),
+            (
+                (f64::from(capture.size.w) / scale).ceil() as i32 + 1,
+                (f64::from(capture.size.h) / scale).ceil() as i32 + 1,
+            )
+                .into(),
+        );
         for view in &state.views {
             view.active_tags.hash(&mut hasher);
             for client in &view.clients {
+                let Some(frame) = &client.frame else {
+                    continue;
+                };
+                let outer = frame.outer();
+                if outer.intersection(cap_logical).is_none() {
+                    continue;
+                }
                 client.id.hash(&mut hasher);
                 client.tags.hash(&mut hasher);
                 client.minimized.hash(&mut hasher);
                 client.maximized.hash(&mut hasher);
                 client.fullscreen.hash(&mut hasher);
-                if let Some(frame) = &client.frame {
-                    let outer = frame.outer();
-                    (outer.loc.x, outer.loc.y, outer.size.w, outer.size.h).hash(&mut hasher);
-                }
+                (outer.loc.x, outer.loc.y, outer.size.w, outer.size.h).hash(&mut hasher);
             }
         }
-        for output in state.space.outputs() {
-            let map = smithay::desktop::layer_map_for_output(output);
-            for layer in map.layers() {
-                if let Some(geo) = map.layer_geometry(layer) {
-                    (geo.loc.x, geo.loc.y, geo.size.w, geo.size.h).hash(&mut hasher);
-                    layer.namespace().hash(&mut hasher);
-                }
-            }
-        }
-        match &state.genie {
-            Some(genie) => {
-                let t = genie.frame_transform(std::time::Instant::now());
-                t.as_ref().map_or(1u64, |t| {
+        if let Some(genie) = &state.genie {
+            if let Some(t) = genie.frame_transform(layer_now) {
+                let g_rect = Rectangle::new(
+                    (t.rect.0.floor() as i32, t.rect.1.floor() as i32).into(),
+                    (t.rect.2.ceil() as i32 + 1, t.rect.3.ceil() as i32 + 1).into(),
+                );
+                if g_rect.intersection(cap_logical).is_some() {
                     ((t.rect.0 * 16.0) as i64)
                         .wrapping_add(((t.rect.1 * 16.0) as i64) << 21)
                         .wrapping_add(((t.warp_progress * 4096.0) as i64) << 42)
-                        .wrapping_add(2) as u64
-                }).hash(&mut hasher);
+                        .wrapping_add(2)
+                        .hash(&mut hasher);
+                }
             }
-            None => 0u64.hash(&mut hasher),
         }
         state.pending_maximize.is_some().hash(&mut hasher);
         state.workspace_transition.is_some().hash(&mut hasher);
@@ -4859,12 +4940,8 @@ pub fn draw_layers(
         state.switcher.is_some().hash(&mut hasher);
         state.edge_resize_active.hash(&mut hasher);
         state.titlebar_drag.is_some().hash(&mut hasher);
-            hasher.finish()
-        };
-        if stamp != state.layer_scene_hash {
-            state.layer_scene_hash = stamp;
-            state.layer_backdrop_version = state.layer_backdrop_version.wrapping_add(1);
-        }
+        let h = hasher.finish();
+        if h == u64::MAX { u64::MAX - 1 } else { h }
     }
 
     let full_rect = Rectangle::from_size(size);
@@ -4894,7 +4971,7 @@ pub fn draw_layers(
             Rectangle<i32, Physical>,
             Rectangle<i32, Physical>,
         ),
-        Miss(Rectangle<i32, Physical>, Rectangle<i32, Physical>),
+        Miss(Rectangle<i32, Physical>, Rectangle<i32, Physical>, u64),
     }
     let band_name = match band {
         smithay::wayland::shell::wlr_layer::Layer::Background => "background",
@@ -5024,18 +5101,19 @@ pub fn draw_layers(
                         .map(|at| at.elapsed())
                 });
                 let _ = capture_age;
+                let stamp = layer_stamp_for(state, band, capture, scale, layer_now);
                 let cached = state
                     .layer_blur_cache
                     .get(&entry.id)
                     .and_then(|(version, cap, key, tex, sharp, _)| {
                         (*cap == capture
                             && *key == blur_key
-                            && *version == state.layer_backdrop_version)
+                            && *version == stamp)
                         .then(|| (tex.clone(), sharp.clone()))
                     });
                 match cached {
                     Some((tex, sharp)) => plans.push(Plan::Cached(tex, sharp, capture, inner)),
-                    None => plans.push(Plan::Miss(capture, inner)),
+                    None => plans.push(Plan::Miss(capture, inner, stamp)),
                 }
             }
         }
@@ -5045,7 +5123,7 @@ pub fn draw_layers(
         tracing::debug!(
             band = ?band,
             program_ready = program.is_some(),
-            misses = plans.iter().filter(|p| matches!(p, Plan::Miss(_, _))).count(),
+            misses = plans.iter().filter(|p| matches!(p, Plan::Miss(_, _, _))).count(),
             version = state.layer_backdrop_version,
             "layer glass state"
         );
@@ -5147,7 +5225,7 @@ pub fn draw_layers(
         }
     }
 
-    if program.is_some() && plans.iter().all(|plan| !matches!(plan, Plan::Miss(_, _))) {
+    if program.is_some() && plans.iter().all(|plan| !matches!(plan, Plan::Miss(_, _, _))) {
         let mut framebuffer = renderer.bind(target)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
         let mut frame = loop {
@@ -5197,13 +5275,14 @@ pub fn draw_layers(
             Rectangle<i32, Physical>,
             glint::vulkan::VulkanTexture,
             Rectangle<i32, Physical>,
+            u64,
         )> = None;
         let mut patch_data = match plan {
             Plan::Skip => None,
             Plan::Cached(tex, sharp, capture, inner) => {
                 Some((tex.clone(), sharp.clone(), *capture, *inner))
             }
-            Plan::Miss(capture, inner) => {
+            Plan::Miss(capture, inner, stamp) => {
                 let capture_size: smithay::utils::Size<i32, Buffer> =
                     (capture.size.w, capture.size.h).into();
                 let started = std::time::Instant::now();
@@ -5232,7 +5311,7 @@ pub fn draw_layers(
                     Ok(sharp) => match blur.prepare_in_frame(renderer, &sharp, options) {
                         Ok(job) => {
                             prepared = Some(job);
-                            prepared_patch = Some((*capture, sharp, *inner));
+                            prepared_patch = Some((*capture, sharp, *inner, *stamp));
                         }
                         Err(err) => {
                             tracing::warn!(?err, "layer backdrop blur failed");
@@ -5264,7 +5343,7 @@ pub fn draw_layers(
                 Err(err) => return Err(err.into()),
             }
         };
-        if let (Some(job), Some((capture, sharp, inner))) = (prepared, prepared_patch) {
+        if let (Some(job), Some((capture, sharp, inner, stamp))) = (prepared, prepared_patch) {
             let captured = frame.capture_into(&sharp, (capture.loc.x, capture.loc.y).into());
             match captured.map_err(|err| {
                 tracing::warn!(?err, "layer backdrop capture failed");
@@ -5275,7 +5354,7 @@ pub fn draw_layers(
                             state.layer_blur_cache.insert(
                                 entry.id.clone(),
                                 (
-                                    state.layer_backdrop_version,
+                                    stamp,
                                     capture,
                                     blur_key,
                                     tex.clone(),

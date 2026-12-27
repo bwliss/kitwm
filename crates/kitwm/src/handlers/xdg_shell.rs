@@ -33,6 +33,10 @@ impl XdgShellHandler for Kitwm {
         &mut self.xdg_shell_state
     }
 
+    fn client_pong(&mut self, client: smithay::wayland::shell::xdg::ShellClient) {
+        self.handle_wayland_pong(&client);
+    }
+
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         tracing::info!("new xdg toplevel");
         let window = Window::new_wayland_window(surface);
@@ -40,6 +44,15 @@ impl XdgShellHandler for Kitwm {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        let root_surface = surface.wl_surface().clone();
+        let active_popups: Vec<_> = PopupManager::popups_for_surface(&root_surface)
+            .map(|(popup, _)| popup)
+            .collect();
+        for popup in active_popups {
+            if let PopupKind::Xdg(xdg) = popup {
+                xdg.send_popup_done();
+            }
+        }
         let window = self
             .space
             .elements()
@@ -71,12 +84,16 @@ impl XdgShellHandler for Kitwm {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
-        let seat = Seat::from_resource(&seat).unwrap();
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
 
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
-            let pointer = seat.get_pointer().unwrap();
+            let Some(pointer) = seat.get_pointer() else {
+                return;
+            };
 
             let Some(window) = self
                 .space
@@ -112,12 +129,16 @@ impl XdgShellHandler for Kitwm {
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
-        let seat = Seat::from_resource(&seat).unwrap();
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
 
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
-            let pointer = seat.get_pointer().unwrap();
+            let Some(pointer) = seat.get_pointer() else {
+                return;
+            };
 
             let window = self
                 .space
@@ -136,7 +157,9 @@ impl XdgShellHandler for Kitwm {
             }
             self.float_window(&window);
             self.focus_window(Some(window.clone()));
-            let initial_window_location = self.space.element_location(&window).unwrap();
+            let Some(initial_window_location) = self.space.element_location(&window) else {
+                return;
+            };
             let initial_window_size = crate::state::toplevel_geometry(&window).size;
 
             surface.with_pending_state(|state| {
@@ -282,7 +305,7 @@ pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: 
             states
                 .data_map
                 .get::<XdgToplevelSurfaceData>()
-                .map(|data| data.lock().unwrap().initial_configure_sent)
+                .and_then(|data| data.lock().ok().map(|guard| guard.initial_configure_sent))
         })
         .unwrap_or(true);
         if let Some(toplevel) = window.toplevel()
@@ -297,8 +320,9 @@ pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: 
         match popup {
             PopupKind::Xdg(ref xdg) => {
                 if !xdg.is_initial_configure_sent() {
-
-                    xdg.send_configure().expect("initial configure failed");
+                    if let Err(err) = xdg.send_configure() {
+                        tracing::warn!(?err, "popup initial configure failed");
+                    }
                 }
             }
             PopupKind::InputMethod(ref _input_method) => {}
@@ -320,9 +344,15 @@ impl Kitwm {
             return;
         };
 
-        let output = self.space.outputs().next().unwrap();
-        let output_geo = self.space.output_geometry(output).unwrap();
-        let window_geo = self.space.element_geometry(window).unwrap();
+        let Some(output) = self.space.outputs().next() else {
+            return;
+        };
+        let Some(output_geo) = self.space.output_geometry(output) else {
+            return;
+        };
+        let Some(window_geo) = self.space.element_geometry(window) else {
+            return;
+        };
 
         let mut target = output_geo;
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));

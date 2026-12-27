@@ -140,10 +140,9 @@ fn wait_flip(card: &Card) -> io::Result<bool> {
 }
 
 fn wait_flip_timeout(card: &Card, timeout: Duration) -> io::Result<bool> {
-
+    use std::os::fd::AsRawFd as _;
     let deadline = std::time::Instant::now() + timeout;
     loop {
-
         match card.receive_events() {
             Ok(events) => {
                 for event in events {
@@ -156,12 +155,24 @@ fn wait_flip_timeout(card: &Card, timeout: Duration) -> io::Result<bool> {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
             Err(err) => return Err(err),
         }
-        if std::time::Instant::now() > deadline {
-
+        let now = std::time::Instant::now();
+        if now >= deadline {
             tracing::warn!("page flip completion timed out");
             return Ok(false);
         }
-        std::thread::sleep(Duration::from_millis(1));
+        let rem_ms = deadline.duration_since(now).as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: card.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
     }
 }
 
@@ -518,26 +529,22 @@ fn copy_full_texture(
 
 fn wait_target_idle(
     renderer: &mut glint::vulkan::NativeRenderer,
-    target: &mut VulkanTexture,
+    _target: &mut VulkanTexture,
 ) -> anyhow::Result<()> {
-    use smithay::backend::renderer::{Bind as _, Frame as _, Renderer as _};
-    use smithay::utils::Physical;
-    let size = Size::<i32, Physical>::from((target.width as i32, target.height as i32));
-    let mut fb = renderer.bind(target).context("binding present target")?;
-    let frame = renderer
-        .render(&mut fb, size, Transform::Normal)
-        .context("rendering present sync frame")?;
-    let sync = frame.finish().context("finishing present sync frame")?;
-
-    let budget_ms: u64 = std::env::var("KIT_PRESENT_SYNC_WAIT_MS")
+    let Some(sync) = renderer.last_sync() else {
+        return Ok(());
+    };
+    if sync.is_reached() {
+        return Ok(());
+    }
+    let budget_ms: Option<u64> = std::env::var("KIT_PRESENT_SYNC_WAIT_MS")
         .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(250);
-    if budget_ms == 0 {
+        .and_then(|value| value.parse().ok());
+    let Some(budget_ms) = budget_ms.filter(|&ms| ms > 0) else {
         sync.wait()
             .map_err(|_| anyhow::anyhow!("present fence wait interrupted"))?;
         return Ok(());
-    }
+    };
     let deadline = std::time::Instant::now() + Duration::from_millis(budget_ms);
     while !sync.is_reached() {
         if std::time::Instant::now() >= deadline {
@@ -973,6 +980,7 @@ fn inner(
     let mut input_resume_retry_at: Option<std::time::Instant> = None;
     let mut input_resume_attempts = 0u32;
 
+    let mut clean_scene_valid = false;
     let mut flip_pending = false;
 
     let mut gbm_failures = 0u32;
@@ -988,6 +996,7 @@ fn inner(
     loop {
         state.poll_shm_commands();
         state.flush_window_sizes(false);
+        state.tick_anr();
         crate::keybinds_sync::poll_media_repeat(state);
 
         let shm_pending = state
@@ -997,9 +1006,9 @@ fn inner(
         let dispatch_timeout = if shm_pending {
             Duration::ZERO
         } else if state.frame_needed() || crate::keybinds_sync::media_repeat_active() {
-            Duration::from_millis(4)
+            Duration::from_millis(1)
         } else {
-            Duration::from_millis(8)
+            Duration::from_millis(50)
         };
         event_loop
             .dispatch(Some(dispatch_timeout), state)
@@ -1319,6 +1328,7 @@ fn inner(
                 && !fullscreen_cover
                 && state.motion_pure_cursor
                 && clean_scene.is_some()
+                && clean_scene_valid
                 && state.dnd_icon.is_none()
                 && !animating
                 && state.pending_maximize.is_none()
@@ -1508,11 +1518,18 @@ fn inner(
             crate::workspace::draw_fade(&mut renderer, &mut target, state, scale)?;
             ph_chrome = phase_tp.elapsed().as_millis();
             if let Some(clean) = &mut clean_scene {
-                let copy_tp = std::time::Instant::now();
-                if let Err(err) = copy_full_texture(&mut renderer, clean, &target) {
-                    tracing::warn!(?err, "clean scene copy failed");
+                if !animating {
+                    let copy_tp = std::time::Instant::now();
+                    if let Err(err) = copy_full_texture(&mut renderer, clean, &target) {
+                        tracing::warn!(?err, "clean scene copy failed");
+                        clean_scene_valid = false;
+                    } else {
+                        clean_scene_valid = true;
+                    }
+                    ph_clean = copy_tp.elapsed().as_millis();
+                } else {
+                    clean_scene_valid = false;
                 }
-                ph_clean = copy_tp.elapsed().as_millis();
             }
             }
             if !did_cursor_only {

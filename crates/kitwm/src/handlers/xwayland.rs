@@ -289,6 +289,10 @@ impl XwmHandler for Kitwm {
         };
         self.start_edge_resize(&window, spec, start_data);
     }
+
+    fn ping_acked(&mut self, _xwm: XwmId, surface: X11Surface, _timestamp: u32) {
+        self.handle_x11_pong(surface.window_id());
+    }
 }
 
 impl Kitwm {

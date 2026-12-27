@@ -34,6 +34,8 @@ pub struct Animation {
     started: Instant,
 
     duration: Duration,
+
+    cached_snapshot: Option<(VulkanTexture, i32, i32, u64)>,
 }
 
 fn hard_timeout(duration: Duration) -> Duration {
@@ -290,6 +292,7 @@ pub fn minimize(state: &mut Kitwm, window: &Window) {
         fold: true,
         started: Instant::now(),
         duration: Duration::from_millis(params.fold_ms),
+        cached_snapshot: None,
     });
 }
 
@@ -338,6 +341,7 @@ pub fn restore(state: &mut Kitwm, window: &Window, icon: Option<Rectangle<i32, L
         fold: false,
         started: Instant::now(),
         duration: Duration::from_millis(params.unfold_ms),
+        cached_snapshot: None,
     });
 }
 
@@ -645,9 +649,39 @@ fn capture_window(
             )
             .context("drawing the shadow into the genie snapshot")?;
     }
+    let content_rect = client_facts
+        .as_ref()
+        .and_then(|(_, frame, _, _)| *frame)
+        .map_or(frame_rect, |(_, content)| content);
+    let buffer_geo = crate::state::toplevel_geometry(&animation.window);
+    let buf_phys_w = phys(buffer_geo.size.w).max(1);
+    let buf_phys_h = phys(buffer_geo.size.h).max(1);
+    let content_phys_w = phys(content_rect.size.w).max(1);
+    let content_phys_h = phys(content_rect.size.h).max(1);
+    let scale_x = if (buf_phys_w - content_phys_w).abs() > 2 {
+        content_phys_w as f64 / buf_phys_w as f64
+    } else {
+        1.0
+    };
+    let scale_y = if (buf_phys_h - content_phys_h).abs() > 2 {
+        content_phys_h as f64 / buf_phys_h as f64
+    } else {
+        1.0
+    };
+    let origin_x = phys(off_x);
+    let origin_y = phys(off_y);
+
     frame.set_content_alpha(1.0);
     for element in elements.iter().rev() {
-        let geometry = element.geometry(scale);
+        let mut geometry = element.geometry(scale);
+        if (scale_x - 1.0).abs() > 0.001 || (scale_y - 1.0).abs() > 0.001 {
+            let rel_x = f64::from(geometry.loc.x - origin_x);
+            let rel_y = f64::from(geometry.loc.y - origin_y);
+            geometry.loc.x = origin_x + (rel_x * scale_x).round() as i32;
+            geometry.loc.y = origin_y + (rel_y * scale_y).round() as i32;
+            geometry.size.w = (f64::from(geometry.size.w) * scale_x).round().max(1.0) as i32;
+            geometry.size.h = (f64::from(geometry.size.h) * scale_y).round().max(1.0) as i32;
+        }
         element
             .draw(
                 &mut frame,
@@ -780,8 +814,8 @@ void main() {
     vec2 uv = clarion_v_coords;
     float sum = 0.0;
     float total = 0.0;
-    for (int i = -16; i <= 16; i++) {
-        float t = float(i) * 0.25;
+    for (int i = -8; i <= 8; i++) {
+        float t = float(i) * 0.5;
         float w = exp(-0.5 * t * t);
         sum += texture2D(clarion_tex, uv + tap_step * float(i)).a * w;
         total += w;
@@ -828,9 +862,9 @@ fn gaussian_shadow_pass(
         let full = [Rectangle::from_size(render_size)];
         frame.clear([0.0, 0.0, 0.0, 0.0].into(), &full).ok()?;
         let step = if finalize {
-            [0.0, sigma / (4.0 * render_size.h.max(1) as f32)]
+            [0.0, sigma / (2.0 * render_size.h.max(1) as f32)]
         } else {
-            [sigma / (4.0 * render_size.w.max(1) as f32), 0.0]
+            [sigma / (2.0 * render_size.w.max(1) as f32), 0.0]
         };
         let mut textures = std::collections::HashMap::new();
         textures.insert("clarion_tex".to_owned(), source.clone());
@@ -950,10 +984,14 @@ fn build_warped_shadow(
         }
     }
 
-    let canvas_size: Size<i32, Buffer> = Size::from((dest.size.w, dest.size.h));
+    // render soft genie shadows at half resolution to cut fillrate and VRAM 4x
+    let s_w = ((dest.size.w + 1) / 2).max(1);
+    let s_h = ((dest.size.h + 1) / 2).max(1);
+    let s_sigma = sigma * 0.5;
+    let canvas_size: Size<i32, Buffer> = Size::from((s_w, s_h));
     let mut warped = renderer.create_buffer(format, canvas_size).ok()?;
     {
-        let render_size: Size<i32, Physical> = Size::from((dest.size.w, dest.size.h));
+        let render_size: Size<i32, Physical> = Size::from((s_w, s_h));
         let mut fb = renderer.bind(&mut warped).ok()?;
         let deadline = Instant::now() + Duration::from_millis(100);
         let mut frame = loop {
@@ -985,14 +1023,16 @@ fn build_warped_shadow(
         &program,
         &warped,
         format,
-        dest.size.w,
-        dest.size.h,
-        sigma,
+        s_w,
+        s_h,
+        s_sigma,
         false,
         spec.color,
         1.0,
-    )?;
-    Some((program, horizontal, dest, sigma, spec.color))
+    );
+    renderer.recycle_offscreen(warped);
+    let horizontal = horizontal?;
+    Some((program, horizontal, dest, s_sigma, spec.color))
 }
 
 pub fn draw(
@@ -1002,7 +1042,7 @@ pub fn draw(
     scale: f64,
     blur: &mut NativeBlur,
 ) -> anyhow::Result<()> {
-    let Some(animation) = state.genie.take() else {
+    let Some(mut animation) = state.genie.take() else {
         return Ok(());
     };
     let size: Size<i32, Physical> = (target.width as i32, target.height as i32).into();
@@ -1024,7 +1064,7 @@ pub fn draw(
         curvature: f64::from(params.curvature),
     };
 
-    const SEGS: usize = 64;
+    const SEGS: usize = 32;
     let grid = crate::genie_warp::warp_grid_shader(
         crate::rules::layout_semantics::IRect::new(
             frame_rect.loc.x,
@@ -1095,58 +1135,90 @@ pub fn draw(
         }
     }
 
-    let live_backdrop = if state.settings.effects.blur_enabled {
-        let game = state
-            .views
-            .iter()
-            .flat_map(|view| view.clients.iter())
-            .find(|client| client.window == animation.window)
-            .is_some_and(|client| client.game_mode_active());
-        if game {
-            None
-        } else {
-            let target_rect = Rectangle::<i32, Physical>::from_size(
-                (target.width as i32, target.height as i32).into(),
-            );
-            destination.intersection(target_rect).and_then(|rect| {
-                let blurred = crate::scene::live_blur_region(
-                    renderer,
-                    target,
-                    rect,
-                    blur,
-                    &state.settings,
-                )?;
-                let vertices =
-                    backdrop_pullback_vertices(&grid, SEGS, bbox, destination, rect);
-                Some((blurred, vertices))
-            })
-        }
-    } else {
-        None
-    };
-    let snapshot = match capture_window(
-        renderer,
-        target,
-        state,
-        &animation,
-        scale,
-        live_backdrop
-            .as_ref()
-            .map(|(texture, vertices)| (texture, vertices.as_slice())),
-    ) {
-        Ok(texture) => texture,
-        Err(err) => {
-            tracing::warn!("genie capture failed: {err:#}");
-            if animation.fold {
-                state.set_minimized(&animation.window, true);
+    let live_alpha = state
+        .views
+        .iter()
+        .flat_map(|view| view.clients.iter())
+        .find(|client| client.window == animation.window)
+        .map_or(1.0, |client| {
+            let focused = state.focused.as_ref() == Some(&animation.window);
+            let base = if focused {
+                state.settings.appearance.active_opacity
             } else {
-                state
-                    .genie_minimized
-                    .retain(|entry| entry.window != animation.window);
-                state.set_minimized(&animation.window, false);
+                state.settings.appearance.inactive_opacity
+            };
+            let (_, eff_opacity, _) = crate::decor::effective_light(&state.settings, client);
+            (base * eff_opacity).clamp(0.0, 1.0)
+        });
+    let scale_bits = scale.to_bits();
+    let tex_w = (frame_rect.size.w as f64 * scale).round() as i32;
+    let tex_h = (frame_rect.size.h as f64 * scale).round() as i32;
+    let reuse_cached = live_alpha >= 0.999
+        && animation
+            .cached_snapshot
+            .as_ref()
+            .is_some_and(|(_, cw, ch, cs)| *cw == tex_w && *ch == tex_h && *cs == scale_bits);
+
+    let snapshot = if reuse_cached {
+        animation.cached_snapshot.as_ref().unwrap().0.clone()
+    } else {
+        let live_backdrop = if live_alpha < 0.999 && state.settings.effects.blur_enabled {
+            let game = state
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter())
+                .find(|client| client.window == animation.window)
+                .is_some_and(|client| client.game_mode_active());
+            if game {
+                None
+            } else {
+                let target_rect = Rectangle::<i32, Physical>::from_size(
+                    (target.width as i32, target.height as i32).into(),
+                );
+                destination.intersection(target_rect).and_then(|rect| {
+                    let blurred = crate::scene::live_blur_region(
+                        renderer,
+                        target,
+                        rect,
+                        blur,
+                        &state.settings,
+                    )?;
+                    let vertices =
+                        backdrop_pullback_vertices(&grid, SEGS, bbox, destination, rect);
+                    Some((blurred, vertices))
+                })
             }
-            return Ok(());
+        } else {
+            None
+        };
+        let captured = match capture_window(
+            renderer,
+            target,
+            state,
+            &animation,
+            scale,
+            live_backdrop
+                .as_ref()
+                .map(|(texture, vertices)| (texture, vertices.as_slice())),
+        ) {
+            Ok(texture) => texture,
+            Err(err) => {
+                tracing::warn!("genie capture failed: {err:#}");
+                if animation.fold {
+                    state.set_minimized(&animation.window, true);
+                } else {
+                    state
+                        .genie_minimized
+                        .retain(|entry| entry.window != animation.window);
+                    state.set_minimized(&animation.window, false);
+                }
+                return Ok(());
+            }
+        };
+        if live_alpha >= 0.999 {
+            animation.cached_snapshot = Some((captured.clone(), tex_w, tex_h, scale_bits));
         }
+        captured
     };
     let alpha = crate::genie_warp::tail_alpha(
         f64::from(transform.warp_progress),
@@ -1165,22 +1237,6 @@ pub fn draw(
                 state.focused.as_ref() == Some(&animation.window),
                 bbox,
             )
-        });
-
-    let live_alpha = state
-        .views
-        .iter()
-        .flat_map(|view| view.clients.iter())
-        .find(|client| client.window == animation.window)
-        .map_or(1.0, |client| {
-            let focused = state.focused.as_ref() == Some(&animation.window);
-            let base = if focused {
-                state.settings.appearance.active_opacity
-            } else {
-                state.settings.appearance.inactive_opacity
-            };
-            let (_, eff_opacity, _) = crate::decor::effective_light(&state.settings, client);
-            (base * eff_opacity).clamp(0.0, 1.0)
         });
     let shadow_alpha = genie_spec
         .as_ref()
@@ -1208,7 +1264,7 @@ pub fn draw(
         if let Some((program, coverage, dest, sigma, color)) = &warped_shadow {
             let mut textures = std::collections::HashMap::new();
             textures.insert("clarion_tex".to_owned(), coverage.clone());
-            let step = [0.0, *sigma / (4.0 * dest.size.h.max(1) as f32)];
+            let step = [0.0, *sigma / (2.0 * coverage.height.max(1) as f32)];
             let uniforms = [
                 Uniform::new("tap_step", UniformValue::_2f(step[0], step[1])),
                 Uniform::new(
@@ -1243,6 +1299,9 @@ pub fn draw(
         wait_frame(renderer, &sync);
         Ok(())
     })();
+    if let Some((_, coverage, _, _, _)) = warped_shadow {
+        renderer.recycle_offscreen(coverage);
+    }
     if let Err(err) = draw {
         tracing::warn!("genie draw failed: {err:#}");
         if animation.fold {

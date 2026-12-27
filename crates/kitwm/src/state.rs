@@ -462,6 +462,16 @@ pub struct Kitwm {
 
     pub closing_snapshots: Vec<(Window, glint::vulkan::VulkanTexture)>,
 
+    pub anr_ping_pending: std::collections::HashMap<u64, std::time::Instant>,
+
+    pub anr_snooze_until: std::collections::HashMap<u64, std::time::Instant>,
+
+    pub anr_last_check: std::time::Instant,
+
+    pub anr_active: Option<AnrState>,
+
+    pub anr_seq: u64,
+
     pub keymap: crate::bindings::Keymap,
 
     pub ipc: Option<kit_ipc::Server>,
@@ -883,6 +893,11 @@ impl Kitwm {
             genie: None,
             genie_minimized: Vec::new(),
             closing_snapshots: Vec::new(),
+            anr_ping_pending: std::collections::HashMap::new(),
+            anr_snooze_until: std::collections::HashMap::new(),
+            anr_last_check: std::time::Instant::now(),
+            anr_active: None,
+            anr_seq: 0,
             settings,
             ipc,
             session_lock_state,
@@ -3208,6 +3223,12 @@ impl Kitwm {
             shm_cmd_kind::GENIE_TARGETS_CLEAR => {
                 self.genie_targets.clear();
             }
+            shm_cmd_kind::KILL_CLIENT => {
+                self.kill_client_by_id(cmd.arg0);
+            }
+            shm_cmd_kind::ANR_WAIT_CLIENT => {
+                self.anr_wait_client(cmd.arg0);
+            }
             shm_cmd_kind::DISPATCH_ACTION => {
                 let raw = cmd.text_str().trim();
                 if !raw.is_empty() {
@@ -4180,6 +4201,12 @@ impl Kitwm {
                     self.geometry_configure_guard.remove(&client.id);
                     self.geometry_configure_history.remove(&client.id);
                     self.backdrop_cache.remove(&client.id);
+                    self.anr_ping_pending.remove(&client.id);
+                    self.anr_snooze_until.remove(&client.id);
+                    if self.anr_active.as_ref().is_some_and(|a| a.client_id == client.id) {
+                        self.anr_active = None;
+                        self.anr_seq = self.anr_seq.wrapping_add(1);
+                    }
                     if let Some(handle) = client.foreign.take() {
                         handle.send_closed();
                     }
@@ -4594,6 +4621,24 @@ impl Kitwm {
                 s.set_focused_window(id, title, app_id);
             } else {
                 s.set_focused_window(0, "", "");
+            }
+            if let Some(ref anr) = self.anr_active {
+                let mut ev = atomical::AnrEvent {
+                    seq: anr.seq,
+                    client_id: anr.client_id,
+                    pid: anr.pid,
+                    elapsed_secs: anr.since.elapsed().as_secs().min(u16::MAX as u64) as u16,
+                    active: 1,
+                    ..Default::default()
+                };
+                ev.set_strings(&anr.title, &anr.app_id);
+                s.anr = ev;
+            } else {
+                s.anr = atomical::AnrEvent {
+                    seq: self.anr_seq,
+                    active: 0,
+                    ..Default::default()
+                };
             }
             s.set_clients(&summaries);
         });
@@ -8186,7 +8231,11 @@ pub fn is_exe_class(class: &str) -> bool {
 
 #[must_use]
 pub fn uses_buffer_content_size(app_id: &str) -> bool {
-    app_id.eq_ignore_ascii_case("Windscribe")
+    let lower = app_id.to_ascii_lowercase();
+    lower == "windscribe"
+        || lower == "mullvad vpn"
+        || lower == "mullvad-vpn"
+        || lower == "mullvad"
 }
 
 #[must_use]
@@ -8463,6 +8512,202 @@ pub fn toplevel_geometry(window: &Window) -> Rectangle<i32, Logical> {
             .and_then(|data| data.lock().unwrap().surface_size())
     });
     root_size.map_or_else(|| window.geometry(), Rectangle::from_size)
+}
+
+#[derive(Clone, Debug)]
+pub struct AnrState {
+    pub client_id: u64,
+    pub pid: u32,
+    pub since: std::time::Instant,
+    pub seq: u64,
+    pub title: String,
+    pub app_id: String,
+}
+
+impl Kitwm {
+    fn window_pid_for(&self, window: &Window) -> u32 {
+        use smithay::reexports::wayland_server::Resource as _;
+        use smithay::wayland::seat::WaylandFocus as _;
+        if let Some(x11) = window.x11_surface() {
+            return x11.pid().unwrap_or(0);
+        }
+        window
+            .wl_surface()
+            .and_then(|s| s.client())
+            .and_then(|c| c.get_credentials(&self.display_handle).ok())
+            .map_or(0, |creds| creds.pid.max(0) as u32)
+    }
+
+    pub fn handle_wayland_pong(&mut self, shell_client: &smithay::wayland::shell::xdg::ShellClient) {
+        let matched: Vec<u64> = self
+            .views
+            .iter()
+            .flat_map(|v| v.clients.iter())
+            .filter(|c| c.window.toplevel().is_some_and(|t| t.client() == *shell_client))
+            .map(|c| c.id)
+            .collect();
+        let mut cleared_active = false;
+        for id in matched {
+            self.anr_ping_pending.remove(&id);
+            if self.anr_active.as_ref().is_some_and(|a| a.client_id == id) {
+                self.anr_active = None;
+                self.anr_seq = self.anr_seq.wrapping_add(1);
+                cleared_active = true;
+            }
+        }
+        if cleared_active {
+            self.publish_shm_state();
+        }
+    }
+
+    pub fn handle_x11_pong(&mut self, x11_window_id: u32) {
+        let matched: Vec<u64> = self
+            .views
+            .iter()
+            .flat_map(|v| v.clients.iter())
+            .filter(|c| c.window.x11_surface().is_some_and(|x| x.window_id() == x11_window_id))
+            .map(|c| c.id)
+            .collect();
+        let mut cleared_active = false;
+        for id in matched {
+            self.anr_ping_pending.remove(&id);
+            if self.anr_active.as_ref().is_some_and(|a| a.client_id == id) {
+                self.anr_active = None;
+                self.anr_seq = self.anr_seq.wrapping_add(1);
+                cleared_active = true;
+            }
+        }
+        if cleared_active {
+            self.publish_shm_state();
+        }
+    }
+
+    pub fn anr_wait_client(&mut self, client_id: u64) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        self.anr_snooze_until.insert(client_id, until);
+        self.anr_ping_pending.remove(&client_id);
+        if self.anr_active.as_ref().is_some_and(|a| a.client_id == client_id) {
+            self.anr_active = None;
+            self.anr_seq = self.anr_seq.wrapping_add(1);
+        }
+        self.publish_shm_state();
+    }
+
+    pub fn kill_client_by_id(&mut self, client_id: u64) {
+        let Some(window) = self.window_by_id(client_id) else {
+            if self.anr_active.as_ref().is_some_and(|a| a.client_id == client_id) {
+                self.anr_active = None;
+                self.anr_seq = self.anr_seq.wrapping_add(1);
+                self.publish_shm_state();
+            }
+            return;
+        };
+        let pid = self.window_pid_for(&window);
+        if self.anr_active.as_ref().is_some_and(|a| a.client_id == client_id) {
+            self.anr_active = None;
+            self.anr_seq = self.anr_seq.wrapping_add(1);
+        }
+        self.anr_ping_pending.remove(&client_id);
+        self.anr_snooze_until.remove(&client_id);
+        if pid > 1 && pid != std::process::id() {
+            tracing::warn!(client_id, pid, "force-killing unresponsive client");
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        } else {
+            self.close_window(&window);
+        }
+        self.publish_shm_state();
+    }
+
+    pub fn tick_anr(&mut self) {
+        const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+        const ANR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let now = std::time::Instant::now();
+        if now.saturating_duration_since(self.anr_last_check) < PING_INTERVAL {
+            return;
+        }
+        self.anr_last_check = now;
+        let before_exports = self.export_cache.len();
+        self.export_cache
+            .retain(|(_, at, _, _, _)| now.saturating_duration_since(*at) < std::time::Duration::from_secs(10));
+        if self.export_cache.is_empty() && before_exports > 0 {
+            self.export_cache.shrink_to_fit();
+        }
+        if self.session_locked {
+            return;
+        }
+        let self_pid = std::process::id();
+        self.anr_snooze_until.retain(|_, until| *until > now);
+        let mut to_ping: Vec<(u64, Window)> = Vec::new();
+        let mut oldest_frozen: Option<(u64, std::time::Instant, Window)> = None;
+        for view in &self.views {
+            for client in &view.clients {
+                if client.closing_since.is_some() || client.minimized {
+                    continue;
+                }
+                if !client.visible(view.active_tags) && self.focused.as_ref() != Some(&client.window) {
+                    continue;
+                }
+                if self.anr_snooze_until.contains_key(&client.id) {
+                    continue;
+                }
+                if let Some(&sent_at) = self.anr_ping_pending.get(&client.id) {
+                    if now.saturating_duration_since(sent_at) >= ANR_TIMEOUT {
+                        let replace = oldest_frozen
+                            .as_ref()
+                            .is_none_or(|(_, prev, _)| sent_at < *prev);
+                        if replace {
+                            oldest_frozen = Some((client.id, sent_at, client.window.clone()));
+                        }
+                    }
+                } else {
+                    to_ping.push((client.id, client.window.clone()));
+                }
+            }
+        }
+        for (id, window) in to_ping {
+            let pid = self.window_pid_for(&window);
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+            if window.send_ping(serial).is_ok() {
+                self.anr_ping_pending.insert(id, now);
+            }
+        }
+        let mut dirty = false;
+        match oldest_frozen {
+            Some((id, sent_at, window)) => {
+                let is_same = self.anr_active.as_ref().is_some_and(|a| a.client_id == id);
+                if is_same {
+                    dirty = true;
+                } else {
+                    let (title, app_id) = window_title(&window);
+                    let pid = self.window_pid_for(&window);
+                    self.anr_seq = self.anr_seq.wrapping_add(1);
+                    self.anr_active = Some(AnrState {
+                        client_id: id,
+                        pid,
+                        since: sent_at,
+                        seq: self.anr_seq,
+                        title,
+                        app_id,
+                    });
+                    dirty = true;
+                }
+            }
+            None => {
+                if self.anr_active.take().is_some() {
+                    self.anr_seq = self.anr_seq.wrapping_add(1);
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            self.publish_shm_state();
+        }
+    }
 }
 
 #[must_use]
@@ -10076,16 +10321,16 @@ impl Kitwm {
                             width,
                             height,
                         ));
-                        while self.export_cache.len() > 6 {
+                        while self.export_cache.len() > 3 {
                             self.export_cache.remove(0);
                         }
-                        let bytes: usize = self
+                        let mut bytes: usize = self
                             .export_cache
                             .iter()
                             .map(|(_, _, p, _, _)| p.len())
                             .sum();
-                        while bytes > 96 * 1024 * 1024 && self.export_cache.len() > 1 {
-                            self.export_cache.remove(0);
+                        while bytes > 24 * 1024 * 1024 && self.export_cache.len() > 1 {
+                            bytes = bytes.saturating_sub(self.export_cache.remove(0).2.len());
                         }
                         Some(pixels)
                     } else {
