@@ -9,7 +9,10 @@
     </picture>
   </a>
   <a href="https://github.com/bwliss/kitwm/actions/workflows/ci.yml">
-    <img alt="GitHub Actions CI" src="https://github.com/bwliss/kitwm/actions/workflows/ci.yml/badge.svg?branch=master">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/bwliss/kitwm/ci.svg?workflow=ci.yml&branch=master&variant=secondary&size=sm&mode=dark">
+      <img alt="GitHub Actions CI" src="https://shieldcn.dev/github/bwliss/kitwm/ci.svg?workflow=ci.yml&branch=master&variant=secondary&size=sm&mode=light">
+    </picture>
   </a>
   <a href="LICENSE">
     <picture>
