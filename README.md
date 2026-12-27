@@ -9,7 +9,7 @@
     </picture>
   </a>
   <a href="https://github.com/bwliss/kitwm/actions/workflows/ci.yml">
-    <img alt="GitHub Actions CI" src="https://github.com/bwliss/kitwm/actions/workflows/ci.yml/badge.svg?branch=main">
+    <img alt="GitHub Actions CI" src="https://github.com/bwliss/kitwm/actions/workflows/ci.yml/badge.svg?branch=master">
   </a>
   <a href="LICENSE">
     <picture>
