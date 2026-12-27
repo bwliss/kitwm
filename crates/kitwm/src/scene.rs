@@ -3595,21 +3595,32 @@ pub fn draw_windows_local_blur(
 
     use smithay::backend::renderer::element::Element as _;
     use std::hash::{Hash as _, Hasher as _};
-    let mut below_hasher = std::collections::hash_map::DefaultHasher::new();
-    let fold_entry =
-        |hasher: &mut std::collections::hash_map::DefaultHasher, entry: &Entry| {
-            entry.id.hash(hasher);
-            let outer = entry.outer_phys;
-            (outer.loc.x, outer.loc.y, outer.size.w, outer.size.h).hash(hasher);
-            for element in entry.elements.iter().chain(entry.popup_elements.iter()) {
-
-                let n = element
-                    .current_commit()
-                    .distance(Some(smithay::backend::renderer::utils::CommitCounter::default()))
-                    .unwrap_or(usize::MAX);
-                n.hash(hasher);
-            }
-        };
+    thread_local! {
+        static BACKDROP_GEOM_SIGS: std::cell::RefCell<std::collections::HashMap<u64, u64>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let blur_margin = layer_blur_margin(
+        settings.effects.blur_passes,
+        settings.effects.blur_radius,
+        settings.effects.blur_downsample,
+    );
+    let mut below_entries: Vec<(Rectangle<i32, Physical>, u64, u64)> =
+        Vec::with_capacity(entries.len());
+    let entry_hashes = |entry: &Entry| -> (u64, u64) {
+        let mut sh = std::collections::hash_map::DefaultHasher::new();
+        entry.id.hash(&mut sh);
+        let outer = entry.outer_phys;
+        (outer.loc.x, outer.loc.y, outer.size.w, outer.size.h).hash(&mut sh);
+        let mut ch = std::collections::hash_map::DefaultHasher::new();
+        for element in entry.elements.iter().chain(entry.popup_elements.iter()) {
+            let n = element
+                .current_commit()
+                .distance(Some(smithay::backend::renderer::utils::CommitCounter::default()))
+                .unwrap_or(usize::MAX);
+            n.hash(&mut ch);
+        }
+        (sh.finish(), ch.finish())
+    };
 
     enum PatchPlan {
 
@@ -3621,19 +3632,18 @@ pub fn draw_windows_local_blur(
             capture_rect: Rectangle<i32, Physical>,
             blur_key: (u8, f64, bool, u32, bool),
             below_sig: u64,
+            geom_sig: u64,
         },
     }
+    let now_bd = std::time::Instant::now();
     let mut plans: Vec<PatchPlan> = Vec::with_capacity(entries.len());
     let (mut bd_hits, mut bd_misses) = (0u32, 0u32);
     for entry in &entries {
-        let mut entry_hasher = below_hasher.clone();
-        entry.backdrop_below_epoch.hash(&mut entry_hasher);
-        let below_sig = entry_hasher.finish();
         if entry.alpha <= 0.001 {
-            fold_entry(&mut below_hasher, entry);
             plans.push(PatchPlan::Invisible);
             continue;
         }
+        let (struct_hash, content_hash) = entry_hashes(entry);
 
         let clamped = entry.outer_phys.intersection(Rectangle::from_size(size));
         let window_opaque = entry.opaque && entry.alpha > 0.999;
@@ -3677,6 +3687,26 @@ pub fn draw_windows_local_blur(
             } else {
                 clamped
             };
+            // only hash lower windows overlapping this capture rect (+ blur margin)
+            let expanded = Rectangle::new(
+                (capture_rect.loc.x - blur_margin, capture_rect.loc.y - blur_margin).into(),
+                (
+                    capture_rect.size.w.saturating_add(blur_margin * 2),
+                    capture_rect.size.h.saturating_add(blur_margin * 2),
+                )
+                    .into(),
+            );
+            let mut geom_hasher = std::collections::hash_map::DefaultHasher::new();
+            entry.backdrop_below_epoch.hash(&mut geom_hasher);
+            let mut content_hasher = std::collections::hash_map::DefaultHasher::new();
+            for (lower_rect, l_struct, l_content) in &below_entries {
+                if lower_rect.intersection(expanded).is_some() {
+                    l_struct.hash(&mut geom_hasher);
+                    l_content.hash(&mut content_hasher);
+                }
+            }
+            let geom_sig = geom_hasher.finish();
+            let below_sig = geom_sig.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ content_hasher.finish();
             let blur_key = (
                 settings.effects.blur_passes,
                 settings.effects.blur_radius,
@@ -3684,14 +3714,24 @@ pub fn draw_windows_local_blur(
                 settings.effects.blur_noise.to_bits(),
                 settings.effects.blur_noise_mono,
             );
+            let prev_geom = BACKDROP_GEOM_SIGS.with(|m| m.borrow().get(&entry.id).copied());
             let cached = state
                 .backdrop_cache
                 .get(&entry.id)
-                .and_then(|(sig, cached_rect, cached_key, tex, _captured_at)| {
-                    (*cached_rect == capture_rect
-                        && *cached_key == blur_key
-                        && *sig == below_sig)
-                        .then(|| tex.clone())
+                .and_then(|(sig, cached_rect, cached_key, tex, captured_at)| {
+                    if *cached_rect != capture_rect || *cached_key != blur_key {
+                        return None;
+                    }
+                    // exact match, or throttle live-content-only churn behind 3-pass blur to 20 Hz
+                    if *sig == below_sig
+                        || (prev_geom == Some(geom_sig)
+                            && now_bd.duration_since(*captured_at)
+                                < std::time::Duration::from_millis(50))
+                    {
+                        Some(tex.clone())
+                    } else {
+                        None
+                    }
                 });
             match cached {
                 Some(tex) => {
@@ -3704,11 +3744,12 @@ pub fn draw_windows_local_blur(
                         capture_rect,
                         blur_key,
                         below_sig,
+                        geom_sig,
                     }
                 }
             }
         };
-        fold_entry(&mut below_hasher, entry);
+        below_entries.push((entry.outer_phys, struct_hash, content_hash));
         plans.push(plan);
     }
 
@@ -4099,6 +4140,7 @@ pub fn draw_windows_local_blur(
         glint::vulkan::VulkanTexture,
         Rectangle<i32, Physical>,
         u64,
+        u64,
         (u8, f64, bool, u32, bool),
     );
 
@@ -4126,11 +4168,13 @@ pub fn draw_windows_local_blur(
             capture_rect,
             blur_key,
             below_sig,
+            geom_sig,
         } = &plans[idx]
         {
             let capture_rect = *capture_rect;
             let blur_key = *blur_key;
             let below_sig = *below_sig;
+            let geom_sig = *geom_sig;
             let entry = &entries[idx];
             let capture_format = target.format().unwrap_or(Fourcc::Abgr8888);
             let capture_size: smithay::utils::Size<i32, Buffer> =
@@ -4138,7 +4182,7 @@ pub fn draw_windows_local_blur(
             let started = std::time::Instant::now();
             fresh_job = match renderer.create_buffer(capture_format, capture_size) {
                 Ok(capture) => match blur.prepare_in_frame(renderer, &capture, options) {
-                    Ok(job) => Some((job, capture, capture_rect, below_sig, blur_key)),
+                    Ok(job) => Some((job, capture, capture_rect, below_sig, geom_sig, blur_key)),
                     Err(err) => {
                         renderer.recycle_offscreen(capture);
                         tracing::warn!(?err, "window backdrop blur failed");
@@ -4291,7 +4335,7 @@ pub fn draw_windows_local_blur(
             }
         };
         let mut recycle_capture = None;
-        if let Some((job, capture, capture_rect, below_sig, blur_key)) = fresh_job {
+        if let Some((job, capture, capture_rect, below_sig, geom_sig, blur_key)) = fresh_job {
             let rendered = match frame.capture_into(
                 &capture,
                 (capture_rect.loc.x, capture_rect.loc.y).into(),
@@ -4320,6 +4364,9 @@ pub fn draw_windows_local_blur(
                             std::time::Instant::now(),
                         ),
                     );
+                    BACKDROP_GEOM_SIGS.with(|m| {
+                        m.borrow_mut().insert(entries[idx].id, geom_sig);
+                    });
                     plans[idx] = PatchPlan::Ready(tex, true, capture_rect);
                 }
                 None => {
@@ -4400,6 +4447,10 @@ pub fn draw_windows_local_blur(
     state
         .backdrop_cache
         .retain(|id, _| entries.iter().any(|entry| entry.id == *id));
+    BACKDROP_GEOM_SIGS.with(|m| {
+        m.borrow_mut()
+            .retain(|id, _| entries.iter().any(|entry| entry.id == *id));
+    });
     Ok(())
 }
 
@@ -4472,6 +4523,9 @@ void main() {
     vec2 muv = mix(mask_min, mask_max, t);
     float a = texture2D(clarion_mask, muv).a * alpha;
     float m = smoothstep(0.28, 0.72, a);
+    if (m <= 0.001) {
+        discard;
+    }
     vec3 blurred = texture2D(clarion_tex, t).rgb;
     gl_FragColor = vec4(blurred * m, m);
 }
@@ -4489,11 +4543,14 @@ uniform vec2 mask_max;
 uniform float alpha;
 void main() {
     vec2 t = clarion_v_coords;
-    vec2 buv = mix(blur_min, blur_max, t);
     vec2 muv = mix(mask_min, mask_max, t);
+    float a = texture2D(clarion_mask, muv).a * alpha;
+    if (a <= 0.001) {
+        discard;
+    }
+    vec2 buv = mix(blur_min, blur_max, t);
     vec3 blurred = texture2D(clarion_tex, buv).rgb;
     vec3 sharp = texture2D(clarion_sharp, buv).rgb;
-    float a = texture2D(clarion_mask, muv).a * alpha;
     // Replacement coverage is (near-)binary: wherever the surface
     // has meaningful alpha the backdrop becomes fully blurred and
     // opaque (the surface then composites its own translucency over

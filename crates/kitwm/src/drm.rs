@@ -969,6 +969,10 @@ fn inner(
         );
     }
 
+    if let Some(gbm) = gbm_present.as_ref() {
+        let direct_copy = renderer.supports_direct_copy(&target, &gbm.textures[0]);
+        tracing::info!(direct_copy, "GBM scanout copy mode");
+    }
     if gbm_present.is_none() {
         for _ in 0..3 {
             let mut dumb = card
@@ -1131,7 +1135,50 @@ fn inner(
     let mut input_resume_attempts = 0u32;
 
     let mut clean_scene_valid = false;
-    let mut flip_pending = false;
+    let flip_pending = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flip_since: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>> =
+        std::rc::Rc::new(std::cell::Cell::new(None));
+    let drm_event_token = {
+        use smithay::reexports::calloop::{Interest, Mode, PostAction, generic::Generic};
+        use std::os::fd::AsRawFd as _;
+        let cloned = card.0.try_clone().context("cloning DRM fd for event loop")?;
+        let flags = unsafe { libc::fcntl(cloned.as_raw_fd(), libc::F_GETFL) };
+        if flags >= 0 {
+            let _ = unsafe { libc::fcntl(cloned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        }
+        let fp = std::rc::Rc::clone(&flip_pending);
+        let fs = std::rc::Rc::clone(&flip_since);
+        event_loop
+            .handle()
+            .insert_source(
+                Generic::new(Card(cloned), Interest::READ, Mode::Level),
+                move |_, drm_card, _| {
+                    let mut saw_flip = false;
+                    loop {
+                        match drm_card.receive_events() {
+                            Ok(events) => {
+                                for event in events {
+                                    if matches!(event, Event::PageFlip(_)) {
+                                        saw_flip = true;
+                                    }
+                                }
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(err) => {
+                                tracing::warn!(?err, "DRM page flip event read failed");
+                                break;
+                            }
+                        }
+                    }
+                    if saw_flip {
+                        fp.set(false);
+                        fs.set(None);
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|err| anyhow::anyhow!("inserting DRM event source: {err:?}"))?
+    };
 
     let mut gbm_failures = 0u32;
 
@@ -1162,12 +1209,30 @@ fn inner(
         state.tick_anr();
         crate::keybinds_sync::poll_media_repeat(state);
 
+        let flip_in_flight = if flip_pending.get() {
+            if flip_since
+                .get()
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
+            {
+                true
+            } else {
+                tracing::warn!("page flip completion timed out");
+                flip_pending.set(false);
+                flip_since.set(None);
+                false
+            }
+        } else {
+            false
+        };
         let shm_pending = state
             .control_channel
             .as_ref()
             .is_some_and(|ch| ch.has_pending());
         let dispatch_timeout = if shm_pending {
             Duration::ZERO
+        } else if flip_in_flight {
+            // DRM event source wakes immediately on PageFlip; keep input live while waiting
+            Duration::from_millis(16)
         } else if state.frame_needed() || crate::keybinds_sync::media_repeat_active() {
             Duration::from_millis(1)
         } else {
@@ -1188,7 +1253,8 @@ fn inner(
                 }
             });
             let active_at_exit = session_active.load(std::sync::atomic::Ordering::SeqCst);
-            if flip_pending && active_at_exit {
+            event_loop.handle().remove(drm_event_token);
+            if flip_pending.get() && active_at_exit {
                 let _ = wait_flip_timeout(&card, Duration::from_millis(40));
             }
             libinput_handle.suspend();
@@ -1325,7 +1391,19 @@ fn inner(
                 }
             }
 
-            flip_pending = false;
+            flip_pending.set(false);
+            flip_since.set(None);
+        }
+        if flip_pending.get() {
+            if flip_since
+                .get()
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(120))
+            {
+                continue;
+            }
+            tracing::warn!("page flip completion timed out");
+            flip_pending.set(false);
+            flip_since.set(None);
         }
         let _ = renderer.poll_shader_preparation();
         state.ensure_dmabuf_global(&mut renderer);
@@ -1722,42 +1800,52 @@ fn inner(
             // copy to the linear cross-GPU scanout buffer once before flip so
             // blur captures and blending never stall on linear system memory.
             let copy_tp = std::time::Instant::now();
-            let copy_ok = match copy_full_texture(&mut renderer, &mut gbm.textures[next], &target) {
-                Ok(()) => {
-                    ph_copy = copy_tp.elapsed().as_millis();
-                    true
-                }
-                Err(err) => {
-                    tracing::warn!(?err, "GBM scanout copy failed; falling back to readback present");
-                    gbm_failed = true;
-                    false
-                }
+            let wait_ms: u64 = std::env::var("KIT_PRESENT_SYNC_WAIT_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(250);
+            let copy_timeout_ns = if wait_ms == 0 {
+                u64::MAX
+            } else {
+                wait_ms.saturating_mul(1_000_000)
             };
             let wait_idle =
                 std::env::var_os("KIT_GBM_WAIT_IDLE").is_none_or(|value| value != "0");
+            let mut used_direct_copy = false;
+            let copy_ok = if renderer.supports_direct_copy(&target, &gbm.textures[next]) {
+                match renderer.copy_image_full(&target, &mut gbm.textures[next], copy_timeout_ns) {
+                    Ok(()) => {
+                        ph_copy = copy_tp.elapsed().as_millis();
+                        used_direct_copy = true;
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, "GBM direct copy failed; falling back to readback present");
+                        gbm_failed = true;
+                        false
+                    }
+                }
+            } else {
+                match copy_full_texture(&mut renderer, &mut gbm.textures[next], &target) {
+                    Ok(()) => {
+                        ph_copy = copy_tp.elapsed().as_millis();
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, "GBM scanout copy failed; falling back to readback present");
+                        gbm_failed = true;
+                        false
+                    }
+                }
+            };
             if copy_ok {
-            match if wait_idle {
+            match if !used_direct_copy && wait_idle {
                 wait_target_idle(&mut renderer, &mut gbm.textures[next])
             } else {
                 Ok(())
             } {
                 Ok(()) => {
-                    let mut immediate = async_flips && immediate_fullscreen_active(state);
-                    if flip_pending {
-                        match wait_flip(&card) {
-                            Ok(true) => {}
-                            Ok(false) if immediate => {
-
-                                async_flips = false;
-                                immediate = false;
-                                tracing::warn!(
-                                    "async page flip sent no completion event; using vsynced presentation"
-                                );
-                            }
-                            Ok(false) => {}
-                            Err(err) => tracing::warn!(?err, "waiting for previous GBM page flip"),
-                        }
-                    }
+                    let immediate = async_flips && immediate_fullscreen_active(state);
                     let mut flags = if immediate {
                         PageFlipFlags::EVENT | PageFlipFlags::ASYNC
                     } else {
@@ -1786,22 +1874,18 @@ fn inner(
                             None,
                         );
                     }
-                    if let Err(err) = &flip_result
-                        && err.raw_os_error() == Some(libc::EBUSY)
-                    {
-                        let _ = wait_flip(&card);
-                        flip_result = card.page_flip(
-                            crtc_handle,
-                            gbm.framebuffers[next],
-                            flags,
-                            None,
-                        );
-                    }
                     match flip_result {
                         Ok(()) => {
-                            flip_pending = true;
+                            flip_pending.set(true);
+                            flip_since.set(Some(std::time::Instant::now()));
                             current = next;
                             gbm_failures = 0;
+                            presented_via_gbm = true;
+                        }
+                        Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
+                            flip_pending.set(true);
+                            flip_since.set(Some(std::time::Instant::now()));
+                            state.needs_redraw = true;
                             presented_via_gbm = true;
                         }
                         Err(err) => {
@@ -1867,8 +1951,10 @@ fn inner(
 
         let flip_outcome = (|| -> anyhow::Result<()> {
             let mut immediate = async_flips && immediate_fullscreen_active(state);
-            if flip_pending {
+            if flip_pending.get() {
                 let got = wait_flip(&card).context("waiting for previous page flip")?;
+                flip_pending.set(false);
+                flip_since.set(None);
                 if !got && immediate {
                     async_flips = false;
                     immediate = false;
@@ -1922,7 +2008,8 @@ fn inner(
         })();
         match flip_outcome {
             Ok(()) => {
-                flip_pending = true;
+                flip_pending.set(true);
+                flip_since.set(Some(std::time::Instant::now()));
                 current = next;
             }
             Err(err) => {
