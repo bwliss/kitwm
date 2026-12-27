@@ -3084,6 +3084,7 @@ pub fn draw_windows_local_blur(
         opaque: bool,
         titlebar_translucent: bool,
         backdrop_below_epoch: u64,
+        fs_bar_blur_rect: Option<Rectangle<i32, Physical>>,
     }
 
     if !pass_has_windows(
@@ -3185,6 +3186,7 @@ pub fn draw_windows_local_blur(
                 opaque: true,
                 titlebar_translucent: false,
                 backdrop_below_epoch: 0,
+                fs_bar_blur_rect: None,
             });
             continue;
         };
@@ -3522,6 +3524,33 @@ pub fn draw_windows_local_blur(
                 }
                 < 0.999
                 || plan.alpha < 0.999);
+        let fs_bar_blur_rect = if titlebar.is_some()
+            && client.fullscreen
+            && client.titlebar_visible
+            && frame.bar.is_none()
+            && !eff_game
+        {
+            let bar_h = settings.titlebar.height.max(1);
+            let body_y = if settings.titlebar.position.is_bottom() {
+                (client.fs_bar_slide < bar_h).then(|| {
+                    frame.content.loc.y + frame.content.size.h - bar_h + client.fs_bar_slide
+                })
+            } else {
+                (client.fs_bar_slide > -bar_h)
+                    .then(|| frame.content.loc.y + client.fs_bar_slide)
+            };
+            body_y.map(|y| {
+                phys_rect(
+                    Rectangle::new(
+                        (frame.content.loc.x, y).into(),
+                        (frame.content.size.w.max(1), bar_h).into(),
+                    ),
+                    scale,
+                )
+            })
+        } else {
+            None
+        };
         entries.push(Entry {
             elements,
             shadow,
@@ -3547,6 +3576,7 @@ pub fn draw_windows_local_blur(
             opaque,
             titlebar_translucent,
             backdrop_below_epoch: client.backdrop_below_epoch,
+            fs_bar_blur_rect,
         });
     }
 
@@ -3610,7 +3640,7 @@ pub fn draw_windows_local_blur(
         let bottom_tb = settings.titlebar.position.is_bottom();
         let plan = if entry.game
             || clamped.is_none()
-            || (window_opaque && !entry.titlebar_translucent)
+            || (window_opaque && (!entry.titlebar_translucent || entry.fs_bar_blur_rect.is_some()))
         {
             PatchPlan::Bare
         } else if let Some((blurred, _sharp)) = xray_pair {
@@ -3716,12 +3746,20 @@ pub fn draw_windows_local_blur(
         alpha: f32,
     }
 
+    struct FsBarBlurJob {
+        job: glint::vulkan::PreparedBlur,
+        capture: glint::vulkan::VulkanTexture,
+        dest: Rectangle<i32, Physical>,
+        radii: [f32; 4],
+    }
+
     let bottom_tb_pos = settings.titlebar.position.is_bottom();
     let full_viewport = Rectangle::from_size(size);
     let draw_entry = |frame: &mut glint::vulkan::NativeFrame<'_>,
                       entry: &Entry,
                       patch: &Option<PatchTuple>,
                       popup_jobs: &mut Vec<Option<PopupBlurJob>>,
+                      fs_bar_job: &mut Option<FsBarBlurJob>,
                       draw_scale: f64,
                       full_damage: &[Rectangle<i32, Physical>]|
      -> anyhow::Result<()> {
@@ -3939,6 +3977,33 @@ pub fn draw_windows_local_blur(
             )?;
         }
         frame.set_corner_radii([0.0; 4]);
+        if let Some(fs_job) = fs_bar_job.take() {
+            let captured = frame
+                .capture_into(
+                    &fs_job.capture,
+                    (fs_job.dest.loc.x, fs_job.dest.loc.y).into(),
+                )
+                .ok()
+                .and_then(|()| fs_job.job.render(frame).ok());
+            if let Some(blur_tex) = captured {
+                let src = Rectangle::<f64, Buffer>::from_size(
+                    (f64::from(fs_job.dest.size.w), f64::from(fs_job.dest.size.h)).into(),
+                );
+                frame.set_texture_clip(None);
+                frame.set_corner_radii(fs_job.radii);
+                frame.set_content_alpha(entry.alpha);
+                let _ = frame.render_texture_from_to(
+                    &blur_tex,
+                    src,
+                    fs_job.dest,
+                    full_damage,
+                    &[],
+                    smithay::utils::Transform::Normal,
+                    1.0,
+                );
+                frame.set_corner_radii([0.0; 4]);
+            }
+        }
         if let Some(titlebar) = &entry.titlebar {
             draw_element(frame, titlebar, full_damage, draw_scale, None)?;
         }
@@ -4043,6 +4108,15 @@ pub fn draw_windows_local_blur(
             && entry.alpha > 0.001
             && entry.patch_alpha > 0.05
             && !entry.popup_elements.is_empty()
+    };
+    let fs_bar_blur_eligible = |entry: &Entry| -> bool {
+        state.settings.effects.blur_enabled
+            && entry.titlebar_translucent
+            && entry.alpha > 0.001
+            && entry
+                .fs_bar_blur_rect
+                .and_then(|r| r.intersection(full_viewport))
+                .is_some_and(|dest| dest.size.w >= 4 && dest.size.h >= 4)
     };
 
     let mut idx = 0usize;
@@ -4166,6 +4240,45 @@ pub fn draw_windows_local_blur(
                 popup_jobs.push(job_opt);
             }
         }
+        let mut fs_bar_job: Option<FsBarBlurJob> = None;
+        let mut fs_bar_capture_to_recycle: Option<glint::vulkan::VulkanTexture> = None;
+        if fresh_job.is_none() && popup_jobs.is_empty() && fs_bar_blur_eligible(&entries[idx]) {
+            if let Some(dest) = entries[idx]
+                .fs_bar_blur_rect
+                .and_then(|r| r.intersection(full_viewport))
+            {
+                let capture_format = target.format().unwrap_or(Fourcc::Abgr8888);
+                let capture_size: smithay::utils::Size<i32, Buffer> =
+                    (dest.size.w, dest.size.h).into();
+                if let Ok(capture) = renderer.create_buffer(capture_format, capture_size) {
+                    match blur.prepare_in_frame(renderer, &capture, options) {
+                        Ok(job) => {
+                            let bottom_r = if settings.titlebar.attached {
+                                settings.titlebar_effective_radii().1 * scale as f32
+                            } else {
+                                0.0
+                            };
+                            let radii = if bottom_tb_pos {
+                                [bottom_r, bottom_r, 0.0, 0.0]
+                            } else {
+                                [0.0, 0.0, bottom_r, bottom_r]
+                            };
+                            fs_bar_capture_to_recycle = Some(capture.clone());
+                            fs_bar_job = Some(FsBarBlurJob {
+                                job,
+                                capture,
+                                dest,
+                                radii,
+                            });
+                        }
+                        Err(err) => {
+                            renderer.recycle_offscreen(capture);
+                            tracing::warn!(?err, "fullscreen titlebar backdrop blur failed");
+                        }
+                    }
+                }
+            }
+        }
         let mut framebuffer = renderer.bind(target)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
         let mut frame = loop {
@@ -4230,8 +4343,9 @@ pub fn draw_windows_local_blur(
         }
         let run_start = idx;
         let mut empty_popup_jobs: Vec<Option<PopupBlurJob>> = Vec::new();
+        let mut no_fs_bar_job: Option<FsBarBlurJob> = None;
         while idx < entries.len() {
-            if idx > run_start && popup_blur_eligible(&entries[idx]) {
+            if idx > run_start && (popup_blur_eligible(&entries[idx]) || fs_bar_blur_eligible(&entries[idx])) {
                 break;
             }
             let patch: Option<PatchTuple> = match &plans[idx] {
@@ -4244,8 +4358,16 @@ pub fn draw_windows_local_blur(
                 PatchPlan::Fresh { .. } => break,
             };
             let entry = &entries[idx];
-            if idx == run_start && !popup_jobs.is_empty() {
-                draw_entry(&mut frame, entry, &patch, &mut popup_jobs, scale, &full)?;
+            if idx == run_start && (!popup_jobs.is_empty() || fs_bar_job.is_some()) {
+                draw_entry(
+                    &mut frame,
+                    entry,
+                    &patch,
+                    &mut popup_jobs,
+                    &mut fs_bar_job,
+                    scale,
+                    &full,
+                )?;
                 idx += 1;
                 break;
             }
@@ -4254,6 +4376,7 @@ pub fn draw_windows_local_blur(
                 entry,
                 &patch,
                 &mut empty_popup_jobs,
+                &mut no_fs_bar_job,
                 scale,
                 &full,
             )?;
@@ -4261,6 +4384,9 @@ pub fn draw_windows_local_blur(
         }
         let _sync = frame.finish()?;
         if let Some(capture) = recycle_capture {
+            renderer.recycle_offscreen(capture);
+        }
+        if let Some(capture) = fs_bar_capture_to_recycle {
             renderer.recycle_offscreen(capture);
         }
         for capture in popup_captures_to_recycle {
