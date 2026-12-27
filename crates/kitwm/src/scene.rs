@@ -4154,7 +4154,7 @@ pub fn draw_windows_local_blur(
             match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
                 Ok(frame) => break frame,
                 Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    std::thread::yield_now();
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -4410,7 +4410,7 @@ fn layer_mask_texture(
         gate.borrow()
             .layer_mask_at
             .get(&id)
-            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(120))
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1000))
     });
     let (mask_rect, stored_bbox, max_alpha) = if huge || recently_masked {
 
@@ -4857,7 +4857,7 @@ pub fn draw_layers(
             match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
                 Ok(frame) => break frame,
                 Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    std::thread::yield_now();
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -5232,7 +5232,7 @@ pub fn draw_layers(
             match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
                 Ok(frame) => break frame,
                 Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    std::thread::yield_now();
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -5338,7 +5338,7 @@ pub fn draw_layers(
             match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
                 Ok(frame) => break frame,
                 Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    std::thread::yield_now();
                 }
                 Err(err) => return Err(err.into()),
             }
@@ -5801,7 +5801,7 @@ pub fn draw_closing(
             match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
                 Ok(frame) => break frame,
                 Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    std::thread::yield_now();
                 }
                 Err(err) => return Err(err.into()),
             }
