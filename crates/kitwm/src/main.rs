@@ -55,20 +55,50 @@ usage: kitwm [options]
       --config <path>   load this Python configuration file
       --xwayland-display <n>
                         use X11 display :<n> for XWayland
+      --no-lazy-xwayland
+                        spawn XWayland eagerly at startup
+      --no-embedded-shell
+                        always spawn bwliss-shell as a separate process
       --window-size <WxH> nested window size (default 1280x800)
       --drm             run on a direct display from a VT
       --version         print the version
   -h, --help            show this help
 ";
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Options {
     command: Option<String>,
     socket: Option<String>,
     config: Option<PathBuf>,
     drm: bool,
     xwayland_display: Option<u32>,
+    lazy_xwayland: bool,
+    embedded_shell: bool,
     window_size: Option<(u32, u32)>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        let env_bool = |name: &str, default: bool| -> bool {
+            match std::env::var(name) {
+                Ok(v) => !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                ),
+                Err(_) => default,
+            }
+        };
+        Self {
+            command: None,
+            socket: None,
+            config: None,
+            drm: false,
+            xwayland_display: None,
+            lazy_xwayland: env_bool("KIT_LAZY_XWAYLAND", true),
+            embedded_shell: env_bool("KIT_EMBEDDED_SHELL", true),
+            window_size: None,
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -85,6 +115,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings::Settings::default(),
     );
     state.config_path = config_path.clone();
+    state.lazy_xwayland = options.lazy_xwayland;
+    state.embedded_shell = options.embedded_shell;
 
     unsafe {
         if std::env::var_os("BWLISS_PACKAGED_SESSION").is_none() {
@@ -122,11 +154,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
     }
 
-    if let Some(command) = options.command {
-        spawn(command);
+    let mut embedded_shell = if state.embedded_shell {
+        options.command.as_deref().and_then(|cmd| {
+            state
+                .shared_vk_ctx
+                .as_ref()
+                .and_then(|ctx| crate::drm::EmbeddedShell::try_spawn(cmd, ctx))
+        })
+    } else {
+        None
+    };
+    if embedded_shell.is_none() {
+        if let Some(command) = options.command {
+            spawn(command);
+        }
     }
 
     event_loop.run(None, &mut state, move |_| {})?;
+    if let Some(shell) = embedded_shell.take() {
+        shell.stop_and_join();
+    }
+    state.cleanup_xwayland();
+    state.shared_vk_ctx = None;
     Ok(())
 }
 
@@ -161,6 +210,12 @@ fn parse_args() -> Result<Options, Box<dyn std::error::Error>> {
                         .parse()?,
                 );
             }
+            "--no-lazy-xwayland" => {
+                options.lazy_xwayland = false;
+            }
+            "--no-embedded-shell" => {
+                options.embedded_shell = false;
+            }
             "--version" | "-V" => {
                 println!("kitwm {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
@@ -190,6 +245,7 @@ fn spawn(command: String) {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(&command);
     crate::state::reset_child_signal_mask(&mut cmd);
+    crate::state::strip_auto_vk_driver_files(&mut cmd);
     match cmd.spawn() {
         Ok(child) => tracing::info!(pid = child.id(), %command, "spawned command"),
         Err(err) => tracing::error!(%command, ?err, "failed to spawn command"),

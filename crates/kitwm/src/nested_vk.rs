@@ -320,6 +320,10 @@ impl VulkanNested {
         })
     }
 
+    pub fn vulkan_context(&self) -> Option<&std::sync::Arc<glint::vulkan::VulkanContext>> {
+        self.renderer.vulkan().ctx.as_ref()
+    }
+
     pub fn ensure_dmabuf_global(&mut self, state: &mut Kitwm) {
         state.ensure_dmabuf_global(&mut self.renderer);
     }

@@ -153,6 +153,12 @@ pub struct Kitwm {
 
     pub xauthority: Option<std::path::PathBuf>,
 
+    pub lazy_xwayland: bool,
+    pub embedded_shell: bool,
+    pub lazy_x11_lock: Option<std::path::PathBuf>,
+    pub lazy_x11_socket: Option<std::path::PathBuf>,
+    pub shared_vk_ctx: Option<std::sync::Arc<glint::vulkan::VulkanContext>>,
+
     autostart_pending_since: Option<std::time::Instant>,
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
@@ -764,6 +770,11 @@ impl Kitwm {
             loop_handle: Some(event_loop.handle()),
             xdisplay: None,
             xauthority: None,
+            lazy_xwayland: true,
+            embedded_shell: true,
+            lazy_x11_lock: None,
+            lazy_x11_socket: None,
+            shared_vk_ctx: None,
             shm_state,
             output_manager_state,
             seat_state,
@@ -2635,14 +2646,433 @@ impl Kitwm {
         }
     }
 
-    pub fn start_xwayland(&mut self, event_loop: &mut EventLoop<'static, Self>) {
-        use std::process::Stdio;
+    pub fn cleanup_xwayland(&mut self) {
+        self.xwm = None;
+        if let Some(auth) = self.xauthority.take() {
+            let _ = std::fs::remove_file(auth);
+        }
+        if let Some(sock) = self.lazy_x11_socket.take() {
+            let _ = std::fs::remove_file(sock);
+        }
+        if let Some(lock) = self.lazy_x11_lock.take() {
+            let _ = std::fs::remove_file(lock);
+        }
+    }
 
-        let display_handle = self.display_handle.clone();
+    fn bind_abstract_x11_socket(display: u32) -> std::io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd as _;
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let name = format!("/tmp/.X11-unix/X{display}");
+        let bytes = name.as_bytes();
+        if bytes.len() + 1 > addr.sun_path.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "abstract X11 socket name too long",
+            ));
+        }
+        addr.sun_path[0] = 0;
+        for (dst, &b) in addr.sun_path[1..1 + bytes.len()].iter_mut().zip(bytes) {
+            *dst = b as libc::c_char;
+        }
+        let addr_len = (std::mem::size_of::<libc::sa_family_t>() + 1 + bytes.len())
+            as libc::socklen_t;
+        if unsafe {
+            libc::bind(
+                fd,
+                (&addr as *const libc::sockaddr_un).cast(),
+                addr_len,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::listen(fd, 128) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(owned)
+    }
+
+    fn grab_x11_lock(display: u32) -> Option<std::path::PathBuf> {
+        use std::io::{Read as _, Write as _};
+        let path = std::path::PathBuf::from(format!("/tmp/.X{display}-lock"));
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    if file
+                        .write_fmt(format_args!("{:>10}\n", std::process::id()))
+                        .is_ok()
+                    {
+                        return Some(path);
+                    }
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
+                Err(_) => {
+                    let mut buf = [0u8; 16];
+                    let Ok(mut file) = std::fs::File::open(&path) else {
+                        return None;
+                    };
+                    let Ok(n) = file.read(&mut buf) else {
+                        return None;
+                    };
+                    let Ok(text) = std::str::from_utf8(&buf[..n]) else {
+                        return None;
+                    };
+                    let Ok(pid) = text.trim().parse::<libc::pid_t>() else {
+                        return None;
+                    };
+                    if pid <= 0 {
+                        return None;
+                    }
+                    let alive = unsafe { libc::kill(pid, 0) } == 0
+                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+                    if alive {
+                        return None;
+                    }
+                    if std::fs::remove_file(&path).is_err() {
+                        return None;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn acquire_lazy_x11_sockets(
+        requested: Option<u32>,
+    ) -> Option<(
+        u32,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::os::unix::net::UnixListener,
+        Option<std::os::fd::OwnedFd>,
+    )> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::path::Path::new("/tmp/.X11-unix");
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777));
+        let candidates: Vec<u32> = match requested {
+            Some(n) => vec![n],
+            None => (1..64u32).collect(),
+        };
+        for d in candidates {
+            let Some(lock_path) = Self::grab_x11_lock(d) else {
+                continue;
+            };
+            let sock_path = dir.join(format!("X{d}"));
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = match std::os::unix::net::UnixListener::bind(&sock_path) {
+                Ok(l) => l,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+            };
+            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o777));
+            if listener.set_nonblocking(true).is_err() {
+                drop(listener);
+                let _ = std::fs::remove_file(&sock_path);
+                let _ = std::fs::remove_file(&lock_path);
+                continue;
+            }
+            let abstract_fd = Self::bind_abstract_x11_socket(d).ok();
+            return Some((d, lock_path, sock_path, listener, abstract_fd));
+        }
+        None
+    }
+
+    fn accept_pending_x11_clients(
+        fs_listener: &std::os::unix::net::UnixListener,
+        abs_listener: Option<&std::os::fd::OwnedFd>,
+    ) -> Vec<std::os::unix::net::UnixStream> {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        let mut accepted = Vec::new();
+        loop {
+            match fs_listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    accepted.push(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        if let Some(abs) = abs_listener {
+            loop {
+                let cfd = unsafe {
+                    libc::accept4(
+                        abs.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                if cfd < 0 {
+                    break;
+                }
+                accepted.push(unsafe { std::os::unix::net::UnixStream::from_raw_fd(cfd) });
+            }
+        }
+        accepted
+    }
+
+    fn relay_x11_stream(client: std::os::unix::net::UnixStream, display_number: u32) {
+        use std::os::fd::AsRawFd as _;
+        let target_path = format!("/tmp/.X11-unix/X{display_number}");
+        let Ok(server) = std::os::unix::net::UnixStream::connect(&target_path) else {
+            return;
+        };
+        let _ = client.set_nonblocking(true);
+        let _ = server.set_nonblocking(true);
+        let copy_one = |src: i32, dst: i32| -> std::io::Result<usize> {
+            let mut buf = [0u8; 16384];
+            let mut cmsg_buf = [0u8; 256];
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+            msg.msg_controllen = cmsg_buf.len();
+            let n = unsafe { libc::recvmsg(src, &mut msg, 0) };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if n == 0 {
+                return Ok(0);
+            }
+            let mut sent = 0usize;
+            let total = n as usize;
+            let mut send_cmsg = msg.msg_controllen > 0;
+            while sent < total {
+                let mut siov = libc::iovec {
+                    iov_base: unsafe { buf.as_mut_ptr().add(sent) }.cast(),
+                    iov_len: total - sent,
+                };
+                let mut smsg: libc::msghdr = unsafe { std::mem::zeroed() };
+                smsg.msg_iov = &mut siov;
+                smsg.msg_iovlen = 1;
+                if send_cmsg {
+                    smsg.msg_control = msg.msg_control;
+                    smsg.msg_controllen = msg.msg_controllen;
+                }
+                let w = unsafe { libc::sendmsg(dst, &smsg, libc::MSG_NOSIGNAL) };
+                if w < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::WouldBlock {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    return Err(err);
+                }
+                sent += w as usize;
+                send_cmsg = false;
+            }
+            // Close any received SCM_RIGHTS fds in this process after forwarding.
+            if msg.msg_controllen > 0 {
+                let mut hdr = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+                while !hdr.is_null() {
+                    let h = unsafe { &*hdr };
+                    if h.cmsg_level == libc::SOL_SOCKET && h.cmsg_type == libc::SCM_RIGHTS {
+                        let data_len = h
+                            .cmsg_len
+                            .saturating_sub(unsafe { libc::CMSG_LEN(0) } as usize);
+                        let fd_count = data_len / std::mem::size_of::<libc::c_int>();
+                        let fds_ptr = unsafe { libc::CMSG_DATA(hdr) }.cast::<libc::c_int>();
+                        for i in 0..fd_count {
+                            let fd = unsafe { std::ptr::read_unaligned(fds_ptr.add(i)) };
+                            if fd >= 0 {
+                                unsafe { libc::close(fd) };
+                            }
+                        }
+                    }
+                    hdr = unsafe { libc::CMSG_NXTHDR(&msg, hdr) };
+                }
+            }
+            Ok(total)
+        };
+        let cfd = client.as_raw_fd();
+        let sfd = server.as_raw_fd();
+        let mut fds = [
+            libc::pollfd {
+                fd: cfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: sfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            fds[0].revents = 0;
+            fds[1].revents = 0;
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                match copy_one(cfd, sfd) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => break,
+                }
+            }
+            if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                match copy_one(sfd, cfd) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    fn spawn_lazy_xwayland_server(
+        state: &mut Kitwm,
+        display_number: u32,
+        fs_listener: std::os::unix::net::UnixListener,
+        abs_listener: Option<std::os::fd::OwnedFd>,
+    ) {
+        let pending = Self::accept_pending_x11_clients(&fs_listener, abs_listener.as_ref());
+        // Release our placeholder lock & sockets so smithay's XWayland::spawn
+        // can bind the exact same display number with proper XWaylandClientData.
+        drop(fs_listener);
+        drop(abs_listener);
+        if let Some(sock) = state.lazy_x11_socket.take() {
+            let _ = std::fs::remove_file(sock);
+        }
+        if let Some(lock) = state.lazy_x11_lock.take() {
+            let _ = std::fs::remove_file(lock);
+        }
+        let Some(loop_handle) = state.loop_handle.clone() else {
+            return;
+        };
+        tracing::info!(
+            display = display_number,
+            queued_clients = pending.len(),
+            "lazy XWayland activated by first X11 client"
+        );
+        let auth_path = state.xauthority.clone();
+        state.spawn_xwayland_eager(
+            &loop_handle,
+            Some(display_number),
+            auth_path,
+            pending,
+        );
+    }
+
+    fn start_lazy_xwayland(&mut self, event_loop: &mut EventLoop<'static, Self>) -> bool {
+        use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
         let requested_display = std::env::var("KIT_XWAYLAND_DISPLAY")
             .ok()
             .and_then(|value| value.parse::<u32>().ok());
+        let Some((display_number, lock_path, sock_path, fs_listener, abs_listener)) =
+            Self::acquire_lazy_x11_sockets(requested_display)
+        else {
+            tracing::warn!("lazy XWayland: no free X11 display socket; falling back to eager");
+            return false;
+        };
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let auth_path = std::path::PathBuf::from(runtime)
+                .join(format!("kit-xwayland-{}.auth", std::process::id()));
+            if write_xwayland_auth(&auth_path, display_number).is_ok() {
+                self.xauthority = Some(auth_path);
+            }
+        }
+        self.xdisplay = Some(display_number);
+        self.lazy_x11_lock = Some(lock_path);
+        self.lazy_x11_socket = Some(sock_path);
+        unsafe {
+            std::env::set_var("DISPLAY", format!(":{display_number}"));
+            if let Some(auth) = &self.xauthority {
+                std::env::set_var("XAUTHORITY", auth);
+            }
+        }
+        let fs_raw = fs_listener.as_raw_fd();
+        let abs_raw = abs_listener.as_ref().map(|f| f.as_raw_fd());
+        let listeners = std::sync::Arc::new(std::sync::Mutex::new(Some((fs_listener, abs_listener))));
+        let tokens = std::sync::Arc::new(std::sync::Mutex::new(
+            Vec::<smithay::reexports::calloop::RegistrationToken>::new(),
+        ));
+        let handle = event_loop.handle();
 
+        let register = |raw_fd: i32| {
+            let listeners = listeners.clone();
+            let tokens = tokens.clone();
+            let rem_handle = handle.clone();
+            let fd = unsafe { BorrowedFd::borrow_raw(raw_fd) };
+            // SAFETY: listeners Arc keeps the underlying OwnedFd/UnixListener alive until PostAction::Remove.
+            let static_fd: BorrowedFd<'static> = unsafe { std::mem::transmute(fd.as_fd()) };
+            let src = smithay::reexports::calloop::generic::Generic::new(
+                static_fd,
+                smithay::reexports::calloop::Interest::READ,
+                smithay::reexports::calloop::Mode::Level,
+            );
+            handle.insert_source(src, move |_, _, state| {
+                if let Some((fs_l, abs_l)) = listeners.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    for tok in tokens.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                        rem_handle.remove(tok);
+                    }
+                    Self::spawn_lazy_xwayland_server(state, display_number, fs_l, abs_l);
+                }
+                Ok(smithay::reexports::calloop::PostAction::Remove)
+            })
+        };
+
+        match register(fs_raw) {
+            Ok(tok) => tokens.lock().unwrap().push(tok),
+            Err(err) => {
+                tracing::warn!(?err, "lazy XWayland: failed to watch X11 socket");
+                return false;
+            }
+        }
+        if let Some(abs_fd) = abs_raw {
+            if let Ok(tok) = register(abs_fd) {
+                tokens.lock().unwrap().push(tok);
+            }
+        }
+        tracing::info!(
+            display = display_number,
+            "lazy XWayland armed (0 MiB until first X11 client connects)"
+        );
+        true
+    }
+
+    pub fn start_xwayland(&mut self, event_loop: &mut EventLoop<'static, Self>) {
+        if self.lazy_xwayland && self.start_lazy_xwayland(event_loop) {
+            return;
+        }
+        let requested_display = std::env::var("KIT_XWAYLAND_DISPLAY")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok());
         let mut auth_path: Option<std::path::PathBuf> = None;
         let mut display_arg = requested_display;
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
@@ -2660,6 +3090,20 @@ impl Kitwm {
                 }
             }
         }
+        let handle = event_loop.handle();
+        self.spawn_xwayland_eager(&handle, display_arg, auth_path, Vec::new());
+    }
+
+    fn spawn_xwayland_eager(
+        &mut self,
+        loop_handle: &smithay::reexports::calloop::LoopHandle<'static, Self>,
+        display_arg: Option<u32>,
+        mut auth_path: Option<std::path::PathBuf>,
+        pending_clients: Vec<std::os::unix::net::UnixStream>,
+    ) {
+        use std::process::Stdio;
+
+        let display_handle = self.display_handle.clone();
         let extra_args: Vec<String> = match &auth_path {
             Some(path) => vec!["-auth".to_string(), path.to_string_lossy().into_owned()],
             None => Vec::new(),
@@ -2693,58 +3137,63 @@ impl Kitwm {
         if let Some(path) = &auth_path {
             self.xauthority = Some(path.clone());
         }
-        let Some(loop_handle) = self.loop_handle.clone() else {
-            tracing::warn!("XWayland has no event-loop handle");
-            return;
-        };
         let xwayland_display = display_handle.clone();
-        let ret = event_loop
-            .handle()
-            .insert_source(xwayland, move |event, _, state| match event {
-                smithay::xwayland::XWaylandEvent::Ready {
+        let wm_loop = loop_handle.clone();
+        let pending_slot = std::sync::Mutex::new(pending_clients);
+        let ret = loop_handle.insert_source(xwayland, move |event, _, state| match event {
+            smithay::xwayland::XWaylandEvent::Ready {
+                x11_socket,
+                display_number,
+            } => {
+                match smithay::xwayland::X11Wm::start_wm(
+                    wm_loop.clone(),
+                    &xwayland_display,
                     x11_socket,
-                    display_number,
-                } => {
-                    match smithay::xwayland::X11Wm::start_wm(
-                        loop_handle.clone(),
-                        &xwayland_display,
-                        x11_socket,
-                        client.clone(),
-                    ) {
-                        Ok(wm) => {
-                            state.xwm = Some(wm);
-                            state.xdisplay = Some(display_number);
+                    client.clone(),
+                ) {
+                    Ok(wm) => {
+                        state.xwm = Some(wm);
+                        state.xdisplay = Some(display_number);
 
-                            unsafe {
-                                std::env::set_var("DISPLAY", format!(":{display_number}"));
-                                if let Some(auth) = &state.xauthority {
-                                    std::env::set_var("XAUTHORITY", auth);
-                                }
+                        unsafe {
+                            std::env::set_var("DISPLAY", format!(":{display_number}"));
+                            if let Some(auth) = &state.xauthority {
+                                std::env::set_var("XAUTHORITY", auth);
                             }
-
-                            if let Some(home) = std::env::var_os("HOME") {
-                                let xresources =
-                                    std::path::PathBuf::from(home).join(".Xresources");
-                                if xresources.is_file() {
-                                    let mut cmd = std::process::Command::new("sh");
-                                    cmd.arg("-c").arg(
-                                        "command -v xrdb >/dev/null 2>&1 && exec xrdb -merge \"$HOME/.Xresources\"",
-                                    );
-                                    Self::kit_spawn_env(&mut cmd, state.settings.titlebar.enabled);
-                                    if let Err(err) = cmd.spawn() {
-                                        tracing::warn!(?err, "xrdb merge failed to spawn");
-                                    }
-                                }
-                            }
-                            tracing::info!(display = display_number, "XWayland ready");
                         }
-                        Err(err) => tracing::error!(?err, "failed to start the X11 window manager"),
+
+                        if let Ok(mut queued) = pending_slot.lock() {
+                            for stream in queued.drain(..) {
+                                let _ = std::thread::Builder::new()
+                                    .name("kit-x11-relay".into())
+                                    .spawn(move || {
+                                        Self::relay_x11_stream(stream, display_number);
+                                    });
+                            }
+                        }
+
+                        if let Some(home) = std::env::var_os("HOME") {
+                            let xresources = std::path::PathBuf::from(home).join(".Xresources");
+                            if xresources.is_file() {
+                                let mut cmd = std::process::Command::new("sh");
+                                cmd.arg("-c").arg(
+                                    "command -v xrdb >/dev/null 2>&1 && exec xrdb -merge \"$HOME/.Xresources\"",
+                                );
+                                Self::kit_spawn_env(&mut cmd, state.settings.titlebar.enabled);
+                                if let Err(err) = cmd.spawn() {
+                                    tracing::warn!(?err, "xrdb merge failed to spawn");
+                                }
+                            }
+                        }
+                        tracing::info!(display = display_number, "XWayland ready");
                     }
+                    Err(err) => tracing::error!(?err, "failed to start the X11 window manager"),
                 }
-                smithay::xwayland::XWaylandEvent::Error => {
-                    tracing::warn!("XWayland crashed during startup");
-                }
-            });
+            }
+            smithay::xwayland::XWaylandEvent::Error => {
+                tracing::warn!("XWayland crashed during startup");
+            }
+        });
         if let Err(err) = ret {
             tracing::warn!(?err, "failed to insert the XWayland event source");
         }
@@ -6816,6 +7265,7 @@ impl Kitwm {
 
     fn kit_spawn_env(cmd: &mut std::process::Command, _titlebars_on: bool) {
         reset_child_signal_mask(cmd);
+        strip_auto_vk_driver_files(cmd);
 
         cmd.env("MOZ_GTK_TITLEBAR_DECORATION", "server");
         let Some(lib_path) = Self::resolve_gtk_nocsd_lib() else {
@@ -9074,6 +9524,15 @@ pub(crate) fn window_title(window: &Window) -> (String, String) {
             })
             .unwrap_or_default()
     })
+}
+
+pub static AUTO_VK_DRIVER_FILES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn strip_auto_vk_driver_files(cmd: &mut std::process::Command) {
+    if AUTO_VK_DRIVER_FILES.load(std::sync::atomic::Ordering::Acquire) {
+        cmd.env_remove("VK_DRIVER_FILES");
+    }
 }
 
 #[derive(Default)]

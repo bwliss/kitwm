@@ -52,6 +52,7 @@ fn init_vulkan(
     let (window, native) = NativeWindowLoop::create("kit", width, height)?;
     let size: Size<i32, Physical> = window.surface_size();
     let mut vulkan = VulkanNested::new(&window, size, &event_loop.handle())?;
+    state.shared_vk_ctx = vulkan.vulkan_context().cloned();
     state.genie_enabled = true;
     state.maximize_capture_available = true;
     state.fade_capture_available = true;

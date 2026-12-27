@@ -229,6 +229,130 @@ fn make_output(state: &mut Kitwm, mode: Mode) -> Output {
     output
 }
 
+pub(crate) struct EmbeddedShell {
+    request_exit: extern "C" fn(),
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl EmbeddedShell {
+    fn is_bwliss_shell_cmd(command: &str) -> bool {
+        let mut parts = command.split_whitespace();
+        for tok in &mut parts {
+            if tok.contains('=') && !tok.starts_with('/') {
+                continue;
+            }
+            let base = std::path::Path::new(tok)
+                .file_name()
+                .and_then(|s| s.to_str());
+            return base == Some("bwliss-shell") && parts.next().is_none();
+        }
+        false
+    }
+
+    fn find_lib() -> Option<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        if let Some(explicit) = std::env::var_os("BWLISS_SHELL_LIBRARY") {
+            candidates.push(std::path::PathBuf::from(explicit));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            candidates.push(
+                std::path::PathBuf::from(home).join(".local/lib/bwliss/libbwliss_shell.so"),
+            );
+        }
+        candidates.push(std::path::PathBuf::from(
+            "/usr/local/lib/bwliss/libbwliss_shell.so",
+        ));
+        candidates.push(std::path::PathBuf::from(
+            "/usr/lib/bwliss/libbwliss_shell.so",
+        ));
+        candidates.push(std::path::PathBuf::from(
+            "/usr/lib64/bwliss/libbwliss_shell.so",
+        ));
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    pub(crate) fn try_spawn(
+        command: &str,
+        ctx: &std::sync::Arc<glint::vulkan::VulkanContext>,
+    ) -> Option<Self> {
+        if !Self::is_bwliss_shell_cmd(command) {
+            return None;
+        }
+        let (vk_instance, vk_physical_device, vk_device, vk_queue) = ctx.shared_raw_handles()?;
+        let lib_path = Self::find_lib()?;
+        let c_path = std::ffi::CString::new(lib_path.to_str()?).ok()?;
+        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            let err = unsafe { libc::dlerror() };
+            let msg = if err.is_null() {
+                "unknown dlopen error".to_string()
+            } else {
+                unsafe { std::ffi::CStr::from_ptr(err) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            tracing::warn!(path = %lib_path.display(), error = %msg, "failed to load libbwliss_shell.so; falling back to subprocess");
+            return None;
+        }
+        let run_sym = unsafe { libc::dlsym(handle, c"bwliss_shell_run_embedded".as_ptr()) };
+        let exit_sym = unsafe { libc::dlsym(handle, c"bwliss_shell_request_exit".as_ptr()) };
+        if run_sym.is_null() || exit_sym.is_null() {
+            tracing::warn!(path = %lib_path.display(), "libbwliss_shell.so missing embedded entrypoints");
+            return None;
+        }
+        type RunFn = extern "C" fn(*const glint::shared_vk::SharedVulkanDesc, bool) -> i32;
+        let run_fn: RunFn = unsafe { std::mem::transmute(run_sym) };
+        let request_exit: extern "C" fn() = unsafe { std::mem::transmute(exit_sym) };
+
+        let ctx_clone = std::sync::Arc::clone(ctx);
+        let thread = std::thread::Builder::new()
+            .name("bwliss-shell".into())
+            .spawn(move || {
+                let inst_exts: Vec<*const core::ffi::c_char> = ctx_clone
+                    .enabled_instance_extensions
+                    .iter()
+                    .map(|e| e.as_ptr())
+                    .collect();
+                let dev_exts: Vec<*const core::ffi::c_char> = ctx_clone
+                    .enabled_device_extensions
+                    .iter()
+                    .map(|e| e.as_ptr())
+                    .collect();
+                let desc = glint::shared_vk::SharedVulkanDesc {
+                    abi: glint::shared_vk::SHARED_VK_ABI,
+                    vk_instance,
+                    vk_physical_device,
+                    vk_device,
+                    vk_queue,
+                    queue_family_index: ctx_clone.graphics_queue_family,
+                    queue_index: 1,
+                    api_version: ctx_clone.api_version,
+                    instance_exts: inst_exts.as_ptr(),
+                    instance_ext_count: inst_exts.len(),
+                    device_exts: dev_exts.as_ptr(),
+                    device_ext_count: dev_exts.len(),
+                };
+                tracing::info!(
+                    family = desc.queue_family_index,
+                    queue = desc.queue_index,
+                    "running embedded bwliss-shell on shared VkDevice"
+                );
+                let code = run_fn(&desc, false);
+                tracing::info!(code, "embedded bwliss-shell exited");
+            })
+            .ok()?;
+        Some(Self {
+            request_exit,
+            thread,
+        })
+    }
+
+    pub(crate) fn stop_and_join(self) {
+        (self.request_exit)();
+        let _ = self.thread.join();
+    }
+}
+
 pub fn run_drm(
     event_loop: &mut EventLoop<'static, Kitwm>,
     state: &mut Kitwm,
@@ -711,6 +835,11 @@ fn inner(
     } else {
         preferred_render_node()
     };
+    let node_path = render_node.as_ref().and_then(|node| node.dev_path());
+    if glint::shared_vk::prefer_active_vulkan_icd(node_path.as_deref()) {
+        crate::state::AUTO_VK_DRIVER_FILES
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     let mut renderer = init_vulkan(render_node.as_ref())
         .or_else(|err| {
             tracing::warn!(?err, "preferred render node failed; falling back to Vulkan default device");
@@ -990,8 +1119,21 @@ fn inner(
     let _ = renderer.poll_shader_preparation();
     state.ensure_dmabuf_global(&mut renderer);
     state.start_xwayland(event_loop);
-    if let Some(command) = command {
-        crate::spawn(command);
+    let mut embedded_shell = if state.embedded_shell {
+        command.as_deref().and_then(|cmd| {
+            renderer
+                .vulkan()
+                .ctx
+                .as_ref()
+                .and_then(|ctx| EmbeddedShell::try_spawn(cmd, ctx))
+        })
+    } else {
+        None
+    };
+    if embedded_shell.is_none() {
+        if let Some(command) = command {
+            crate::spawn(command);
+        }
     }
     loop {
         state.poll_shm_commands();
@@ -1031,10 +1173,7 @@ fn inner(
             libinput_handle.suspend();
             libinput_devices.clear();
             state.stop_python_config();
-            state.xwm = None;
-            if let Some(auth) = state.xauthority.take() {
-                let _ = std::fs::remove_file(auth);
-            }
+            state.cleanup_xwayland();
             state.backdrop_cache.clear();
             state.layer_blur_cache.clear();
             if active_at_exit {
@@ -1064,6 +1203,9 @@ fn inner(
                 let _ = std::fs::remove_file(sock);
             }
 
+            if let Some(shell) = embedded_shell.take() {
+                shell.stop_and_join();
+            }
             drop(clean_scene);
             drop(target);
             drop(renderer);
