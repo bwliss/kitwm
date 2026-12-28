@@ -211,6 +211,12 @@ pub struct ClientEntry {
     /// describing itself, so whether it floats can change.
     pub placed: bool,
 
+    /// The size the client last drew at, when it changed to that, and how often
+    /// it was told to go back to its cell. See `Kitwm::hold_layout_size`.
+    pub drawn_size: Size<i32, Logical>,
+    pub drawn_size_at: Option<std::time::Instant>,
+    pub size_reminders: u8,
+
     /// Hidden by the client, which took its buffer away but kept the window.
     pub unmapped: bool,
 }

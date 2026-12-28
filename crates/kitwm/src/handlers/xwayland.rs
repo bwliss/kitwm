@@ -35,8 +35,20 @@ impl XwmHandler for Kitwm {
                 && geo.size.h <= 64
         };
         if surface.opacity() == Some(0) || unnamed_tiny {
+            // Overlays map an invisible window to learn which screen is in use,
+            // and read the answer from where it is placed.
+            let mut geometry = surface.last_configure();
+            if let Some(output) = self
+                .space
+                .outputs()
+                .next()
+                .and_then(|output| self.space.output_geometry(output))
+            {
+                geometry.loc.x = output.loc.x + (output.size.w - geometry.size.w) / 2;
+                geometry.loc.y = output.loc.y + (output.size.h - geometry.size.h) / 2;
+            }
             let _ = surface.set_mapped(true);
-            let _ = surface.configure(Some(surface.last_configure()));
+            let _ = surface.configure(Some(geometry));
             return;
         }
         let _ = surface.set_mapped(true);

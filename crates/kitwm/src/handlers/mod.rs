@@ -104,12 +104,9 @@ impl PointerConstraintsHandler for Kitwm {
         if let Some((hint_surface, hint)) = self.cursor_position_hint.take()
             && &hint_surface == surface
             && let Some(window) = self.window_for_surface(surface)
-            && let Some(frame) = self.window_frame(&window)
+            && let Some(position) = self.surface_point_on_screen(&window, hint)
         {
-            self.pointer_location = Point::from((
-                f64::from(frame.content.loc.x) + hint.x,
-                f64::from(frame.content.loc.y) + hint.y,
-            ));
+            self.pointer_location = position;
             self.mark_dirty();
         }
         if was_locked {
@@ -370,8 +367,9 @@ impl DmabufHandler for Kitwm {
         dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
         notifier: ImportNotifier,
     ) {
-
         self.pending_dmabuf_imports.push((dmabuf, notifier));
+        // Imports run with the next frame, and the client waits for the answer.
+        self.mark_dirty();
     }
 }
 

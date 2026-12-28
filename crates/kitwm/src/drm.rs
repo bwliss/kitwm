@@ -1226,6 +1226,7 @@ fn inner(
 
     let _ = renderer.poll_shader_preparation();
     state.ensure_dmabuf_global(&mut renderer);
+    state.owns_session = true;
     state.start_xwayland(event_loop);
     let mut embedded_shell = if state.embedded_shell {
         command.as_deref().and_then(|cmd| {
@@ -1281,6 +1282,8 @@ fn inner(
         event_loop
             .dispatch(Some(dispatch_timeout), state)
             .context("dispatching compositor events")?;
+        // Drawing can wait on the GPU, so input has to reach clients before it.
+        let _ = state.display_handle.flush_clients();
 
         if state.quit_requested {
             tracing::info!("quit requested; exiting cleanly");

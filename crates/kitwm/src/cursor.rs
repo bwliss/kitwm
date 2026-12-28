@@ -10,8 +10,9 @@ use smithay::{
             element::{Element, Kind, surface::WaylandSurfaceRenderElement},
         },
     },
-    input::pointer::{CursorIcon, CursorImageStatus},
-    utils::{Physical, Point, Rectangle, Scale, Size, Transform},
+    input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform},
 };
 
 use crate::Kitwm;
@@ -231,6 +232,38 @@ fn theme_image(
     Some((image, name))
 }
 
+/// The point of a client's cursor image that marks the pointer position.
+fn client_hotspot(surface: &WlSurface) -> Point<i32, Logical> {
+    smithay::wayland::compositor::with_states(surface, |states| {
+        states
+            .data_map
+            .get::<CursorImageSurfaceData>()
+            .and_then(|data| data.lock().ok().map(|attributes| attributes.hotspot))
+            .unwrap_or_default()
+    })
+}
+
+/// Attaching a cursor image with an offset moves its hotspot the other way.
+pub fn follow_cursor_offset(state: &Kitwm, surface: &WlSurface) {
+    if !matches!(&state.cursor_status, CursorImageStatus::Surface(cursor) if cursor == surface) {
+        return;
+    }
+    smithay::wayland::compositor::with_states(surface, |states| {
+        let delta = states
+            .cached_state
+            .get::<smithay::wayland::compositor::SurfaceAttributes>()
+            .current()
+            .buffer_delta
+            .take();
+        if let Some(delta) = delta
+            && let Some(data) = states.data_map.get::<CursorImageSurfaceData>()
+            && let Ok(mut attributes) = data.lock()
+        {
+            attributes.hotspot -= delta;
+        }
+    });
+}
+
 pub fn draw_cursor(
     renderer: &mut NativeRenderer,
     target: &mut VulkanTexture,
@@ -254,7 +287,7 @@ pub fn draw_cursor(
                 smithay::backend::renderer::element::surface::render_elements_from_surface_tree(
                     renderer,
                     surface,
-                    location.to_physical_precise_round(scale),
+                    (location - client_hotspot(surface).to_f64()).to_physical_precise_round(scale),
                     scale,
                     1.0,
                     Kind::Cursor,

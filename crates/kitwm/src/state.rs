@@ -152,6 +152,9 @@ pub struct Kitwm {
     pub xdisplay: Option<u32>,
 
     pub xauthority: Option<std::path::PathBuf>,
+    /// True on the DRM backend, where this is the user's session rather than a
+    /// window in one, so its environment is what launched apps should get.
+    pub owns_session: bool,
 
     pub lazy_xwayland: bool,
     pub embedded_shell: bool,
@@ -772,6 +775,7 @@ impl Kitwm {
             loop_handle: Some(event_loop.handle()),
             xdisplay: None,
             xauthority: None,
+            owns_session: false,
             lazy_xwayland: true,
             embedded_shell: true,
             lazy_x11_lock: None,
@@ -2993,6 +2997,35 @@ impl Kitwm {
         );
     }
 
+    /// Give apps started by systemd or D-Bus the X11 display and its key.
+    /// XWayland refuses clients without the key, so `DISPLAY` alone is not
+    /// enough for them (GPU Screen Recorder's UI is one that needs X11).
+    fn publish_x11_env(&self) {
+        if !self.owns_session {
+            return;
+        }
+        let mut cmd = std::process::Command::new("dbus-update-activation-environment");
+        cmd.args(["--systemd", "DISPLAY"]);
+        if self.xauthority.is_some() {
+            cmd.arg("XAUTHORITY");
+        }
+        let spawned = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                let _ = std::thread::Builder::new()
+                    .name("kit-x11-env".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+            }
+            Err(err) => tracing::warn!(?err, "could not publish the X11 environment"),
+        }
+    }
+
     fn start_lazy_xwayland_with_handle(
         &mut self,
         handle: smithay::reexports::calloop::LoopHandle<'static, Self>,
@@ -3021,6 +3054,7 @@ impl Kitwm {
                 std::env::set_var("XAUTHORITY", auth);
             }
         }
+        self.publish_x11_env();
         let fs_raw = fs_listener.as_raw_fd();
         let abs_raw = abs_listener.as_ref().map(|f| f.as_raw_fd());
         let listeners = std::sync::Arc::new(std::sync::Mutex::new(Some((fs_listener, abs_listener))));
@@ -3196,6 +3230,7 @@ impl Kitwm {
                                 std::env::set_var("XAUTHORITY", auth);
                             }
                         }
+                        state.publish_x11_env();
 
                         if let Ok(mut queued) = pending_slot.lock() {
                             for stream in queued.drain(..) {
@@ -4219,7 +4254,18 @@ impl Kitwm {
             && rule
                 .as_ref()
                 .and_then(|rule| rule.fullscreen)
-                .unwrap_or(false);
+                // X11 windows can ask for this before they are mapped.
+                .unwrap_or_else(|| {
+                    window
+                        .x11_surface()
+                        .is_some_and(|surface| surface.is_fullscreen())
+                });
+        // An overlay draws its own controls where the titlebar would slide in.
+        let titlebar_visible = titlebar_visible
+            && !(fullscreen
+                && window
+                    .x11_surface()
+                    .is_some_and(|surface| surface.is_decorated()));
         if let Some(workspace) = rule.as_ref().and_then(|rule| rule.workspace) {
             if workspace > 0 && workspace <= view.tag_count {
                 tags = 1 << (workspace - 1);
@@ -4339,6 +4385,9 @@ impl Kitwm {
             backdrop_below_epoch: 0,
             size_limits: window_size_limits(&window),
             placed: false,
+            drawn_size: Size::default(),
+            drawn_size_at: None,
+            size_reminders: 0,
             unmapped: false,
         });
 
@@ -4487,7 +4536,10 @@ impl Kitwm {
                         && is_fixed_size(limits.0, limits.1))
                     .then_some(limits.1);
                     if let Some(toplevel) = window.toplevel().filter(|_| !client.fullscreen) {
-                        toplevel.with_pending_state(|state| state.size = None);
+                        toplevel.with_pending_state(|state| {
+                            state.size = None;
+                            set_tiled_state(state, false);
+                        });
                     }
                 }
                 relayout = true;
@@ -4516,6 +4568,100 @@ impl Kitwm {
                 self.focus_window_inner(next, false);
             }
         }
+    }
+
+    /// Where a point on a window's surface is on screen.
+    #[must_use]
+    pub fn surface_point_on_screen(
+        &self,
+        window: &Window,
+        point: Point<f64, Logical>,
+    ) -> Option<Point<f64, Logical>> {
+        self.views.iter().find_map(|view| {
+            let client = view.clients.iter().find(|client| &client.window == window)?;
+            Some(crate::window_frame::surface_point_on_screen(
+                client.frame.as_ref()?.content,
+                toplevel_geometry(window),
+                client.resize_active,
+                view.output.current_scale().fractional_scale(),
+                point,
+            ))
+        })
+    }
+
+    /// Keeps a window's content at its frame when the client changes how wide its
+    /// shadow is. It only tells us with its first buffer, after it was placed.
+    pub fn follow_window_inset(&mut self, window: &Window) {
+        let Some(content) = self
+            .client_for(window)
+            .filter(|client| !client.resize_active && client.maximize_anim.is_none())
+            .and_then(|client| client.frame.as_ref())
+            .map(|frame| frame.content.loc)
+        else {
+            return;
+        };
+        let origin = content - window_inset(window);
+        if self.space.element_location(window).is_some_and(|at| at != origin) {
+            self.space.relocate_element(window, origin);
+        }
+    }
+
+    /// Reminds a client of its size when it resized itself inside the layout. It
+    /// would otherwise stay stretched over its cell. A client that keeps going
+    /// back to its own size is left alone after a few tries.
+    pub fn hold_layout_size(&mut self, window: &Window) {
+        const MAX_REMINDERS: u8 = 8;
+        const FORGIVE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let Some(toplevel) = window.toplevel() else {
+            return;
+        };
+        if !crate::scene::window_has_buffer(window) || window_uses_buffer_content_size(window) {
+            return;
+        }
+        let drawn = toplevel_geometry(window).size;
+        let Some(client) = self
+            .views
+            .iter_mut()
+            .flat_map(|view| view.clients.iter_mut())
+            .find(|client| &client.window == window)
+        else {
+            return;
+        };
+        if !layout_decides_size(client) || client.resize_active {
+            return;
+        }
+        // Only once it has answered the latest size, or this is just an old frame.
+        let wanted = toplevel.with_pending_state(|state| state.size);
+        let answered = toplevel.with_committed_state(|state| state.and_then(|state| state.size));
+        let Some(wanted) = wanted.filter(|_| wanted == answered) else {
+            return;
+        };
+        if client.drawn_size == drawn {
+            return;
+        }
+        client.drawn_size = drawn;
+        let now = std::time::Instant::now();
+        if client
+            .drawn_size_at
+            .replace(now)
+            .is_none_or(|at| now.duration_since(at) > FORGIVE_AFTER)
+        {
+            client.size_reminders = 0;
+        }
+        if sizes_near(drawn, wanted, GEOMETRY_ROUNDING_TOLERANCE)
+            || client.size_reminders >= MAX_REMINDERS
+        {
+            return;
+        }
+        client.size_reminders += 1;
+        // SDL ignores a size it was already given, so go through another one.
+        toplevel.with_pending_state(|state| {
+            state.size = Some(Size::from((wanted.w, (wanted.h - 1).max(1))));
+        });
+        toplevel.send_configure();
+        toplevel.with_pending_state(|state| state.size = Some(wanted));
+        toplevel.send_configure();
     }
 
     /// Takes a window out of the layout for a drag that started at `pointer`.
@@ -4591,7 +4737,7 @@ impl Kitwm {
                     || self.space.element_location(&window).unwrap_or_default(),
                     |frame| frame.content.loc,
                 );
-                configure_window(&window, clamped, false, x11_loc);
+                configure_window(&window, clamped, false, false, x11_loc);
                 size = clamped;
                 for view in &mut self.views {
                     for client in &mut view.clients {
@@ -5702,7 +5848,16 @@ impl Kitwm {
                 self.space.relocate_element(&target.window, origin);
             }
             if let Some(size) = target.size {
-                configure_window(&target.window, size, target.fullscreen, target.location);
+                let tiled = self
+                    .client_for(&target.window)
+                    .is_some_and(layout_decides_size);
+                configure_window(
+                    &target.window,
+                    size,
+                    target.fullscreen,
+                    tiled,
+                    target.location,
+                );
                 self.record_configured_geometry(&target.window, size);
             }
         }
@@ -5995,7 +6150,8 @@ impl Kitwm {
         }
         self.space
             .relocate_element(window, content.loc - window_inset(window));
-        configure_window(window, content.size, false, content.loc);
+        let tiled = self.client_for(window).is_some_and(layout_decides_size);
+        configure_window(window, content.size, false, tiled, content.loc);
         self.record_configured_geometry(window, content.size);
         if previous != Some(content) {
             if previous.is_none_or(|previous| previous.loc != content.loc) {
@@ -6201,7 +6357,7 @@ impl Kitwm {
                     || self.space.element_location(window).unwrap_or_default(),
                     |frame| frame.content.loc,
                 );
-                configure_window(window, clamped, false, x11_loc);
+                configure_window(window, clamped, false, false, x11_loc);
                 for view in &mut self.views {
                     for client in &mut view.clients {
                         if &client.window == window {
@@ -6370,7 +6526,8 @@ impl Kitwm {
             let size = self
                 .window_frame(window)
                 .map_or_else(|| toplevel_geometry(&window).size, |frame| frame.content.size);
-            configure_window(window, size, false, content);
+            let tiled = self.client_for(window).is_some_and(layout_decides_size);
+            configure_window(window, size, false, tiled, content);
         }
         self.emit_window_event("move", window);
     }
@@ -9539,10 +9696,38 @@ pub fn clamp_window_size(window: &Window, size: Size<i32, Logical>) -> Size<i32,
     Size::from((width.max(1), height.max(1)))
 }
 
+/// Whether a window gets its size from the layout rather than choosing it.
+fn layout_decides_size(client: &crate::view::ClientEntry) -> bool {
+    (!client.floating || client.maximized) && !client.fullscreen
+}
+
+/// Tells a client its edges are held in place. Without this, toolkits treat the
+/// window as floating: they draw shadows and go back to their remembered size.
+fn set_tiled_state(
+    state: &mut smithay::wayland::shell::xdg::ToplevelState,
+    tiled: bool,
+) -> bool {
+    let mut changed = false;
+    for edge in [
+        xdg_toplevel::State::TiledLeft,
+        xdg_toplevel::State::TiledRight,
+        xdg_toplevel::State::TiledTop,
+        xdg_toplevel::State::TiledBottom,
+    ] {
+        changed |= if tiled {
+            state.states.set(edge)
+        } else {
+            state.states.unset(edge)
+        };
+    }
+    changed
+}
+
 pub(crate) fn configure_window(
     window: &Window,
     size: Size<i32, Logical>,
     fullscreen: bool,
+    tiled: bool,
     location: Point<i32, Logical>,
 ) {
     if let Some(x11) = window.x11_surface() {
@@ -9579,7 +9764,7 @@ pub(crate) fn configure_window(
             state.states.unset(xdg_toplevel::State::Fullscreen);
             changed = true;
         }
-        changed
+        changed | set_tiled_state(state, tiled)
     });
     // The first configure answers the client's first commit, which also says
     // whether the window is a dialog.

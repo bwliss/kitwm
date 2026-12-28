@@ -207,14 +207,14 @@ pub(crate) fn buffer_matches_target(
         && buffer.h - target.h <= tolerance
 }
 
-#[must_use]
-pub fn stretched_pointer_position(
+/// Buffer pixels per drawn pixel on each axis, when a window is drawn stretched
+/// because its buffer isn't the size of its frame.
+fn stretch_ratio(
     content: LogicalRect,
     geometry: LogicalRect,
     resizing: bool,
     scale: f64,
-    pointer: Point<f64, Logical>,
-) -> Option<Point<f64, Logical>> {
+) -> Option<(f64, f64)> {
     if resizing
         || content.size.w <= 0
         || content.size.h <= 0
@@ -232,12 +232,44 @@ pub fn stretched_pointer_position(
     if buffer_matches_target(buffer_geo, content_phys.size, scale) {
         return None;
     }
-    let rx = f64::from(geometry.size.w) / f64::from(content.size.w);
-    let ry = f64::from(geometry.size.h) / f64::from(content.size.h);
+    Some((
+        f64::from(geometry.size.w) / f64::from(content.size.w),
+        f64::from(geometry.size.h) / f64::from(content.size.h),
+    ))
+}
+
+#[must_use]
+pub fn stretched_pointer_position(
+    content: LogicalRect,
+    geometry: LogicalRect,
+    resizing: bool,
+    scale: f64,
+    pointer: Point<f64, Logical>,
+) -> Option<Point<f64, Logical>> {
+    let (rx, ry) = stretch_ratio(content, geometry, resizing, scale)?;
     Some(Point::from((
         (pointer.x - f64::from(content.loc.x)) * rx,
         (pointer.y - f64::from(content.loc.y)) * ry,
     )))
+}
+
+/// Where a point on the client's surface is on screen. The reverse of
+/// [`stretched_pointer_position`], also for windows that aren't stretched.
+#[must_use]
+pub fn surface_point_on_screen(
+    content: LogicalRect,
+    geometry: LogicalRect,
+    resizing: bool,
+    scale: f64,
+    point: Point<f64, Logical>,
+) -> Point<f64, Logical> {
+    match stretch_ratio(content, geometry, resizing, scale) {
+        Some((rx, ry)) => Point::from((
+            f64::from(content.loc.x) + point.x / rx,
+            f64::from(content.loc.y) + point.y / ry,
+        )),
+        None => (content.loc - geometry.loc).to_f64() + point,
+    }
 }
 
 #[must_use]
@@ -749,6 +781,31 @@ mod tests {
         assert!(buffer_matches_target(Size::from((1546, 699)), target, 0.0));
         assert!(buffer_matches_target(Size::from((152, 151)), Size::from((150, 150)), 1.5));
         assert!(!buffer_matches_target(Size::from((153, 150)), Size::from((150, 150)), 1.5));
+    }
+
+    #[test]
+    fn surface_points_round_trip_through_the_screen() {
+        let content = Rectangle::new((5, 73).into(), (2550, 1362).into());
+        let point = Point::from((1275.0, 678.0));
+
+        // A buffer 6px short of its frame: the middle has to stay the middle.
+        let short = Rectangle::new((0, 0).into(), (2550, 1356).into());
+        let on_screen = surface_point_on_screen(content, short, false, 1.0, point);
+        assert!((on_screen.x - 1280.0).abs() < 1e-6 && (on_screen.y - 754.0).abs() < 1e-6);
+        let back = stretched_pointer_position(content, short, false, 1.0, on_screen).unwrap();
+        assert!((back.x - point.x).abs() < 1e-6 && (back.y - point.y).abs() < 1e-6);
+
+        // Same size: only moved. With a client shadow the surface starts outside the frame.
+        let exact = Rectangle::new((0, 0).into(), content.size);
+        assert_eq!(
+            surface_point_on_screen(content, exact, false, 1.0, point),
+            Point::from((1280.0, 751.0))
+        );
+        let shadowed = Rectangle::new((22, 20).into(), content.size);
+        assert_eq!(
+            surface_point_on_screen(content, shadowed, false, 1.0, point),
+            Point::from((1258.0, 731.0))
+        );
     }
 
     #[test]

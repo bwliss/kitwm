@@ -41,12 +41,24 @@ Forgejo `buwryy/kitwm` is canonical; GitHub is a mirror only.
   when they fit; otherwise the content is scaled. Dialogs and fixed-size
   windows float (`window_wants_float`), a rule's `floating` overrides that.
   A tiled window only floats after a drag passes the threshold.
+- Windows sized by the layout get the xdg tiled states, and are reminded of
+  their size if they resize themselves (`hold_layout_size`). Client surface
+  coordinates go through `surface_point_on_screen`: a window may be drawn
+  stretched or have a shadow inset, so never just add them to the frame.
 - Refresh rate changes come in through wlr-output-management
   (`handlers/output_management.rs`) and are applied in the DRM loop. The
   output is named after its connector. Confirming, undoing and saving a rate
   is the shell's job.
 - Binding lookup is last-wins. Backdrop patch captures are sequential
   per entry (band-unified capture erases same-band surfaces).
+- XWayland needs its key: the DRM session publishes `DISPLAY` and `XAUTHORITY`
+  to systemd/D-Bus (`publish_x11_env`), since the shell launches apps through
+  systemd and passes only `DISPLAY` itself. Nested instances must not publish.
+- Input is flushed to clients right after dispatch, never only at the end of a
+  frame: drawing can block on the GPU. Client cursor images are drawn at their
+  hotspot (Roblox's shift lock icon is one).
+- X11 windows may ask for fullscreen before they map (GPU Screen Recorder's
+  overlay), and invisible probe windows are answered with the output's centre.
 - VT switching goes libseat -> logind SwitchTo -> VT_ACTIVATE, all logged.
 
 ## Reference material

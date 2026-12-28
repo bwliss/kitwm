@@ -97,6 +97,7 @@ fn init_vulkan(
             }
             NativeWindowEvent::Input(event) => {
                 state.process_input_event(event);
+                let _ = state.display_handle.flush_clients();
                 if state.frame_needed() {
                     window.request_redraw();
                 }

@@ -40,6 +40,7 @@ impl CompositorHandler for Kitwm {
             self.note_backdrop_commit(surface);
         }
         on_commit_buffer_handler::<Self>(surface);
+        crate::cursor::follow_cursor_offset(self, surface);
         let toplevel = self.managed_window_for_surface(surface);
         if let Some(window) = &toplevel {
             self.update_window_constraints(window);
@@ -60,6 +61,8 @@ impl CompositorHandler for Kitwm {
                 .cloned();
             if let Some(window) = found {
                 window.on_commit();
+                self.follow_window_inset(&window);
+                self.hold_layout_size(&window);
                 self.note_window_title(&window);
             }
             self.update_floating_geometry(&root);
