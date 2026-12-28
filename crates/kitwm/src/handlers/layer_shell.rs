@@ -100,6 +100,15 @@ impl WlrLayerShellHandler for Kitwm {
         if self.layer_keyboard_interactivity(&surface) == Some(KeyboardInteractivity::Exclusive)
             && let Some(keyboard) = self.seat.get_keyboard()
         {
+            // An X11 app's keyboard grab would send every key back to that app.
+            let x11_grab = keyboard
+                .with_grab(|_, grab| {
+                    grab.is::<smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrab<Self>>()
+                })
+                .unwrap_or(false);
+            if x11_grab {
+                keyboard.unset_grab(self);
+            }
             let serial = smithay::utils::SERIAL_COUNTER.next_serial();
             keyboard.set_focus(self, Some(surface), serial);
         }

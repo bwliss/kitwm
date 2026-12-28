@@ -408,6 +408,31 @@ impl Kitwm {
         active.then_some((surface, Point::from((0.0, 0.0))))
     }
 
+    fn binding_for(
+        &self,
+        modifiers: &smithay::input::keyboard::ModifiersState,
+        handle: &KeysymHandle<'_>,
+    ) -> Option<&crate::bindings::Binding> {
+        self.keymap
+            .lookup(modifiers, handle.modified_sym(), &self.key_mode)
+            .or_else(|| {
+                let raw = handle.raw_syms().into_iter().next()?;
+                self.keymap.lookup(modifiers, raw, &self.key_mode)
+            })
+    }
+
+    /// Whether a layer that takes over the keyboard, such as the screenshot
+    /// overlay, is under the pointer. A game below it must let go of the pointer.
+    pub fn pointer_on_exclusive_layer(&self) -> bool {
+        use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
+        self.surface_under(self.pointer_location)
+            .is_some_and(|(surface, _)| {
+                self.is_layer_owned_surface(&surface)
+                    && self.layer_keyboard_interactivity(&surface)
+                        == Some(KeyboardInteractivity::Exclusive)
+            })
+    }
+
     fn sync_pointer_lock_state(&mut self) {
         if !self.pointer_locked {
             return;
@@ -439,7 +464,7 @@ impl Kitwm {
                     })
                 })
         });
-        if !active || !visible {
+        if !active || !visible || self.pointer_on_exclusive_layer() {
             if active {
                 with_pointer_constraint(&surface, &pointer, |constraint| {
                     if let Some(constraint) = constraint {
@@ -946,7 +971,9 @@ impl Kitwm {
                             modifiers.shift,
                         );
 
-                        let down_raw = handle.modified_sym().raw();
+                        // The physical key: its symbol changes when Shift is let
+                        // go first, which would leave it held down forever.
+                        let down_raw = handle.raw_code().raw();
                         let key_repeat = key_state == KeyState::Pressed
                             && !state.keys_down.insert(down_raw);
                         if key_state == KeyState::Released {
@@ -1038,6 +1065,17 @@ impl Kitwm {
                             state.caps_lock = caps;
                             state.publish_ipc();
                         }
+                        if key_state == KeyState::Pressed
+                            && !key_repeat
+                            && let Some(binding) = state
+                                .binding_for(modifiers, &handle)
+                                .filter(|binding| binding.ignores_inhibitors())
+                        {
+                            return FilterResult::Intercept(Shortcut::Binding(
+                                binding.action.clone(),
+                                binding.args.clone(),
+                            ));
+                        }
                         if state.shortcuts_inhibited() {
                             return FilterResult::Forward;
                         }
@@ -1088,15 +1126,7 @@ impl Kitwm {
                             return FilterResult::Intercept(Shortcut::KbGrab);
                         }
 
-                        let binding = state
-                            .keymap
-                            .lookup(modifiers, sym, &state.key_mode)
-                            .or_else(|| {
-                                handle.raw_syms().into_iter().next().and_then(|raw| {
-                                    state.keymap.lookup(modifiers, raw, &state.key_mode)
-                                })
-                            });
-                        if let Some(binding) = binding {
+                        if let Some(binding) = state.binding_for(modifiers, &handle) {
                             if key_repeat
                                 && !crate::keybinds_sync::is_repeatable_binding(
                                     &binding.action,

@@ -75,7 +75,8 @@ impl PointerConstraintsHandler for Kitwm {
 
         let owns_focus = self
             .window_for_surface(surface)
-            .is_some_and(|window| self.focused.as_ref() == Some(&window));
+            .is_some_and(|window| self.focused.as_ref() == Some(&window))
+            && !self.pointer_on_exclusive_layer();
         let mut locked = false;
         if self.pointer_focus_surface.as_ref() == Some(surface) || owns_focus {
             with_pointer_constraint(surface, pointer, |constraint| {

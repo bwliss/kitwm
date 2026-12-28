@@ -18,6 +18,21 @@ pub struct Binding {
     pub mode: Option<String>,
 }
 
+impl Binding {
+    /// Taking a screenshot works everywhere, even in an app that asked for all
+    /// shortcuts, such as a game or a virtual machine.
+    #[must_use]
+    pub fn ignores_inhibitors(&self) -> bool {
+        if !matches!(self.action.as_str(), "spawn" | "spawn_shell") {
+            return false;
+        }
+        let command = self.args.join(" ");
+        let mut words = command.split_whitespace();
+        words.next().and_then(|program| program.rsplit('/').next()) == Some("bwlissctl")
+            && words.next() == Some("screenshot")
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modifiers {
 
@@ -139,6 +154,22 @@ mod tests {
         assert!(modifiers.shift);
         assert!(!modifiers.alt);
         assert!(!modifiers.ctrl);
+    }
+
+    #[test]
+    fn only_screenshot_binds_ignore_inhibitors() {
+        let binding = |action: &str, args: &[&str]| Binding {
+            modifiers: Modifiers::default(),
+            key: xkb::Keysym::Print,
+            action: action.into(),
+            args: args.iter().map(ToString::to_string).collect(),
+            mode: None,
+        };
+        assert!(binding("spawn", &["bwlissctl screenshot region"]).ignores_inhibitors());
+        assert!(binding("spawn", &["/usr/bin/bwlissctl", "screenshot"]).ignores_inhibitors());
+        assert!(!binding("spawn", &["bwlissctl launcher toggle"]).ignores_inhibitors());
+        assert!(!binding("spawn", &["foot bwlissctl screenshot"]).ignores_inhibitors());
+        assert!(!binding("killclient", &[]).ignores_inhibitors());
     }
 
     #[test]
