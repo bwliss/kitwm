@@ -37,6 +37,10 @@ Forgejo `buwryy/kitwm` is canonical; GitHub is a mirror only.
 - Animations ease frame rects (goal/current model, Hyprland windowsMove
   semantics): layout changes retarget mid-flight, manual drags/resizes are
   direct (animate_manual_resizes=false in the reference config).
+- Refresh rate changes come in through wlr-output-management
+  (`handlers/output_management.rs`) and are applied in the DRM loop. The
+  output is named after its connector. Confirming, undoing and saving a rate
+  is the shell's job.
 - Binding lookup is last-wins. Backdrop patch captures are sequential
   per entry (band-unified capture erases same-band surfaces).
 - VT switching goes libseat -> logind SwitchTo -> VT_ACTIVATE, all logged.

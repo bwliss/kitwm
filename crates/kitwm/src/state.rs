@@ -562,6 +562,8 @@ pub struct Kitwm {
     pub wlr_foreign_state: crate::handlers::hyprland::WlrForeignState,
 
     pub ext_workspace_state: crate::handlers::ext_workspace::ExtWorkspaceState,
+
+    pub output_management_state: crate::handlers::output_management::OutputManagementState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -958,6 +960,7 @@ impl Kitwm {
             export_cache: Vec::new(),
             wlr_foreign_state,
             ext_workspace_state,
+            output_management_state: Default::default(),
         }
     }
 
@@ -3893,6 +3896,10 @@ impl Kitwm {
         self.config_error = None;
         self.sync_kde_decoration();
         let scale_changed = self.refresh_output_scale();
+        if let Some(output) = self.space.outputs().next() {
+            self.output_management_state
+                .set_scale(output.current_scale().fractional_scale());
+        }
         self.apply_config();
         if blur_changed || scale_changed {
             self.bump_backdrop_version();
@@ -11363,6 +11370,14 @@ impl Kitwm {
                 manager.done();
             }
         }
+    }
+}
+
+impl crate::handlers::output_management::OutputManagementHandler for Kitwm {
+    fn output_management_state(
+        &mut self,
+    ) -> &mut crate::handlers::output_management::OutputManagementState {
+        &mut self.output_management_state
     }
 }
 

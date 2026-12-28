@@ -27,13 +27,19 @@ use smithay::{
         drm::{
             Device as _,
             buffer::{Buffer as _, DrmFourcc},
-            control::{Device as ControlDevice, Event, PageFlipFlags, connector},
+            control::{
+                Device as ControlDevice, Event, Mode as DrmMode, ModeTypeFlags, PageFlipFlags,
+                connector,
+            },
         },
     },
     utils::{Buffer, Rectangle, Size, Transform},
 };
 
-use crate::Kitwm;
+use crate::{
+    Kitwm,
+    handlers::output_management::{HeadInfo, HeadMode},
+};
 
 enum Interface {
     Session(smithay::backend::session::libseat::LibSeatSession),
@@ -202,13 +208,26 @@ fn immediate_fullscreen_active(state: &Kitwm) -> bool {
     })
 }
 
-fn make_output(state: &mut Kitwm, mode: Mode) -> Output {
-    state.present_interval = std::time::Duration::from_nanos(
-        (1_000_000_000_000u64 / mode.refresh.max(1) as u64).min(100_000_000),
-    );
+fn present_interval(mode: Mode) -> Duration {
+    Duration::from_nanos((1_000_000_000_000u64 / mode.refresh.max(1) as u64).min(100_000_000))
+}
+
+/// The connector's modes in driver order, without entries that look the same to clients.
+fn selectable_modes(info: &connector::Info) -> Vec<DrmMode> {
+    let mut modes: Vec<DrmMode> = Vec::new();
+    for mode in info.modes() {
+        if !modes.iter().any(|seen| Mode::from(*seen) == Mode::from(*mode)) {
+            modes.push(*mode);
+        }
+    }
+    modes
+}
+
+fn make_output(state: &mut Kitwm, name: String, mode: Mode) -> Output {
+    state.present_interval = present_interval(mode);
     state.last_present_at = std::time::Instant::now();
     let output = Output::new(
-        "drm".to_string(),
+        name,
         PhysicalProperties {
             size: (0, 0).into(),
             subpixel: Subpixel::Unknown,
@@ -822,12 +841,14 @@ fn inner(
         }) else {
             continue;
         };
-        chosen = Some((*handle, crtc, info.modes()[0]));
+        chosen = Some((*handle, crtc, info));
         break;
     }
-    let Some((connector_handle, crtc_handle, mode)) = chosen else {
+    let Some((connector_handle, crtc_handle, connector_info)) = chosen else {
         anyhow::bail!("no connected DRM connector with a mode");
     };
+    let modes = selectable_modes(&connector_info);
+    let mut mode = modes[0];
     let (width, height) = mode.size();
     let (width, height) = (u32::from(width), u32::from(height));
     tracing::info!(
@@ -835,7 +856,9 @@ fn inner(
         ?crtc_handle,
         width,
         height,
-        refresh = mode.vrefresh(),
+        connector = %connector_info,
+        refresh_mhz = Mode::from(mode).refresh,
+        modes = modes.len(),
         "selected DRM output"
     );
 
@@ -910,13 +933,30 @@ fn inner(
         }
     };
 
-    let output = make_output(
-        state,
-        Mode {
-            size: (width as i32, height as i32).into(),
-            refresh: mode.vrefresh() as i32 * 1000,
-        },
-    );
+    let output = make_output(state, connector_info.to_string(), mode.into());
+    let physical = output.physical_properties();
+    let head = HeadInfo {
+        name: output.name(),
+        description: output.description(),
+        make: physical.make,
+        model: physical.model,
+        physical_size: connector_info
+            .size()
+            .filter(|(width, height)| *width > 0 && *height > 0)
+            .map(|(width, height)| (width as i32, height as i32)),
+        modes: modes
+            .iter()
+            .map(|mode| HeadMode {
+                mode: (*mode).into(),
+                preferred: mode.mode_type().contains(ModeTypeFlags::PREFERRED),
+            })
+            .collect(),
+        current: 0,
+        scale: output.current_scale().fractional_scale(),
+    };
+    state
+        .output_management_state
+        .advertise::<Kitwm>(&state.display_handle, head);
     let mut damage = OutputDamageTracker::from_output(&output);
 
     let mut buffers = Vec::new();
@@ -1318,7 +1358,11 @@ fn inner(
             tracing::info!("libinput suspended on session pause");
         }
         if !active_now {
-
+            // Another VT owns the display, and answering later would change it unasked.
+            while let Some(request) = state.output_management_state.take_pending() {
+                state.output_management_state.finish(request, false);
+                let _ = state.display_handle.flush_clients();
+            }
             continue;
         }
         let retry_due = input_resume_retry_at.is_some_and(|at| std::time::Instant::now() >= at);
@@ -1404,6 +1448,48 @@ fn inner(
             tracing::warn!("page flip completion timed out");
             flip_pending.set(false);
             flip_since.set(None);
+        }
+        // No flip is in flight here, so the CRTC can be reprogrammed.
+        while let Some(request) = state.output_management_state.take_pending() {
+            let wanted = modes[request.mode];
+            let fb = match &gbm_present {
+                Some(gbm) => gbm.framebuffers[current],
+                None => framebuffers[current],
+            };
+            let set_mode = |mode: DrmMode| {
+                card.set_crtc(
+                    crtc_handle,
+                    Some(fb),
+                    (0, 0),
+                    &[connector_handle],
+                    Some(mode),
+                )
+            };
+            let applied = match set_mode(wanted) {
+                Ok(()) => {
+                    mode = wanted;
+                    let current_mode = Mode::from(mode);
+                    state.present_interval = present_interval(current_mode);
+                    output.change_current_state(Some(current_mode), None, None, None);
+                    tracing::info!(refresh_mhz = current_mode.refresh, "refresh rate changed");
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        refresh_mhz = Mode::from(wanted).refresh,
+                        "mode switch refused; restoring the previous mode"
+                    );
+                    if let Err(err) = set_mode(mode) {
+                        tracing::error!(?err, "restoring the previous mode failed");
+                    }
+                    false
+                }
+            };
+            apply_hdr_metadata(&card, connector_handle, hdr_metadata);
+            state.output_management_state.finish(request, applied);
+            state.mark_dirty();
+            let _ = state.display_handle.flush_clients();
         }
         let _ = renderer.poll_shader_preparation();
         state.ensure_dmabuf_global(&mut renderer);

@@ -402,12 +402,11 @@ Medium:
    time with `Refresh::Variable(Duration::ZERO)` and empty kind
    for every window, presented or not (`drm.rs:1452`). Pacing
    clients (games) get meaningless timestamps.
-8. `drm.rs:711` — mode selection takes `modes()[0]`, not the DRM
-   preferred mode; `drm.rs:772` truncates refresh to whole Hz
-   (`vrefresh * 1000`) instead of true mHz.
-9. `drm.rs:300` — output name hardcoded to `"drm"`, position fixed
-   at (0,0), transform fixed to `Normal`, physical size (0,0).
-   Breaks any future second output and client-side output naming.
+8. `drm.rs` — the starting mode is `modes()[0]`, not the DRM preferred
+   mode. Clients can change the refresh rate through
+   wlr-output-management; other resolutions are refused.
+9. `drm.rs` — position fixed at (0,0), transform fixed to `Normal`,
+   `wl_output` physical size (0,0). Breaks any future second output.
 10. `drm.rs:928` — the loop dispatches with an 8ms timeout, which
     quantizes frame pacing by up to 8ms; at 120Hz (8.3ms period)
     input-driven frames can slip a full frame.

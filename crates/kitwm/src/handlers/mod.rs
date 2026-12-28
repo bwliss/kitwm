@@ -2,6 +2,7 @@ mod compositor;
 mod decoration;
 pub mod ext_workspace;
 pub mod hyprland;
+pub mod output_management;
 pub mod window_export;
 mod layer_shell;
 pub mod screencopy;
