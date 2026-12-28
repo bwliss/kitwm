@@ -1117,9 +1117,14 @@ impl<D: 'static> ErasedState for State<D> {
                             return Err(InvalidId);
                         }
 
-                        if self.get_client(id.clone()).unwrap().id.ptr
-                            != self.get_client(o.id.clone()).unwrap().id.ptr
-                        {
+                        // The client can already be gone while its resources are torn down.
+                        let (Ok(sender), Ok(object)) =
+                            (self.get_client(id.clone()), self.get_client(o.id.clone()))
+                        else {
+                            unsafe { free_arrays(message_desc.signature, &argument_list) };
+                            return Err(InvalidId);
+                        };
+                        if sender.id.ptr != object.id.ptr {
                             panic!("Attempting to send an event with objects from wrong client.");
                         }
                         if !same_interface(next_interface, o.id.interface) {
@@ -1143,9 +1148,14 @@ impl<D: 'static> ErasedState for State<D> {
                             return Err(InvalidId);
                         }
 
-                        if self.get_client(id.clone()).unwrap().id.ptr
-                            != self.get_client(o.id.clone()).unwrap().id.ptr
-                        {
+                        // The client can already be gone while its resources are torn down.
+                        let (Ok(sender), Ok(object)) =
+                            (self.get_client(id.clone()), self.get_client(o.id.clone()))
+                        else {
+                            unsafe { free_arrays(message_desc.signature, &argument_list) };
+                            return Err(InvalidId);
+                        };
+                        if sender.id.ptr != object.id.ptr {
                             panic!("Attempting to send an event with objects from wrong client.");
                         }
                         let child_interface = match message_desc.child_interface {
