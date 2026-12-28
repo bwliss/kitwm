@@ -203,6 +203,16 @@ pub struct ClientEntry {
     pub dim_started: Option<std::time::Instant>,
 
     pub backdrop_below_epoch: u64,
+
+    /// The size limits the current layout was made with.
+    pub size_limits: (Size<i32, Logical>, Size<i32, Logical>),
+
+    /// Set once the first buffer has arrived. Until then the client is still
+    /// describing itself, so whether it floats can change.
+    pub placed: bool,
+
+    /// Hidden by the client, which took its buffer away but kept the window.
+    pub unmapped: bool,
 }
 
 impl ClientEntry {
@@ -282,6 +292,9 @@ impl View {
 
     #[must_use]
     pub fn client_visible_on(&self, client: &ClientEntry, mask: u32) -> bool {
+        if client.unmapped {
+            return false;
+        }
         if client.global || client.overlay {
             return true;
         }
@@ -316,11 +329,12 @@ impl View {
 
     #[must_use]
     pub fn placements(&self, area: Rect) -> Vec<Placement> {
-        self.placements_for(area, self.active_tags)
+        self.placements_for(area, self.active_tags, 0)
     }
 
+    /// `bar_height` is the part of a cell a titlebar takes from the client.
     #[must_use]
-    pub fn placements_for(&self, area: Rect, mask: u32) -> Vec<Placement> {
+    pub fn placements_for(&self, area: Rect, mask: u32, bar_height: i32) -> Vec<Placement> {
         let clients: Vec<&ClientEntry> = self
             .clients
             .iter()
@@ -340,6 +354,15 @@ impl View {
                 floating: false,
                 master_eligible: client.master_eligible,
                 proportion: client.scroller_proportion,
+                min_width: f64::from(client.size_limits.0.w),
+                min_height: f64::from(
+                    client.size_limits.0.h
+                        + if client.titlebar_visible && !client.game_mode_active() {
+                            bar_height
+                        } else {
+                            0
+                        },
+                ),
             })
             .collect();
         arrange_placements(self.layout, area, &specs, &self.options)

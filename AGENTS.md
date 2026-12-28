@@ -37,6 +37,10 @@ Forgejo `buwryy/kitwm` is canonical; GitHub is a mirror only.
 - Animations ease frame rects (goal/current model, Hyprland windowsMove
   semantics): layout changes retarget mid-flight, manual drags/resizes are
   direct (animate_manual_resizes=false in the reference config).
+- Tiled windows never exceed their cell. Grids widen tracks for minimum sizes
+  when they fit; otherwise the content is scaled. Dialogs and fixed-size
+  windows float (`window_wants_float`), a rule's `floating` overrides that.
+  A tiled window only floats after a drag passes the threshold.
 - Refresh rate changes come in through wlr-output-management
   (`handlers/output_management.rs`) and are applied in the DRM loop. The
   output is named after its connector. Confirming, undoing and saving a rate

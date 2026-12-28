@@ -559,15 +559,43 @@ impl Kitwm {
     }
 
     fn drag_titlebar_to(&mut self, position: Point<f64, Logical>) -> bool {
-        let Some(drag) = self.titlebar_drag.clone() else {
+        let Some(mut drag) = self.titlebar_drag.clone() else {
             return false;
         };
+        if drag.tiled {
+            if !crate::grabs::past_drag_threshold(drag.start_pointer, position) {
+                return true;
+            }
+            self.float_for_drag(&drag.window, drag.start_pointer);
+            if let Some(frame) = self.window_frame(&drag.window) {
+                drag.start_content = frame.content.loc;
+            }
+            drag.tiled = false;
+            self.titlebar_drag = Some(drag.clone());
+        }
         let content = Point::<i32, Logical>::from((
             drag.start_content.x + (position.x - drag.start_pointer.x).round() as i32,
             drag.start_content.y + (position.y - drag.start_pointer.y).round() as i32,
         ));
         self.move_window_frame(&drag.window, content);
         true
+    }
+
+    fn start_window_drag(&mut self, window: smithay::desktop::Window, position: Point<f64, Logical>) {
+        let start_content = self
+            .window_frame(&window)
+            .map_or(position.to_i32_floor(), |frame| frame.content.loc);
+        let tiled = self
+            .views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .any(|client| client.window == window && !client.floating);
+        self.titlebar_drag = Some(crate::titlebar::Drag {
+            window,
+            start_pointer: position,
+            start_content,
+            tiled,
+        });
     }
 
     #[allow(dead_code)]
@@ -1533,15 +1561,7 @@ impl Kitwm {
                         if button == BTN_LEFT
                             && let Some(window) = under.clone()
                         {
-                            self.float_window(&window);
-                            let start_content = self
-                                .window_frame(&window)
-                                .map_or(position.to_i32_floor(), |frame| frame.content.loc);
-                            self.titlebar_drag = Some(crate::titlebar::Drag {
-                                window,
-                                start_pointer: position,
-                                start_content,
-                            });
+                            self.start_window_drag(window, position);
                             return;
                         }
                         if button == BTN_RIGHT
@@ -1615,29 +1635,7 @@ impl Kitwm {
                             self.toggle_maximize();
                             return;
                         }
-                        let mut floating = false;
-                        for view in &mut self.views {
-                            if let Some(client) = view
-                                .clients
-                                .iter_mut()
-                                .find(|client| client.window == window)
-                                && !client.floating
-                            {
-                                client.floating = true;
-                                floating = true;
-                            }
-                        }
-                        if floating {
-                            self.arrange_views();
-                        }
-                        let start_content = self
-                            .window_frame(&window)
-                            .map_or(position.to_i32_floor(), |frame| frame.content.loc);
-                        self.titlebar_drag = Some(crate::titlebar::Drag {
-                            window,
-                            start_pointer: position,
-                            start_content,
-                        });
+                        self.start_window_drag(window, position);
                         return;
                     }
                     if !on_layer {

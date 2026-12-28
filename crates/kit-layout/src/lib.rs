@@ -180,6 +180,13 @@ pub struct ClientSpec {
     pub master_eligible: bool,
 
     pub proportion: f64,
+
+    /// Smallest useful size. Grids widen the track when there is room for it.
+    #[serde(default)]
+    pub min_width: f64,
+
+    #[serde(default)]
+    pub min_height: f64,
 }
 
 impl ClientSpec {
@@ -191,6 +198,8 @@ impl ClientSpec {
             floating: false,
             master_eligible: true,
             proportion: 0.0,
+            min_width: 0.0,
+            min_height: 0.0,
         }
     }
 
@@ -201,12 +210,21 @@ impl ClientSpec {
             floating: true,
             master_eligible: false,
             proportion: 0.0,
+            min_width: 0.0,
+            min_height: 0.0,
         }
     }
 
     #[must_use]
     pub const fn with_floating(mut self, floating: bool) -> Self {
         self.floating = floating;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_min_size(mut self, width: f64, height: f64) -> Self {
+        self.min_width = width;
+        self.min_height = height;
         self
     }
 

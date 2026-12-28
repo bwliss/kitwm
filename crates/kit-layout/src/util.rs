@@ -91,6 +91,55 @@ pub(crate) fn linear_slices(total: f64, count: usize, gap: f64) -> Vec<(f64, f64
     slices
 }
 
+/// Like [`linear_slices`], but a slice below its minimum grows at the others' expense.
+///
+/// The split stays even when the minimums don't fit together.
+pub(crate) fn constrained_slices(total: f64, mins: &[f64], gap: f64) -> Vec<(f64, f64)> {
+    let mut slices = linear_slices(total, mins.len(), gap);
+    let Some(&(_, even)) = slices.first() else {
+        return slices;
+    };
+    let usable = even * as_f64(mins.len());
+    if mins.iter().all(|min| *min <= even) || mins.iter().sum::<f64>() > usable {
+        return slices;
+    }
+    let gap = if mins.len() > 1 {
+        slices[1].0 - even
+    } else {
+        0.0
+    };
+
+    let mut grown = vec![false; mins.len()];
+    let share = loop {
+        let taken: f64 = (mins.iter().zip(&grown))
+            .filter_map(|(min, grown)| grown.then_some(*min))
+            .sum();
+        let rest = grown.iter().filter(|grown| !**grown).count();
+        if rest == 0 {
+            break 0.0;
+        }
+        let share = ((usable - taken) / as_f64(rest)).max(0.0);
+        let mut changed = false;
+        for (min, grown) in mins.iter().zip(&mut grown) {
+            if !*grown && *min > share {
+                *grown = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break share;
+        }
+    };
+
+    let mut offset = 0.0;
+    for ((slice, min), grown) in slices.iter_mut().zip(mins).zip(grown) {
+        let length = if grown { *min } else { share };
+        *slice = (offset, length);
+        offset += length + gap;
+    }
+    slices
+}
+
 pub(crate) fn split_pair(total: f64, gap: f64, factor: f64) -> (f64, f64, f64) {
     let total = sanitize_non_negative(total);
     let gap = sanitize_non_negative(gap).min(total);

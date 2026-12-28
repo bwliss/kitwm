@@ -1552,3 +1552,40 @@ impl Lcg {
         self.next() & 1 == 1
     }
 }
+
+#[test]
+fn grid_grows_tracks_to_fit_minimum_sizes() {
+    let area = rect(0.0, 0.0, 100.0, 100.0);
+    let clients = [
+        ClientSpec::tiled(1),
+        ClientSpec::tiled(2).with_min_size(60.0, 0.0),
+        ClientSpec::tiled(3).with_min_size(0.0, 70.0),
+    ];
+    check_all(
+        &arrange(LayoutKind::Grid, area, &clients, &opts()),
+        &[
+            rect(0.0, 0.0, 40.0, 30.0),
+            rect(40.0, 0.0, 60.0, 30.0),
+            rect(0.0, 30.0, 40.0, 70.0),
+        ],
+    );
+    check_all(
+        &arrange(LayoutKind::Grid, area, &clients[..2], &opts_gaps(10.0, 5.0)),
+        &[rect(5.0, 5.0, 20.0, 90.0), rect(35.0, 5.0, 60.0, 90.0)],
+    );
+}
+
+#[test]
+fn grid_stays_even_when_minimums_cannot_fit() {
+    let area = rect(0.0, 0.0, 100.0, 100.0);
+    let clients = [
+        ClientSpec::tiled(1).with_min_size(80.0, 500.0),
+        ClientSpec::tiled(2).with_min_size(f64::NAN, -5.0),
+        ClientSpec::tiled(3).with_min_size(0.0, 0.0),
+        ClientSpec::tiled(4).with_min_size(70.0, 10.0),
+    ];
+    check_all(
+        &arrange(LayoutKind::Grid, area, &clients, &opts()),
+        &arrange(LayoutKind::Grid, area, &specs(&[1, 2, 3, 4]), &opts()),
+    );
+}

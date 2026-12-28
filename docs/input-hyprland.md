@@ -148,13 +148,9 @@ even when the user never touched the touchpad setting. fix:
    window *underneath*. in hover mode that window gets kb focus.
    fix: skip `update_pointer_focus_with` when `titlebar_hit.is_some()`
    (and ideally when `resize_zone_at` hits another window).
-7. **Super+drag floats on press, acts on focused window, any Super combo.**
-   input.rs:779-822: `float_window` on press before movement (a plain
-   Super+click on a tiled window floats it; hyprland has
-   `binds:drag_threshold`, ConfigValues.cpp:659), drags the *focused*
-   window even when pressing on another, and only checks logo (.0).
-   fix: resolve window at pointer, start float/drag only after
-   drag_threshold movement, require exact Super-only mods.
+7. **Super+drag works with any Super combo.** only logo (.0) is checked.
+   fix: require exact Super-only mods. (Floating on press is fixed: a
+   tiled window floats once the drag passes `DRAG_THRESHOLD`.)
 8. **scroll v120 discrete forwarded unscaled.** input.rs:1056-1070
    scales smooth amount by scroll_speed but forwards raw v120; clients
    preferring v120 ignore the setting. hyprland scales the discrete

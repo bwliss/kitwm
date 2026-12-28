@@ -138,8 +138,15 @@ impl XwmHandler for Kitwm {
         height: Option<u32>,
         _reorder: Option<Reorder>,
     ) {
-
         let mut geometry = surface.last_configure();
+        // The layout owns the size of anything that isn't floating.
+        if self.x11_window_for_id(surface.window_id()).is_some_and(|window| {
+            self.window_frame(&window).is_some()
+                && (self.window_is_tiled(&window) || surface.is_fullscreen())
+        }) {
+            let _ = surface.configure(Some(geometry));
+            return;
+        }
         if let Some(width) = width {
             geometry.size.w = width as i32;
         }
@@ -180,6 +187,13 @@ impl XwmHandler for Kitwm {
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, surface: X11Surface) {
+        if self
+            .x11_window_for_id(surface.window_id())
+            .is_some_and(|window| self.ignores_startup_maximize(&window))
+        {
+            let _ = surface.set_maximized(false);
+            return;
+        }
         let _ = surface.set_maximized(true);
         self.set_x11_fullscreen(&surface, true);
     }
@@ -204,7 +218,6 @@ impl XwmHandler for Kitwm {
         let Some(window) = window else {
             return;
         };
-        self.float_window(&window);
         self.focus_window(Some(window.clone()));
         let Some(content) = self.window_frame(&window).map(|frame| frame.content) else {
             return;
@@ -242,6 +255,9 @@ impl XwmHandler for Kitwm {
         let Some(window) = window else {
             return;
         };
+        if self.window_is_tiled(&window) {
+            return;
+        }
         self.float_window(&window);
         self.focus_window(Some(window.clone()));
         let spec = match edges {

@@ -3944,10 +3944,7 @@ impl Kitwm {
                 let rule = settings.rule_for(&app_id, &title);
 
                 let buffer_sized = uses_buffer_content_size(&app_id);
-                client.floating = rule
-                    .as_ref()
-                    .and_then(|r| r.floating)
-                    .unwrap_or(settings.appearance.layout == "floating");
+                client.floating = floats_by_default(&settings, rule.as_ref(), &client.window);
                 client.fullscreen = !buffer_sized
                     && rule.as_ref().and_then(|r| r.fullscreen).unwrap_or(false);
                 if client.fullscreen {
@@ -4199,10 +4196,7 @@ impl Kitwm {
         self.next_client_id += 1;
         let (title, app_id) = window_title(&window);
         let rule = self.settings.rule_for(&app_id, &title);
-        let floating = rule
-            .as_ref()
-            .and_then(|rule| rule.floating)
-            .unwrap_or(self.settings.appearance.layout == "floating");
+        let floating = floats_by_default(&self.settings, rule.as_ref(), &window);
         let client_side = window
             .toplevel()
             .is_some_and(|toplevel| {
@@ -4343,6 +4337,9 @@ impl Kitwm {
             dim_to: 0.0,
             dim_started: None,
             backdrop_below_epoch: 0,
+            size_limits: window_size_limits(&window),
+            placed: false,
+            unmapped: false,
         });
 
         if tags != 0 {
@@ -4407,6 +4404,138 @@ impl Kitwm {
             || self.focused.is_none();
         if visible_now && allow_focus {
             self.focus_window(Some(window));
+        }
+    }
+
+    #[must_use]
+    pub fn managed_window_for_surface(&self, surface: &WlSurface) -> Option<Window> {
+        use smithay::wayland::seat::WaylandFocus as _;
+        self.views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| {
+                client
+                    .window
+                    .wl_surface()
+                    .is_some_and(|candidate| candidate.as_ref() == surface)
+            })
+            .map(|client| client.window.clone())
+    }
+
+    fn client_for(&self, window: &Window) -> Option<&crate::view::ClientEntry> {
+        self.views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .find(|client| &client.window == window)
+    }
+
+    /// Whether the layout decides this window's size and position.
+    #[must_use]
+    pub fn window_is_tiled(&self, window: &Window) -> bool {
+        self.client_for(window)
+            .is_some_and(|client| !client.floating && !client.maximized && !client.fullscreen)
+    }
+
+    /// Apps that remember being maximized ask for it again while opening. That
+    /// would cover the layout, so it only counts once the window has been shown.
+    #[must_use]
+    pub fn ignores_startup_maximize(&self, window: &Window) -> bool {
+        self.client_for(window)
+            .is_some_and(|client| !client.floating && client.first_presented_at.is_none())
+    }
+
+    /// Follows what a client says about itself after its window was created:
+    /// its size limits, whether it is a dialog, and whether it is showing anything.
+    pub fn update_window_constraints(&mut self, window: &Window) {
+        let limits = window_size_limits(window);
+        let has_buffer = window_root_surface(window).is_some_and(|surface| {
+            smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |state| {
+                state.buffer_size().is_some()
+            })
+            .unwrap_or(false)
+        });
+        let (title, app_id) = window_title(window);
+        let rule = self.settings.rule_for(&app_id, &title);
+        let floating = floats_by_default(&self.settings, rule.as_ref(), window);
+        let Some(client) = self
+            .views
+            .iter_mut()
+            .flat_map(|view| view.clients.iter_mut())
+            .find(|client| &client.window == window)
+        else {
+            return;
+        };
+        if client.closing_since.is_some() {
+            return;
+        }
+
+        let mut relayout = false;
+        if client.size_limits != limits {
+            client.size_limits = limits;
+            relayout = !client.floating;
+        }
+        if !client.placed {
+            if client.floating != floating {
+                client.floating = floating;
+                if floating {
+                    // Forget the cell it was given, so it can pick its own size.
+                    client.initial_placement = true;
+                    client.home = None;
+                    client.frame = None;
+                    // X11 windows were already resized to the cell, so that isn't their choice.
+                    client.float_size = (window.x11_surface().is_some()
+                        && is_fixed_size(limits.0, limits.1))
+                    .then_some(limits.1);
+                    if let Some(toplevel) = window.toplevel().filter(|_| !client.fullscreen) {
+                        toplevel.with_pending_state(|state| state.size = None);
+                    }
+                }
+                relayout = true;
+            }
+            client.placed = has_buffer;
+        }
+        // X11 reports unmapping itself.
+        let unmapped = client.placed && !has_buffer && window.x11_surface().is_none();
+        let visibility_changed = client.unmapped != unmapped;
+        client.unmapped = unmapped;
+
+        if relayout || visibility_changed {
+            self.arrange_views();
+        }
+        if visibility_changed {
+            if !unmapped {
+                self.focus_window(Some(window.clone()));
+            } else if self.focused.as_ref() == Some(window) {
+                self.focused = None;
+                let next = self
+                    .views
+                    .iter()
+                    .flat_map(|view| view.visible().into_iter().rev())
+                    .map(|client| client.window.clone())
+                    .next();
+                self.focus_window_inner(next, false);
+            }
+        }
+    }
+
+    /// Takes a window out of the layout for a drag that started at `pointer`.
+    pub fn float_for_drag(&mut self, window: &Window, pointer: Point<f64, Logical>) {
+        let Some(before) = self.window_frame(window) else {
+            return;
+        };
+        for client in self.views.iter_mut().flat_map(|view| &mut view.clients) {
+            if &client.window == window {
+                client.home = Some(before.content.loc);
+            }
+        }
+        self.float_window(window);
+        let Some(after) = self.window_frame(window) else {
+            return;
+        };
+        // It may have gone back to a smaller floating size, away from the pointer.
+        let offset = drag_offset(before.outer(), after.outer(), pointer);
+        if offset != Point::default() {
+            self.move_window_frame(window, after.content.loc + offset);
         }
     }
 
@@ -4490,6 +4619,7 @@ impl Kitwm {
                 .outputs()
                 .next()
                 .and_then(|output| self.space.output_geometry(output));
+            let size = clamp_window_size(&window, size);
             let mut new_home = None;
             if let Some(output) = output {
                 let cascade = (window.id() as i32 % 8) * 24;
@@ -5314,7 +5444,12 @@ impl Kitwm {
             };
 
             for (mask, (dx, dy)) in sets {
-                for placement in view.placements_for(area, mask) {
+                let cell_bar = if self.titlebar_style.attached {
+                    self.titlebar_style.reserved()
+                } else {
+                    0
+                };
+                for placement in view.placements_for(area, mask, cell_bar) {
                     let Some(client) = view.client(placement.id) else {
                         continue;
                     };
@@ -5325,17 +5460,28 @@ impl Kitwm {
                     let y = placement.rect.y.round() as i32 + dy;
                     let w = placement.rect.w.round().max(1.0) as i32;
                     let h = placement.rect.h.round().max(1.0) as i32;
-                    let size = clamp_window_size(&client.window, Size::from((w, h)));
-                    let w = size.w;
-                    let h = size.h;
-                    let bar_height = if client.titlebar_visible && !client.game_mode_active() {
-                        self.titlebar_style.reserved().min(h.saturating_sub(1))
+                    let has_bar = client.titlebar_visible && !client.game_mode_active();
+                    let max = if window_uses_buffer_content_size(&client.window) {
+                        buffer_sized_window_size(toplevel_geometry(&client.window).size)
+                            .unwrap_or_default()
+                    } else {
+                        client.size_limits.1
+                    };
+                    let outer = fit_in_cell(
+                        Rectangle::new((x, y).into(), (w, h).into()),
+                        max,
+                        if has_bar { cell_bar } else { 0 },
+                    );
+                    let bar_height = if has_bar {
+                        self.titlebar_style
+                            .reserved()
+                            .min(outer.size.h.saturating_sub(1))
                     } else {
                         0
                     };
                     let plan = crate::titlebar_frame::plan_titlebar_frame(
                     &crate::titlebar_frame::TitlebarFrameInput {
-                        outer: crate::titlebar_frame::IRect::from_smithay(smithay::utils::Rectangle::new((x, y).into(), (w, h).into())),
+                        outer: crate::titlebar_frame::IRect::from_smithay(outer),
                         attached: self.titlebar_style.attached,
                         bar_visible: bar_height > 0,
                         bar_height: self.titlebar_style.reserved(),
@@ -5474,17 +5620,20 @@ impl Kitwm {
                         };
                         let location: Point<i32, Logical> = (base.x + dx, base.y + dy).into();
 
-                        let size = clamp_window_size(
-                            &client.window,
-                            client.float_size.unwrap_or_else(|| {
-                                client
-                                    .frame
-                                    .as_ref()
-                                    .map(|frame| frame.content.size)
-                                    .filter(|size| size.w > 0 && size.h > 0)
-                                    .unwrap_or_else(|| toplevel_geometry(&client.window).size)
-                            }),
-                        );
+                        let known = client.float_size.unwrap_or_else(|| {
+                            client
+                                .frame
+                                .as_ref()
+                                .map(|frame| frame.content.size)
+                                .filter(|size| size.w > 0 && size.h > 0)
+                                .unwrap_or_else(|| toplevel_geometry(&client.window).size)
+                        });
+                        let size = if known.w < 8 || known.h < 8 {
+                            // Not drawn yet. Clamping would open it at its minimum size.
+                            Size::from((known.w.max(1), known.h.max(1)))
+                        } else {
+                            clamp_window_size(&client.window, known)
+                        };
                         let bar_height = if client.titlebar_visible && !client.game_mode_active() {
                             self.titlebar_style.reserved()
                         } else {
@@ -9267,6 +9416,89 @@ pub fn window_size_limits(window: &Window) -> (Size<i32, Logical>, Size<i32, Log
     (Size::from((1, 1)), Size::from((i32::MAX, i32::MAX)))
 }
 
+/// Windows that make no sense in a grid cell: dialogs, and anything that can't be resized.
+#[must_use]
+pub fn window_wants_float(window: &Window) -> bool {
+    if window_uses_buffer_content_size(window) {
+        return true;
+    }
+    if let Some(x11) = window.x11_surface() {
+        use smithay::xwayland::xwm::WmWindowType;
+        if x11.is_transient_for().is_some()
+            || x11.is_modal()
+            || x11
+                .window_type()
+                .is_some_and(|kind| !matches!(kind, WmWindowType::Normal))
+        {
+            return true;
+        }
+    }
+    if window
+        .toplevel()
+        .is_some_and(|toplevel| toplevel.parent().is_some())
+    {
+        return true;
+    }
+    let (min, max) = window_size_limits(window);
+    is_fixed_size(min, max)
+}
+
+fn is_fixed_size(min: Size<i32, Logical>, max: Size<i32, Logical>) -> bool {
+    max.w > 0 && max.h > 0 && min.w >= max.w && min.h >= max.h
+}
+
+fn floats_by_default(
+    settings: &crate::settings::Settings,
+    rule: Option<&crate::settings::RuleConfig>,
+    window: &Window,
+) -> bool {
+    rule.and_then(|rule| rule.floating)
+        .unwrap_or_else(|| settings.appearance.layout == "floating" || window_wants_float(window))
+}
+
+/// Places a window in its cell. The cell always wins over the window's minimum
+/// size; a window that can't grow to fill it is centered. Zero means no maximum.
+fn fit_in_cell(
+    cell: Rectangle<i32, Logical>,
+    max: Size<i32, Logical>,
+    bar_height: i32,
+) -> Rectangle<i32, Logical> {
+    let limit = |length: i32, max: i32| if max > 0 { length.min(max) } else { length };
+    let w = limit(cell.size.w, max.w);
+    let h = if max.h > 0 {
+        limit(cell.size.h, max.h.saturating_add(bar_height))
+    } else {
+        cell.size.h
+    };
+    Rectangle::new(
+        (
+            cell.loc.x + (cell.size.w - w) / 2,
+            cell.loc.y + (cell.size.h - h) / 2,
+        )
+            .into(),
+        (w, h).into(),
+    )
+}
+
+/// How far to move `after` so the pointer holds it where it held `before`.
+fn drag_offset(
+    before: Rectangle<i32, Logical>,
+    after: Rectangle<i32, Logical>,
+    pointer: Point<f64, Logical>,
+) -> Point<i32, Logical> {
+    let axis = |pointer: f64, from: i32, from_len: i32, to: i32, to_len: i32| {
+        if pointer >= f64::from(to) && pointer < f64::from(to + to_len) {
+            return 0;
+        }
+        let held = ((pointer - f64::from(from)) / f64::from(from_len.max(1))).clamp(0.0, 1.0);
+        (pointer - held * f64::from(to_len)).round() as i32 - to
+    };
+    Point::from((
+        axis(pointer.x, before.loc.x, before.size.w, after.loc.x, after.size.w),
+        axis(pointer.y, before.loc.y, before.size.h, after.loc.y, after.size.h),
+    ))
+}
+
 #[must_use]
 pub fn clamp_floating_content_y(
     content_y: i32,
@@ -9349,7 +9581,9 @@ pub(crate) fn configure_window(
         }
         changed
     });
-    if changed {
+    // The first configure answers the client's first commit, which also says
+    // whether the window is a dialog.
+    if changed && toplevel.is_initial_configure_sent() {
         toplevel.send_pending_configure();
     }
 }
@@ -12100,6 +12334,46 @@ mod anim_helper_tests {
 
         let shrunk = maximize_rect_at(new, old, 2.0);
         assert_eq!((shrunk.size.w, shrunk.size.h), (1, 1));
+    }
+
+    #[test]
+    fn tiled_windows_never_leave_their_cell() {
+        let cell = rect(100, 50, 800, 600);
+        assert_eq!(fit_in_cell(cell, (0, 0).into(), 32), cell);
+        assert_eq!(fit_in_cell(cell, (i32::MAX, i32::MAX).into(), 32), cell);
+        assert_eq!(fit_in_cell(cell, (2000, 2000).into(), 32), cell);
+        assert_eq!(
+            fit_in_cell(cell, (400, 268).into(), 32),
+            rect(300, 200, 400, 300)
+        );
+        assert_eq!(
+            fit_in_cell(cell, (0, 268).into(), 32),
+            rect(100, 200, 800, 300)
+        );
+    }
+
+    #[test]
+    fn only_fully_fixed_windows_count_as_fixed() {
+        assert!(is_fixed_size((300, 200).into(), (300, 200).into()));
+        assert!(!is_fixed_size((0, 0).into(), (0, 0).into()));
+        assert!(!is_fixed_size((300, 200).into(), (300, 0).into()));
+        assert!(!is_fixed_size((300, 200).into(), (400, 200).into()));
+        assert!(!is_fixed_size((1, 1).into(), (i32::MAX, i32::MAX).into()));
+    }
+
+    #[test]
+    fn dragging_out_of_the_layout_keeps_the_window_under_the_pointer() {
+        let tile = rect(0, 0, 2000, 1000);
+        assert_eq!(drag_offset(tile, tile, (1500.0, 10.0).into()), (0, 0).into());
+        let small = rect(0, 0, 400, 300);
+        assert_eq!(
+            drag_offset(tile, small, (100.0, 10.0).into()),
+            (0, 0).into()
+        );
+        assert_eq!(
+            drag_offset(tile, small, (1500.0, 10.0).into()),
+            (1200, 0).into()
+        );
     }
 
     #[test]

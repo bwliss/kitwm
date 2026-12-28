@@ -1,6 +1,6 @@
 use smithay::{
     desktop::{
-        PopupKind, PopupManager, Space, Window, find_popup_root_surface, get_popup_toplevel_coords,
+        PopupKind, PopupManager, Window, find_popup_root_surface, get_popup_toplevel_coords,
     },
     input::{
         Seat,
@@ -15,10 +15,8 @@ use smithay::{
     },
     utils::{Rectangle, Serial},
     wayland::{
-        compositor::with_states,
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData,
         },
     },
 };
@@ -53,11 +51,7 @@ impl XdgShellHandler for Kitwm {
                 xdg.send_popup_done();
             }
         }
-        let window = self
-            .space
-            .elements()
-            .find(|window| window.toplevel() == Some(&surface))
-            .cloned();
+        let window = self.managed_window_for_surface(&root_surface);
         if let Some(window) = window {
             self.remove_window(&window);
         }
@@ -152,7 +146,9 @@ impl XdgShellHandler for Kitwm {
                 return;
             };
 
-            if crate::state::window_uses_buffer_content_size(&window) {
+            if crate::state::window_uses_buffer_content_size(&window)
+                || self.window_is_tiled(&window)
+            {
                 return;
             }
             self.float_window(&window);
@@ -183,14 +179,16 @@ impl XdgShellHandler for Kitwm {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        let window = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
-            .cloned();
+        let window = self.managed_window_for_surface(surface.wl_surface());
         if let Some(window) = window {
             if crate::state::window_uses_buffer_content_size(&window) {
                 surface.send_pending_configure();
+                return;
+            }
+            if self.ignores_startup_maximize(&window) {
+                if surface.is_initial_configure_sent() {
+                    surface.send_configure();
+                }
                 return;
             }
             self.set_window_maximized(&window, true);
@@ -200,11 +198,7 @@ impl XdgShellHandler for Kitwm {
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        let window = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
-            .cloned();
+        let window = self.managed_window_for_surface(surface.wl_surface());
         if let Some(window) = window {
             if crate::state::window_uses_buffer_content_size(&window) {
                 surface.send_pending_configure();
@@ -217,11 +211,7 @@ impl XdgShellHandler for Kitwm {
     }
 
     fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<wl_output::WlOutput>) {
-        let window = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
-            .cloned();
+        let window = self.managed_window_for_surface(surface.wl_surface());
         if let Some(window) = window {
             if crate::state::window_uses_buffer_content_size(&window) {
                 surface.send_pending_configure();
@@ -235,11 +225,7 @@ impl XdgShellHandler for Kitwm {
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        let window = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
-            .cloned();
+        let window = self.managed_window_for_surface(surface.wl_surface());
         if let Some(window) = window {
             if crate::state::window_uses_buffer_content_size(&window) {
                 surface.send_pending_configure();
@@ -252,11 +238,7 @@ impl XdgShellHandler for Kitwm {
     }
 
     fn minimize_request(&mut self, surface: ToplevelSurface) {
-        let window = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface.wl_surface()))
-            .cloned();
+        let window = self.managed_window_for_surface(surface.wl_surface());
         if let Some(window) = window {
             crate::genie::minimize(self, &window);
         }
@@ -289,30 +271,11 @@ fn check_grab(
     Some(start_data)
 }
 
-pub fn handle_commit(popups: &mut PopupManager, space: &Space<Window>, surface: &WlSurface) {
-
-    use smithay::wayland::seat::WaylandFocus as _;
-    if let Some(window) = space
-        .elements()
-        .find(|window| {
-            window
-                .wl_surface()
-                .is_some_and(|candidate| candidate.as_ref() == surface)
-        })
-        .cloned()
+pub fn handle_commit(popups: &mut PopupManager, window: Option<&Window>, surface: &WlSurface) {
+    if let Some(toplevel) = window.and_then(Window::toplevel)
+        && !toplevel.is_initial_configure_sent()
     {
-        let initial_configure_sent = with_states(surface, |states| {
-            states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .and_then(|data| data.lock().ok().map(|guard| guard.initial_configure_sent))
-        })
-        .unwrap_or(true);
-        if let Some(toplevel) = window.toplevel()
-            && !initial_configure_sent
-        {
-            toplevel.send_configure();
-        }
+        toplevel.send_configure();
     }
 
     popups.commit(surface);

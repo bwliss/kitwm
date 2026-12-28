@@ -1,6 +1,6 @@
 //! Grid layouts (mango's `grid`, `vertical_grid`).
 
-use crate::util::{ceil_sqrt, linear_slices, tiled_area};
+use crate::util::{ceil_sqrt, constrained_slices, sanitize_non_negative, tiled_area};
 use crate::{ClientSpec, LayoutOptions, Rect};
 
 pub(crate) fn arrange(
@@ -25,15 +25,25 @@ pub(crate) fn arrange(
         (pivot, count.div_ceil(pivot))
     };
 
-    let col_slices = linear_slices(area.w, cols, gaps.inner_horizontal);
-    let row_slices = linear_slices(area.h, rows, gaps.inner_vertical);
-
-    for (index, rect) in rects.iter_mut().enumerate() {
-        let (col, row) = if vertical {
+    let cell = |index: usize| {
+        if vertical {
             (index / rows, index % rows)
         } else {
             (index % cols, index / cols)
-        };
+        }
+    };
+    let mut col_mins = vec![0.0_f64; cols];
+    let mut row_mins = vec![0.0_f64; rows];
+    for (index, client) in clients.iter().enumerate() {
+        let (col, row) = cell(index);
+        col_mins[col] = col_mins[col].max(sanitize_non_negative(client.min_width));
+        row_mins[row] = row_mins[row].max(sanitize_non_negative(client.min_height));
+    }
+    let col_slices = constrained_slices(area.w, &col_mins, gaps.inner_horizontal);
+    let row_slices = constrained_slices(area.h, &row_mins, gaps.inner_vertical);
+
+    for (index, rect) in rects.iter_mut().enumerate() {
+        let (col, row) = cell(index);
         let (col_offset, col_length) = col_slices[col];
         let (row_offset, row_length) = row_slices[row];
         *rect = Rect::new(

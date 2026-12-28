@@ -40,6 +40,10 @@ impl CompositorHandler for Kitwm {
             self.note_backdrop_commit(surface);
         }
         on_commit_buffer_handler::<Self>(surface);
+        let toplevel = self.managed_window_for_surface(surface);
+        if let Some(window) = &toplevel {
+            self.update_window_constraints(window);
+        }
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();
             while let Some(parent) = get_parent(&root) {
@@ -62,7 +66,7 @@ impl CompositorHandler for Kitwm {
         }
 
         layer_shell::handle_commit(&self.space, surface);
-        xdg_shell::handle_commit(&mut self.popups, &self.space, surface);
+        xdg_shell::handle_commit(&mut self.popups, toplevel.as_ref(), surface);
         resize_grab::handle_commit(&mut self.space, surface);
     }
 }

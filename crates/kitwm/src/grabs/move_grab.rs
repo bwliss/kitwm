@@ -30,6 +30,16 @@ impl PointerGrab<Kitwm> for MoveSurfaceGrab {
 
         handle.motion(data, None, event);
 
+        if data.window_is_tiled(&self.window) {
+            if !super::past_drag_threshold(self.start_data.location, event.location) {
+                return;
+            }
+            data.float_for_drag(&self.window, self.start_data.location);
+            if let Some(frame) = data.window_frame(&self.window) {
+                self.initial_window_location = frame.content.loc;
+            }
+        }
+
         let delta = event.location - self.start_data.location;
         let new_location = self.initial_window_location.to_f64() + delta;
         let location = new_location.to_i32_round();

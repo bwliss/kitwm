@@ -1753,6 +1753,9 @@ pub struct Drag {
     pub start_pointer: Point<f64, Logical>,
 
     pub start_content: Point<i32, Logical>,
+
+    /// Still tiled. The window floats once the pointer has moved far enough.
+    pub tiled: bool,
 }
 
 #[derive(Clone, Debug)]
