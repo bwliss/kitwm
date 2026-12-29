@@ -257,8 +257,6 @@ pub struct Kitwm {
 
     pub last_capture_readback_at: Option<std::time::Instant>,
 
-    pub guest_content_skip_until: Option<std::time::Instant>,
-
     pub present_interval: std::time::Duration,
 
     pub seat: Seat<Self>,
@@ -827,7 +825,6 @@ impl Kitwm {
             dim_overlay_buffer: None,
             last_present_at: std::time::Instant::now(),
             last_capture_readback_at: None,
-            guest_content_skip_until: None,
             present_interval: std::time::Duration::from_millis(8),
             screencopy_state,
             pending_wlr_captures: Vec::new(),

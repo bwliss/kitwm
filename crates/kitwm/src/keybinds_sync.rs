@@ -418,6 +418,12 @@ fn spawn_audio_worker(
                 }
             }
             if delta != 0 || sink_toggles % 2 == 1 {
+                // Skip intermediate queries while more volume taps are already queued.
+                if MEDIA_QUEUE.vol_seq.load(Ordering::Acquire) != seq
+                    || MEDIA_QUEUE.vol_delta.load(Ordering::Acquire) != 0
+                {
+                    continue;
+                }
                 if let Some((pct, muted)) = query_wpctl("@DEFAULT_AUDIO_SINK@") {
                     let pct_arg = format!("{pct}%");
                     let _ = Command::new("pactl")
