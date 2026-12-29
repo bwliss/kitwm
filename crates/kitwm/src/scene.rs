@@ -5110,14 +5110,19 @@ pub fn draw_layers(
         layer_now: std::time::Instant,
     ) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
-        if matches!(
-            band,
-            smithay::wayland::shell::wlr_layer::Layer::Background
-                | smithay::wayland::shell::wlr_layer::Layer::Bottom
-        ) {
+        if band == smithay::wayland::shell::wlr_layer::Layer::Background {
             return 0;
         }
+        if band == smithay::wayland::shell::wlr_layer::Layer::Bottom {
+            return if state.xray_epoch_bg == u64::MAX {
+                u64::MAX - 1
+            } else {
+                state.xray_epoch_bg
+            };
+        }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        state.xray_epoch_bg.hash(&mut hasher);
+        state.xray_epoch_full.hash(&mut hasher);
         let cap_logical = Rectangle::new(
             (
                 (f64::from(capture.loc.x) / scale).floor() as i32,
