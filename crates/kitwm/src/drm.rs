@@ -2126,14 +2126,7 @@ fn inner(
         }
 
         if frame_start.elapsed() > Duration::from_millis(150) {
-            state.guest_content_skip_until =
-                Some(std::time::Instant::now() + Duration::from_millis(400));
-            tracing::warn!(skip_ms = 400u64, "guest content skipped after stalled frame");
-        } else if state
-            .guest_content_skip_until
-            .is_some_and(|until| until <= std::time::Instant::now())
-        {
-            state.guest_content_skip_until = None;
+            tracing::warn!(elapsed_ms = frame_start.elapsed().as_millis() as u64, "stalled frame (drm); keeping guest content");
         }
         if Kitwm::zdebug() {
             let delta_ms = last_flip_at.map(|t| t.elapsed().as_millis());

@@ -1671,28 +1671,7 @@ fn error_card_element(
     .ok()
 }
 
-thread_local! {
-
-    static SKIP_GUEST_CONTENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-struct GuestSkipGuard;
-impl Drop for GuestSkipGuard {
-    fn drop(&mut self) {
-        SKIP_GUEST_CONTENT.with(|c| c.set(false));
-    }
-}
-
-fn begin_draw_pass(state: &Kitwm, now: std::time::Instant) -> GuestSkipGuard {
-    SKIP_GUEST_CONTENT.with(|c| {
-        c.set(
-            state
-                .guest_content_skip_until
-                .is_some_and(|until| until > now),
-        );
-    });
-    GuestSkipGuard
-}
+const RENDER_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 fn safe_window_elements(
     renderer: &mut glint::vulkan::NativeRenderer,
@@ -1711,9 +1690,6 @@ fn safe_window_elements(
         >,
     >,
 ) {
-    if SKIP_GUEST_CONTENT.with(|c| c.get()) {
-        return (Vec::new(), Vec::new());
-    }
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         window_elements(renderer, window, location, scale)
     })) {
@@ -1946,7 +1922,6 @@ pub fn draw_windows(
     scale: f64,
     now: std::time::Instant,
 ) -> anyhow::Result<()> {
-    let _guest_skip = begin_draw_pass(state, now);
     if !pass_has_windows(
         state,
         WINDOW_DRAW_PASS.with(|c| c.get()),
@@ -2426,7 +2401,7 @@ pub fn draw_windows(
         (target.width as i32, target.height as i32).into();
     let full = [Rectangle::from_size(size)];
     let mut framebuffer = renderer.bind(target)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
     let mut frame = loop {
         match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
             Ok(frame) => break frame,
@@ -2526,7 +2501,7 @@ pub fn draw_chrome(
         (target.width as i32, target.height as i32).into();
     let full = [Rectangle::from_size(size)];
     let mut framebuffer = renderer.bind(target)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
     let mut frame = loop {
         match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
             Ok(frame) => break frame,
@@ -2551,7 +2526,7 @@ pub fn draw_backdrop(
         (target.width as i32, target.height as i32).into();
     let full = [Rectangle::from_size(size)];
     let mut framebuffer = renderer.bind(target)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
     let mut frame = loop {
         match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
             Ok(frame) => break frame,
@@ -2586,7 +2561,7 @@ pub fn capture_target(
     let size: smithay::utils::Size<i32, Physical> =
         (target.width as i32, target.height as i32).into();
     let mut framebuffer = renderer.bind(target)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
     let mut frame = loop {
         match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
             Ok(frame) => break frame,
@@ -2684,7 +2659,7 @@ pub fn draw_blurred_windows(
     let blur_scale_x = f64::from(blurred.width) / f64::from(target.width.max(1));
     let blur_scale_y = f64::from(blurred.height) / f64::from(target.height.max(1));
     let mut framebuffer = renderer.bind(target)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
     let mut frame = loop {
         match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
             Ok(frame) => break frame,
@@ -3036,8 +3011,6 @@ pub fn draw_windows_local_blur(
     scale: f64,
     now: std::time::Instant,
 ) -> anyhow::Result<()> {
-    let _guest_skip = begin_draw_pass(state, now);
-
     let mut dim_buffer_local: Option<
         smithay::backend::renderer::element::memory::MemoryRenderBuffer,
     > = None;
@@ -4674,7 +4647,7 @@ fn layer_mask_texture(
         smithay::backend::renderer::element::Kind::Unspecified,
     );
     let mut framebuffer = renderer.bind(&mut texture).ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
     let mut frame = loop {
         match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
             Ok(frame) => break frame,
@@ -4759,7 +4732,7 @@ fn mask_alpha_bbox(
         return Some((None, 0.0));
     }
     let mut framebuffer = renderer.bind(&mut small).ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
     let mut frame = loop {
         match renderer.render(&mut framebuffer, small_size, smithay::utils::Transform::Normal) {
             Ok(frame) => break frame,
@@ -5056,7 +5029,7 @@ pub fn draw_layers(
 
     if !blur_layers {
         let mut framebuffer = renderer.bind(target)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+        let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
         let mut frame = loop {
             match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
                 Ok(frame) => break frame,
@@ -5431,7 +5404,7 @@ pub fn draw_layers(
 
     if program.is_some() && plans.iter().all(|plan| !matches!(plan, Plan::Miss(_, _, _))) {
         let mut framebuffer = renderer.bind(target)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+        let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
         let mut frame = loop {
             match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
                 Ok(frame) => break frame,
@@ -5537,7 +5510,7 @@ pub fn draw_layers(
         };
 
         let mut framebuffer = renderer.bind(target)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+        let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
         let mut frame = loop {
             match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
                 Ok(frame) => break frame,
@@ -6000,7 +5973,7 @@ pub fn draw_closing(
             None
         };
         let mut framebuffer = renderer.bind(target)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+        let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
         let mut frame = loop {
             match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
                 Ok(frame) => break frame,
@@ -6330,7 +6303,7 @@ pub fn draw_overview(
     let focused = state.focused.clone();
 
     let mut framebuffer = renderer.bind(target)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
     let mut frame = loop {
         match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
             Ok(frame) => break frame,
@@ -6492,7 +6465,7 @@ pub fn draw_switcher(
         )?;
 
     let mut framebuffer = renderer.bind(target)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
     let mut frame = loop {
         match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
             Ok(frame) => break frame,
@@ -6557,7 +6530,7 @@ pub fn draw_im_popups(
         return Ok(());
     }
     let mut framebuffer = renderer.bind(target)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(12);
+    let deadline = std::time::Instant::now() + RENDER_BUSY_TIMEOUT;
     let mut frame = loop {
         match renderer.render(&mut framebuffer, size, smithay::utils::Transform::Normal) {
             Ok(frame) => break frame,
