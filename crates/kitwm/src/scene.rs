@@ -1911,6 +1911,51 @@ fn pass_has_windows(state: &Kitwm, pass: WindowDrawPass, require_frame: bool) ->
     })
 }
 
+fn or_window_style(
+    state: &Kitwm,
+    window: &smithay::desktop::Window,
+    content: Rectangle<i32, smithay::utils::Logical>,
+) -> crate::settings::WindowStyle {
+    let mut matched = crate::settings::WindowStyle::default();
+    if state.settings.events.is_empty() {
+        return matched;
+    }
+    let (title, class) = crate::state::window_title(window);
+    let data = crate::expression::WindowData {
+        id: 0,
+        title: title.clone(),
+        class: class.clone(),
+        initial_title: title,
+        initial_class: class,
+        xwayland: true,
+        x: content.loc.x,
+        y: content.loc.y,
+        width: content.size.w,
+        height: content.size.h,
+        workspace: 0,
+        monitor: String::new(),
+        focused: false,
+        floating: true,
+        fullscreen: false,
+        maximized: false,
+        minimized: false,
+        titlebar: false,
+        event: "open".to_owned(),
+    };
+    for rule in &state.settings.events {
+        if rule.event != "open" && rule.event != "*" {
+            continue;
+        }
+        let applies = rule.when.as_ref().is_none_or(|expression| {
+            crate::expression::evaluate(expression, &data).unwrap_or(false)
+        });
+        if applies {
+            matched.merge(rule);
+        }
+    }
+    matched
+}
+
 pub fn set_window_draw_filter(pass: WindowDrawPass) {
     WINDOW_DRAW_PASS.with(|c| c.set(pass));
 }
@@ -2012,14 +2057,17 @@ pub fn draw_windows(
             let bbox = window.bbox();
             let content = Rectangle::new(location + bbox.loc, bbox.size);
             let buffer_geo = phys_rect(content, scale).size;
+            let or_style = or_window_style(state, window, content);
+            let or_radius = or_style.border_radius.unwrap_or(0).max(0) as f32;
+            let or_alpha = or_style.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
             or_data.push(Data {
                 window: window.clone(),
                 location,
-                radii: [0.0; 4],
-                content_alpha: 1.0,
-                popup_alpha: 1.0,
+                radii: [or_radius; 4],
+                content_alpha: or_alpha,
+                popup_alpha: or_alpha,
                 dim_alpha: 0.0,
-                outer_radii: [0.0; 4],
+                outer_radii: [or_radius; 4],
                 shadow: None,
                 gpu_shadow: None,
                 gpu_border: None,
@@ -2933,6 +2981,7 @@ pub fn refresh_xray_blur(
 ) -> Option<(glint::vulkan::VulkanTexture, glint::vulkan::VulkanTexture)> {
 
     const REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
+    let epoch = state.xray_epoch_bg;
     let key = {
         let fx = &state.settings.effects;
         (
@@ -2946,9 +2995,9 @@ pub fn refresh_xray_blur(
     let due = state
         .xray_refreshed_at
         .is_none_or(|at| at.elapsed() >= REFRESH);
-    if let Some((_, cached_key, blurred, sharp)) = state.xray_blur_bg.as_ref() {
+    if let Some((cached_epoch, cached_key, blurred, sharp)) = state.xray_blur_bg.as_ref() {
         let size_ok = blurred.width == target.width && blurred.height == target.height;
-        if !due && *cached_key == key && size_ok {
+        if !due && *cached_epoch == epoch && *cached_key == key && size_ok {
             return Some((blurred.clone(), sharp.clone()));
         }
     }
@@ -2966,7 +3015,7 @@ pub fn refresh_xray_blur(
         noise_mono: fx.blur_noise_mono,
     };
     let (blurred, _sync) = blur.render(renderer, &sharp, options).ok()?;
-    state.xray_blur_bg = Some((0, key, blurred.clone(), sharp.clone()));
+    state.xray_blur_bg = Some((epoch, key, blurred.clone(), sharp.clone()));
     state.xray_blur_full = None;
     state.xray_refreshed_at = Some(std::time::Instant::now());
     Some((blurred, sharp))
@@ -3128,6 +3177,9 @@ pub fn draw_windows_local_blur(
             let bbox = window.bbox();
             let content = Rectangle::new(location + bbox.loc, bbox.size);
             let content_phys = phys_rect(content, scale);
+            let or_style = or_window_style(state, window, content);
+            let or_radius = or_style.border_radius.unwrap_or(0).max(0) as f32;
+            let or_alpha = or_style.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
             let (elements, popup_elements) = safe_window_elements(
                 renderer,
                 window,
@@ -3150,13 +3202,13 @@ pub fn draw_windows_local_blur(
                 titlebar: None,
                 border: None,
                 game: false,
-                content_radii: [0.0; 4],
-                outer_radii: [0.0; 4],
-                alpha: 1.0,
-                patch_alpha: 1.0,
+                content_radii: [or_radius; 4],
+                outer_radii: [or_radius; 4],
+                alpha: or_alpha,
+                patch_alpha: or_alpha,
                 dim: None,
                 id: 0,
-                opaque: true,
+                opaque: or_radius <= 0.0 && or_alpha >= 0.999,
                 titlebar_translucent: false,
                 backdrop_below_epoch: 0,
                 fs_bar_blur_rect: None,
@@ -5464,26 +5516,14 @@ pub fn draw_layers(
                     (capture.size.w, capture.size.h).into();
                 let started = std::time::Instant::now();
 
-                let mut reusable_sharp = None;
                 if let Some((_, _, _, old_blurred, old_sharp, _)) =
                     state.layer_blur_cache.remove(&entry.id)
                 {
-                    if old_sharp.width == capture.size.w as u32
-                        && old_sharp.height == capture.size.h as u32
-                        && old_sharp.format() == Some(capture_format)
-                    {
-                        reusable_sharp = Some(old_sharp);
-                    } else {
-                        renderer.recycle_offscreen(old_sharp);
-                    }
-
+                    renderer.recycle_offscreen(old_sharp);
                     drop(old_blurred);
                 }
 
-                let sharp = match reusable_sharp {
-                    Some(sharp) => Ok(sharp),
-                    None => renderer.create_buffer(capture_format, capture_size),
-                };
+                let sharp = renderer.create_buffer(capture_format, capture_size);
                 match sharp {
                     Ok(sharp) => match blur.prepare_in_frame(renderer, &sharp, options) {
                         Ok(job) => {
