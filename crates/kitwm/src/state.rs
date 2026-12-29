@@ -5329,6 +5329,14 @@ impl Kitwm {
                 if client.special.as_deref() == Some("scratchpad") {
                     flags |= atomical::client_flags::SCRATCHPAD;
                 }
+                if !self.anr_snooze_until.contains_key(&client.id)
+                    && self
+                        .anr_ping_pending
+                        .get(&client.id)
+                        .is_some_and(|sent| sent.elapsed() >= Self::ANR_TIMEOUT)
+                {
+                    flags |= atomical::client_flags::UNRESPONSIVE;
+                }
                 let tags_mask = if client.special.is_some() {
                     0
                 } else {
@@ -9416,8 +9424,11 @@ impl Kitwm {
         }
     }
 
+    const ANR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    const ANR_SNOOZE: std::time::Duration = std::time::Duration::from_secs(20);
+
     pub fn anr_wait_client(&mut self, client_id: u64) {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let until = std::time::Instant::now() + Self::ANR_SNOOZE;
         self.anr_snooze_until.insert(client_id, until);
         self.anr_ping_pending.remove(&client_id);
         if self.anr_active.as_ref().is_some_and(|a| a.client_id == client_id) {
@@ -9456,7 +9467,7 @@ impl Kitwm {
 
     pub fn tick_anr(&mut self) {
         const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-        const ANR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let anr_timeout = Self::ANR_TIMEOUT;
         let now = std::time::Instant::now();
         if now.saturating_duration_since(self.anr_last_check) < PING_INTERVAL {
             return;
@@ -9487,7 +9498,7 @@ impl Kitwm {
                     continue;
                 }
                 if let Some(&sent_at) = self.anr_ping_pending.get(&client.id) {
-                    if now.saturating_duration_since(sent_at) >= ANR_TIMEOUT {
+                    if now.saturating_duration_since(sent_at) >= anr_timeout {
                         let replace = oldest_frozen
                             .as_ref()
                             .is_none_or(|(_, prev, _)| sent_at < *prev);
