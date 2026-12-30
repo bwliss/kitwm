@@ -80,6 +80,10 @@ pub struct ClientEntry {
 
     pub floating: bool,
 
+    /// Floating only because of what the window is (a dialog, a fixed size), not
+    /// because someone asked. It joins the layout again if that changes.
+    pub auto_floating: bool,
+
     pub fullscreen: bool,
 
     pub maximized: bool,
