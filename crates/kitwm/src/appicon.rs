@@ -164,14 +164,20 @@ fn parse_desktop_file(path: &Path) -> Option<(Option<String>, Option<String>)> {
     (icon.is_some() || wm_class.is_some()).then_some((icon, wm_class))
 }
 
-pub fn desktop_display_name(app_id: &str) -> Option<String> {
+static DISPLAY_NAMES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// The name of an app that was already looked up, without reading the disk.
+pub fn known_display_name(app_id: &str) -> Option<String> {
+    DISPLAY_NAMES.lock().unwrap().get(app_id).cloned().flatten()
+}
+
+fn look_up_display_name(app_id: &str) -> Option<String> {
     if app_id.is_empty() {
         return None;
     }
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, Option<String>>>,
-    > = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cache = &*DISPLAY_NAMES;
     if let Some(hit) = cache.lock().unwrap().get(app_id) {
         return hit.clone();
     }
@@ -497,7 +503,36 @@ pub fn resolve_name(name: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>
     load_icon_file(&path).map(Arc::new)
 }
 
-pub fn resolve(app_id: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>> {
+/// What was found out about an app in the background.
+pub struct LoadedIcon {
+    pub app_id: String,
+    /// The icon themes it was looked up in.
+    pub themes: Vec<String>,
+    pub icon: Option<Arc<DecodedIcon>>,
+}
+
+/// Looks up an app's icon and name on another thread. It searches the disk and decodes a
+/// picture, which takes long enough to drop several frames right when a window opens.
+pub fn load_in_background(
+    app_id: String,
+    themes: Vec<String>,
+    done: smithay::reexports::calloop::channel::Sender<LoadedIcon>,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("kit-app-icon".into())
+        .spawn(move || {
+            look_up_display_name(&app_id);
+            let icon = resolve(&app_id, &themes);
+            let _ = done.send(LoadedIcon {
+                app_id,
+                themes,
+                icon,
+            });
+        })
+        .map(drop)
+}
+
+fn resolve(app_id: &str, preferred: &[String]) -> Option<Arc<DecodedIcon>> {
     let icon_name = desktop_icon_name(app_id)?;
     resolve_name(&icon_name, preferred)
 }

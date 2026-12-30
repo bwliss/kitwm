@@ -59,6 +59,8 @@ Forgejo `buwryy/kitwm` is canonical; GitHub is a mirror only.
   hotspot (Roblox's shift lock icon is one).
 - X11 windows may ask for fullscreen before they map (GPU Screen Recorder's
   overlay), and invisible probe windows are answered with the output's centre.
+- Nothing may read the disk while a frame is drawn. App icons and names are looked
+  up by `appicon::load_in_background`.
 - VT switching goes libseat -> logind SwitchTo -> VT_ACTIVATE, all logged.
 
 ## Reference material

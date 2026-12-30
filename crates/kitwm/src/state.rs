@@ -139,6 +139,9 @@ pub struct Kitwm {
         String,
         Option<std::sync::Arc<crate::appicon::DecodedIcon>>,
     >,
+    /// Apps whose icon is being looked up.
+    pub icons_loading: std::collections::HashSet<String>,
+    pub icon_loads: Option<calloop::channel::Sender<crate::appicon::LoadedIcon>>,
 
     pub xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState,
 
@@ -770,6 +773,8 @@ impl Kitwm {
             toplevel_icon_manager,
             protocol_icons: std::collections::HashMap::new(),
             icon_cache: std::collections::HashMap::new(),
+            icons_loading: std::collections::HashSet::new(),
+            icon_loads: Self::init_icon_loads(event_loop),
             xwayland_shell_state,
             xwayland_keyboard_grab_state,
             xwm: None,
@@ -967,6 +972,31 @@ impl Kitwm {
             ext_workspace_state,
             output_management_state: Default::default(),
         }
+    }
+
+    fn init_icon_loads(
+        event_loop: &EventLoop<Self>,
+    ) -> Option<calloop::channel::Sender<crate::appicon::LoadedIcon>> {
+        let (sender, source) = calloop::channel::channel();
+        event_loop
+            .handle()
+            .insert_source(source, |event, _, state| {
+                if let calloop::channel::Event::Msg(loaded) = event {
+                    state.icon_loaded(loaded);
+                }
+            })
+            .inspect_err(|err| tracing::warn!(?err, "failed to register the icon channel"))
+            .ok()?;
+        Some(sender)
+    }
+
+    fn icon_loaded(&mut self, loaded: crate::appicon::LoadedIcon) {
+        self.icons_loading.remove(&loaded.app_id);
+        // Looked up again if the icon theme changed in the meantime.
+        if loaded.themes == self.settings.appearance.icon_theme_priority {
+            self.icon_cache.insert(loaded.app_id, loaded.icon);
+        }
+        self.mark_dirty();
     }
 
     fn init_ipc(event_loop: &mut EventLoop<Self>) -> Option<kit_ipc::Server> {

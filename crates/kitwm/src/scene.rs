@@ -554,19 +554,29 @@ fn refresh_window_chrome(
                         _ => None,
                     })
                 .or_else(|| {
-                        let cached = state.icon_cache.get(&app_id).cloned();
-                        match cached {
-                            Some(v) => v,
-                            None => {
-                                let v = crate::appicon::resolve(
-                                    &app_id,
-                                    &state.settings.appearance.icon_theme_priority,
-                                );
-                                state.icon_cache.insert(app_id.clone(), v.clone());
-                                v
+                        if let Some(known) = state.icon_cache.get(&app_id) {
+                            return known.clone();
+                        }
+                        if !app_id.is_empty() && state.icons_loading.insert(app_id.clone()) {
+                            let started = state.icon_loads.clone().is_some_and(|done| {
+                                crate::appicon::load_in_background(
+                                    app_id.clone(),
+                                    state.settings.appearance.icon_theme_priority.clone(),
+                                    done,
+                                )
+                                .is_ok()
+                            });
+                            if !started {
+                                state.icons_loading.remove(&app_id);
+                                state.icon_cache.insert(app_id.clone(), None);
                             }
                         }
+                        None
                     });
+                let loading = resolved.is_none() && state.icons_loading.contains(&app_id);
+                // Without an icon a letter is drawn as soon as that is known.
+                just_resolved_icon = client.titlebar.icon_loading && !loading;
+                client.titlebar.icon_loading = loading;
                 if let Some(icon) = resolved {
                     client.titlebar.icon = Some(icon);
                     client.titlebar.icon_app_id = app_id.clone();
