@@ -51,6 +51,8 @@ Forgejo `buwryy/kitwm` is canonical; GitHub is a mirror only.
   is the shell's job.
 - Binding lookup is last-wins. Backdrop patch captures are sequential
   per entry (band-unified capture erases same-band surfaces).
+- DRM presents through tiled GBM buffers (`scanout.rs`). Asking for LINEAR only
+  puts NVIDIA on the slow CPU readback path; check the log for "zero-copy".
 - XWayland needs its key: the DRM session publishes `DISPLAY` and `XAUTHORITY`
   to systemd/D-Bus (`publish_x11_env`), since the shell launches apps through
   systemd and passes only `DISPLAY` itself. Nested instances must not publish.

@@ -39,6 +39,7 @@ use smithay::{
 use crate::{
     Kitwm,
     handlers::output_management::{HeadInfo, HeadMode},
+    scanout::try_gbm_present,
 };
 
 enum Interface {
@@ -540,121 +541,6 @@ fn preferred_render_node() -> Option<smithay::reexports::drm::node::DrmNode> {
     }
 }
 
-struct GbmPresent {
-    _allocator: smithay::backend::allocator::gbm::GbmAllocator<std::fs::File>,
-    _buffers: Vec<smithay::backend::allocator::gbm::GbmBuffer>,
-    textures: Vec<VulkanTexture>,
-    framebuffers: Vec<smithay::reexports::drm::control::framebuffer::Handle>,
-}
-
-fn try_gbm_present(
-    card: &Card,
-    renderer: &mut glint::vulkan::NativeRenderer,
-    width: u32,
-    height: u32,
-    format: smithay::backend::allocator::Fourcc,
-    depth: u32,
-    bpp: u32,
-) -> Option<GbmPresent> {
-    use smithay::backend::allocator::{
-        Modifier,
-        dmabuf::AsDmabuf as _,
-        gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
-    };
-    use smithay::utils::Physical;
-    use smithay::backend::renderer::{Bind as _, Frame as _, Renderer as _};
-    let probe = |renderer: &mut glint::vulkan::NativeRenderer| -> Option<GbmPresent> {
-        let device = GbmDevice::new(card.0.try_clone().ok()?).ok()?;
-        let flags = GbmBufferFlags::SCANOUT | GbmBufferFlags::RENDERING;
-        let mut allocator = GbmAllocator::new(device, flags);
-        let mut buffers = Vec::new();
-        let mut textures = Vec::new();
-        let mut framebuffers = Vec::new();
-        for _ in 0..3 {
-            let bo = allocator
-                .create_buffer_with_flags(
-                    width,
-                    height,
-                    format,
-                    &[Modifier::Linear],
-                    flags,
-                )
-                .ok()?;
-            let fb = card.add_framebuffer(&bo, depth, bpp).ok()?;
-            let dmabuf = bo.export().ok()?;
-            let texture = renderer.vulkan_mut().import_dmabuf_as_target(&dmabuf).ok()?;
-            buffers.push(bo);
-            textures.push(texture);
-            framebuffers.push(fb);
-        }
-
-        let size_i = Size::<i32, Physical>::from((width as i32, height as i32));
-        let sync = {
-            let mut fb = renderer.bind(&mut textures[0]).ok()?;
-
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut frame = loop {
-                let _ = renderer.poll_shader_preparation();
-                match renderer.render(&mut fb, size_i, Transform::Normal) {
-                    Ok(frame) => break frame,
-                    Err(err) if err.is_busy() && std::time::Instant::now() < deadline => {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    Err(err) => {
-                        atomical::log_warn_ii!("kitwm: GBM probe render failed: {err:?}");
-                        return None;
-                    }
-                }
-            };
-            frame
-                .clear(
-                    [0.055, 0.055, 0.065, 1.0].into(),
-                    &[Rectangle::from_size(size_i)],
-                )
-                .ok()?;
-            frame.finish().ok()?
-        };
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !sync.is_reached() {
-            if std::time::Instant::now() >= deadline {
-                atomical::log_warn_ii!("kitwm: GBM probe sync timed out; using readback present");
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        let region = Rectangle::<i32, Buffer>::from_size(Size::<i32, Buffer>::from((1, 1)));
-        let mapping = renderer.copy_texture(&textures[0], region, Fourcc::Argb8888).ok()?;
-        let pixels = renderer.map_texture(&mapping).ok()?;
-
-        let ok = pixels.len() >= 4
-            && pixels[3] == 255
-            && pixels[..3].iter().all(|&v| v <= 90)
-            && (i32::from(pixels[0].max(pixels[1]).max(pixels[2]))
-                - i32::from(pixels[0].min(pixels[1]).min(pixels[2])))
-                <= 32;
-        if !ok {
-            atomical::log_warn_ii!("kitwm: GBM probe pixel mismatch {pixels:?}; using readback present");
-            return None;
-        }
-        Some(GbmPresent {
-            _allocator: allocator,
-            _buffers: buffers,
-            textures,
-            framebuffers,
-        })
-    };
-    match probe(renderer) {
-        Some(gbm) => {
-            atomical::log_prod!("kitwm: GBM zero-copy present active");
-            Some(gbm)
-        }
-        None => {
-            atomical::log_warn_ii!("kitwm: GBM zero-copy present unavailable; using readback present");
-            None
-        }
-    }
-}
-
 fn copy_full_texture(
     renderer: &mut glint::vulkan::NativeRenderer,
     dst: &mut VulkanTexture,
@@ -968,21 +854,12 @@ fn inner(
     } else {
         None
     };
-    let gbm_fourcc = |format: Fourcc| {
-        if format == Fourcc::Xrgb2101010 {
-            smithay::backend::allocator::Fourcc::Xrgb2101010
-        } else {
-            smithay::backend::allocator::Fourcc::Argb8888
-        }
-    };
     let mut gbm_present = try_gbm_present(
         &card,
+        crtc_handle,
         &mut renderer,
-        width,
-        height,
-        gbm_fourcc(target_format),
-        if target_format == Fourcc::Xrgb2101010 { 30 } else { 24 },
-        32,
+        (width, height),
+        target_format,
     );
     if target_format == Fourcc::Xrgb2101010 && gbm_present.is_none() {
         tracing::warn!("10-bit scanout unavailable; falling back to 8-bit sRGB");
@@ -1000,12 +877,10 @@ fn inner(
         };
         gbm_present = try_gbm_present(
             &card,
+            crtc_handle,
             &mut renderer,
-            width,
-            height,
-            smithay::backend::allocator::Fourcc::Argb8888,
-            24,
-            32,
+            (width, height),
+            Fourcc::Argb8888,
         );
     }
 
@@ -1013,7 +888,7 @@ fn inner(
         let direct_copy = renderer.supports_direct_copy(&target, &gbm.textures[0]);
         tracing::info!(direct_copy, "GBM scanout copy mode");
     }
-    if gbm_present.is_none() {
+    let add_dumb_buffers = |buffers: &mut Vec<_>, framebuffers: &mut Vec<_>| {
         for _ in 0..3 {
             let mut dumb = card
                 .create_dumb_buffer((width, height), DrmFourcc::Xrgb8888, 32)
@@ -1024,6 +899,10 @@ fn inner(
             buffers.push(dumb);
             framebuffers.push(fb);
         }
+        anyhow::Ok(())
+    };
+    if gbm_present.is_none() {
+        add_dumb_buffers(&mut buffers, &mut framebuffers)?;
     }
     state.hdr_active = target_format == Fourcc::Xrgb2101010;
 
@@ -1099,18 +978,27 @@ fn inner(
         .map_err(|err| anyhow::anyhow!("inserting the libinput event source: {err:?}"))?;
 
     let saved_crtc = card.get_crtc(crtc_handle).ok();
-    let initial_fb = gbm_present
-        .as_ref()
-        .map(|gbm| gbm.framebuffers[0])
-        .or_else(|| framebuffers.first().copied());
-    card.set_crtc(
-        crtc_handle,
-        initial_fb,
-        (0, 0),
-        &[connector_handle],
-        Some(mode),
-    )
-    .context("setting CRTC")?;
+    let set_initial_crtc = |fb| {
+        card.set_crtc(
+            crtc_handle,
+            Some(fb),
+            (0, 0),
+            &[connector_handle],
+            Some(mode),
+        )
+    };
+    if let Some(gbm) = &gbm_present
+        && let Err(err) = set_initial_crtc(gbm.framebuffers[0])
+    {
+        tracing::warn!(?err, "display refused the zero-copy buffers; using readback present");
+        for fb in gbm_present.take().into_iter().flat_map(|gbm| gbm.framebuffers) {
+            let _ = card.destroy_framebuffer(fb);
+        }
+        add_dumb_buffers(&mut buffers, &mut framebuffers)?;
+    }
+    if gbm_present.is_none() {
+        set_initial_crtc(framebuffers[0]).context("setting CRTC")?;
+    }
     apply_hdr_metadata(&card, connector_handle, hdr_metadata);
     unsafe {
         std::env::set_var("WAYLAND_DISPLAY", &state.socket_name);
@@ -2000,16 +1888,7 @@ fn inner(
         }
         if !presented_via_gbm {
         if buffers.is_empty() {
-            for _ in 0..3 {
-                let mut dumb = card
-                    .create_dumb_buffer((width, height), DrmFourcc::Xrgb8888, 32)
-                    .context("creating lazy dumb buffer")?;
-                let fb = card
-                    .add_framebuffer(&mut dumb, 24, 32)
-                    .context("adding lazy framebuffer")?;
-                buffers.push(dumb);
-                framebuffers.push(fb);
-            }
+            add_dumb_buffers(&mut buffers, &mut framebuffers)?;
         }
         let pitch = buffers[next].pitch() as usize;
         {

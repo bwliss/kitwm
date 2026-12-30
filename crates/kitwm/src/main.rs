@@ -9,6 +9,7 @@ mod bindings;
 mod cursor;
 mod decor;
 mod drm;
+mod scanout;
 mod error_overlay;
 mod expression;
 mod fonts;
