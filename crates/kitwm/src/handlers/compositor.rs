@@ -35,7 +35,7 @@ impl CompositorHandler for Kitwm {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        if !self.surface_commit_is_hidden_window(surface) {
+        if !self.surface_commit_is_hidden_window(surface) && !self.is_pacing_surface(surface) {
             self.mark_dirty();
             self.note_backdrop_commit(surface);
         }
