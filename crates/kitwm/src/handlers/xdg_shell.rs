@@ -239,7 +239,14 @@ impl XdgShellHandler for Kitwm {
 
     fn minimize_request(&mut self, surface: ToplevelSurface) {
         let window = self.managed_window_for_surface(surface.wl_surface());
-        if let Some(window) = window {
+        let Some(window) = window else {
+            return;
+        };
+        if self.close_pending(&window) {
+            // It hides instead of closing, and the closing animation already runs.
+            self.set_minimized(&window, true);
+            self.cancel_closing(&window);
+        } else {
             crate::genie::minimize(self, &window);
         }
     }

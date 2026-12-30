@@ -33,7 +33,10 @@ Forgejo `buwryy/kitwm` is canonical; GitHub is a mirror only.
 - Render order per window (Hyprland): shadow -> backdrop blur -> client
   surface (rounding clip in clip space) -> border/titlebar. Content draws
   at natural texel alignment via the shader clip rect; never crop-resample
-  the source rect (that softens text at fractional scales).
+  the source rect (that softens text at fractional scales). Only an axis where
+  a moving frame is still larger than the new content is stretched to fill it.
+- The opening animation starts with a window's first drawn frame, and the other
+  tiles only make room then. Closing windows leave the layout at once.
 - Animations ease frame rects (goal/current model, Hyprland windowsMove
   semantics): layout changes retarget mid-flight, manual drags/resizes are
   direct (animate_manual_resizes=false in the reference config).

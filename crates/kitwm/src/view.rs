@@ -69,6 +69,33 @@ impl GeometryBias {
     }
 }
 
+/// The surfaces of a window as they were last drawn.
+#[derive(Default)]
+pub struct LastLook {
+    pub stale: bool,
+    pub elements: Vec<
+        smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+            glint::vulkan::NativeRenderer,
+        >,
+    >,
+}
+
+/// A copy of a client has no use for its surfaces and must not keep them alive.
+impl Clone for LastLook {
+    fn clone(&self) -> Self {
+        Self { stale: true, elements: Vec::new() }
+    }
+}
+
+impl std::fmt::Debug for LastLook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LastLook")
+            .field("stale", &self.stale)
+            .field("surfaces", &self.elements.len())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientEntry {
 
@@ -185,9 +212,22 @@ pub struct ClientEntry {
 
     pub first_presented_at: Option<std::time::Instant>,
 
+    /// When the frame before this window's first one was shown. The opening
+    /// animation starts over once that first frame is out, because uploading a
+    /// new window can take longer than a frame.
+    pub first_frame_after: Option<std::time::Instant>,
+
+    /// What the window last looked like. A client that closes by itself takes
+    /// its surface away before there is a chance to animate it.
+    pub last_look: LastLook,
+
     pub game_mode: bool,
 
     pub closing_since: Option<std::time::Instant>,
+
+    /// When the client was asked to close, until it really does. It may refuse, or hide
+    /// in the tray and keep the window for later.
+    pub close_requested_at: Option<std::time::Instant>,
 
     pub maximize_anim: Option<MaximizeAnim>,
 
@@ -321,6 +361,7 @@ impl View {
             .iter()
             .filter(|client| {
                 self.client_visible_on(client, self.active_tags)
+                    && client.closing_since.is_none()
                     && !client.floating
                     && !client.fullscreen
                     && !client.fake_fullscreen
@@ -346,11 +387,26 @@ impl View {
     /// `bar_height` is the part of a cell a titlebar takes from the client.
     #[must_use]
     pub fn placements_for(&self, area: Rect, mask: u32, bar_height: i32) -> Vec<Placement> {
+        self.placements_where(area, mask, bar_height, |_| true)
+    }
+
+    /// The layout as if only the clients `counts` accepts were there. Closing
+    /// windows never count, so the others can take their space right away.
+    #[must_use]
+    pub fn placements_where(
+        &self,
+        area: Rect,
+        mask: u32,
+        bar_height: i32,
+        counts: impl Fn(&ClientEntry) -> bool,
+    ) -> Vec<Placement> {
         let clients: Vec<&ClientEntry> = self
             .clients
             .iter()
             .filter(|client| {
                 self.client_visible_on(client, mask)
+                    && client.closing_since.is_none()
+                    && counts(client)
                     && !client.floating
                     && !client.fullscreen
                     && !client.fake_fullscreen

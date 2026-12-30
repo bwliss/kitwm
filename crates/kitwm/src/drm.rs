@@ -1628,22 +1628,12 @@ fn inner(
             }
 
             let (_open_animating, animating) = {
-                let open_ms = state.settings.effects.open_ms;
+                let now = std::time::Instant::now();
                 let mut open_animating = false;
                 let mut any_animating = false;
                 for client in state.views.iter().flat_map(|view| view.clients.iter()) {
-                    if open_ms > 0
-                        && !open_animating
-                        && !client.noanimation
-                        && !client.game_mode_active()
-                        && (client.first_presented_at.is_none()
-                            || client
-                                .first_presented_at
-                                .or(client.opened_at)
-                                .is_some_and(|t| t.elapsed().as_millis() < u128::from(open_ms)))
-                    {
-                        open_animating = true;
-                    }
+                    open_animating |=
+                        crate::state::window_is_opening(client, &state.settings, now);
                     if client.maximize_anim.is_some()
                         || client.closing_since.is_some()
                         || client.fs_bar.is_some()
@@ -1825,6 +1815,7 @@ fn inner(
             crate::scene::draw_im_popups(&mut renderer, &mut target, state, scale)?;
 
             crate::genie::draw(&mut renderer, &mut target, state, scale, &mut blur)?;
+            crate::scene::remember_window_looks(&mut renderer, state, scale);
             crate::scene::draw_closing(
                 &mut renderer,
                 &mut target,
