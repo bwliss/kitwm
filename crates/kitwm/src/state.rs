@@ -112,6 +112,11 @@ fn write_xwayland_auth(path: &std::path::Path, display: u32) -> std::io::Result<
     file.write_all(&rec)
 }
 
+/// Surface the shell asks for a frame callback on while it animates.
+const PACER_NAMESPACE: &str = "bwliss-pacer";
+/// Surface whose frame callback tells the shell that the shared state changed.
+const WAKE_NAMESPACE: &str = "bwliss-wake";
+
 pub struct Kitwm {
     pub start_time: std::time::Instant,
     pub socket_name: OsString,
@@ -455,6 +460,7 @@ pub struct Kitwm {
     pub hdr_active: bool,
 
     last_layer_frame_sent: std::sync::Mutex<std::time::Instant>,
+    shell_wake: std::cell::Cell<bool>,
 
     python_config: Option<std::process::Child>,
 
@@ -907,6 +913,7 @@ impl Kitwm {
             maximize_capture_available: false,
             hdr_active: false,
             last_layer_frame_sent: std::sync::Mutex::new(std::time::Instant::now()),
+            shell_wake: std::cell::Cell::new(false),
             python_config: None,
             titlebar_drag: None,
             tile_drag: None,
@@ -1720,10 +1727,14 @@ impl Kitwm {
     }
 
     #[must_use]
+    /// Whether a layer is waiting for a frame callback we would send now.
     pub fn layer_callbacks_pending(&self) -> bool {
         self.space.outputs().any(|output| {
             let map = layer_map_for_output(output);
             map.layers().any(|layer| {
+                if layer.namespace() == WAKE_NAMESPACE && !self.shell_wake.get() {
+                    return false;
+                }
                 smithay::wayland::compositor::with_states(layer.wl_surface(), |states| {
                     !states
                         .cached_state
@@ -1732,6 +1743,29 @@ impl Kitwm {
                         .frame_callbacks
                         .is_empty()
                 })
+            })
+        })
+    }
+
+    /// How long until the next layer frame callback is due, if any layer waits for one.
+    pub fn layer_frame_wait(&self) -> Option<std::time::Duration> {
+        self.layer_callbacks_pending().then(|| {
+            let elapsed = self.last_layer_frame_sent.lock().unwrap().elapsed();
+            self.layer_frame_interval().saturating_sub(elapsed)
+        })
+    }
+
+    /// Let the shell know that the shared state changed, so it does not have to poll for it.
+    pub fn wake_shell(&self) {
+        self.shell_wake.set(true);
+    }
+
+    /// The shell's pacing surfaces never draw, so their commits change nothing on screen.
+    pub fn is_pacing_surface(&self, surface: &WlSurface) -> bool {
+        self.space.outputs().any(|output| {
+            layer_map_for_output(output).layers().any(|layer| {
+                layer.wl_surface() == surface
+                    && matches!(layer.namespace(), PACER_NAMESPACE | WAKE_NAMESPACE)
             })
         })
     }
@@ -1751,15 +1785,17 @@ impl Kitwm {
             .unwrap_or(std::time::Duration::from_millis(16))
     }
 
-    pub fn send_layer_frames_paced(&self, _force: bool) -> bool {
-        self.send_layer_frames_paced_covered(_force, false)
+    /// Send layer frame callbacks. `presented` means a frame was just put on screen: the
+    /// display already sets the pace then, and a second limit here would drop callbacks at
+    /// random, because consecutive refreshes are often a hair less than one interval apart.
+    pub fn send_layer_frames_paced(&self, presented: bool) -> bool {
+        self.send_layer_frames_paced_covered(presented, false)
     }
 
-    pub fn send_layer_frames_paced_covered(&self, _force: bool, fullscreen_cover: bool) -> bool {
-        let interval = self.layer_frame_interval();
-        {
+    pub fn send_layer_frames_paced_covered(&self, presented: bool, fullscreen_cover: bool) -> bool {
+        if !presented {
             let last = self.last_layer_frame_sent.lock().unwrap();
-            if last.elapsed() < interval {
+            if last.elapsed() < self.layer_frame_interval().mul_f32(0.9) {
                 return false;
             }
         }
@@ -1789,10 +1825,14 @@ impl Kitwm {
         for output in self.space.outputs() {
             let map = layer_map_for_output(output);
             for band in [Layer::Background, Layer::Bottom, Layer::Top, Layer::Overlay] {
-                if fullscreen_cover && band != Layer::Overlay {
-                    continue;
-                }
                 for layer in map.layers_on(band) {
+                    let pacing = matches!(layer.namespace(), PACER_NAMESPACE | WAKE_NAMESPACE);
+                    if fullscreen_cover && band != Layer::Overlay && !pacing {
+                        continue;
+                    }
+                    if layer.namespace() == WAKE_NAMESPACE && !self.shell_wake.get() {
+                        continue;
+                    }
                     surfaces += 1;
 
                     pending_callbacks += smithay::wayland::compositor::with_states(
@@ -1806,6 +1846,21 @@ impl Kitwm {
                                 .len()
                         },
                     );
+                    if pacing {
+                        // `send_frame` passes over surfaces without a buffer.
+                        smithay::wayland::compositor::with_states(layer.wl_surface(), |states| {
+                            for callback in states
+                                .cached_state
+                                .get::<smithay::wayland::compositor::SurfaceAttributes>()
+                                .current()
+                                .frame_callbacks
+                                .drain(..)
+                            {
+                                callback.done(time.as_millis() as u32);
+                            }
+                        });
+                        continue;
+                    }
                     layer.send_frame(output, time, Some(std::time::Duration::ZERO), |_, _| {
                         Some(output.clone())
                     });
@@ -1815,6 +1870,7 @@ impl Kitwm {
         if Self::zdebug() && pending_callbacks > 0 {
             tracing::debug!(reason, surfaces, pending_callbacks, "send_layer_frames");
         }
+        self.shell_wake.set(false);
         pending_callbacks
     }
 
@@ -5598,6 +5654,8 @@ impl Kitwm {
             }
             s.set_clients(&summaries);
         });
+        drop(writer);
+        self.wake_shell();
     }
 
     pub fn publish_ipc(&self) {

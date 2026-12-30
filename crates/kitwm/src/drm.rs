@@ -1155,7 +1155,6 @@ fn inner(
         .unwrap_or(240);
     let mut capture_index = 0u64;
     let mut frame_number = 0u64;
-    let mut last_idle_frame_send: Option<std::time::Instant> = None;
     let mut last_flip_at: Option<std::time::Instant> = None;
 
     let mut blur = NativeBlur::default();
@@ -1277,7 +1276,10 @@ fn inner(
         } else if state.frame_needed() || crate::keybinds_sync::media_repeat_active() {
             Duration::from_millis(1)
         } else {
-            Duration::from_millis(50)
+            state
+                .layer_frame_wait()
+                .unwrap_or(Duration::from_millis(50))
+                .clamp(Duration::from_micros(200), Duration::from_millis(50))
         };
         event_loop
             .dispatch(Some(dispatch_timeout), state)
@@ -1522,14 +1524,9 @@ fn inner(
         let mut did_cursor_only = false;
         if state.session_locked && !state.frame_needed() {
 
-            let refresh_hz = u64::from(mode.vrefresh().max(1));
-            let interval = Duration::from_millis((1000 + refresh_hz - 1) / refresh_hz);
-            let callback_due = last_idle_frame_send
-                .map_or(true, |sent_at| sent_at.elapsed() >= interval);
-            if callback_due {
-                last_idle_frame_send = Some(std::time::Instant::now());
+            if state.layer_callbacks_pending() {
                 let covered = state.fullscreen_opaque_cover(&output);
-                state.send_layer_frames_paced_covered(true, covered);
+                state.send_layer_frames_paced_covered(false, covered);
                 let _ = state.display_handle.flush_clients();
             }
             continue;
@@ -1595,14 +1592,9 @@ fn inner(
             state.prune_dead_windows();
             if !state.frame_needed() {
 
-                let refresh_hz = u64::from(mode.vrefresh().max(1));
-                let interval = Duration::from_millis((1000 + refresh_hz - 1) / refresh_hz);
-                let callback_due = last_idle_frame_send
-                    .map_or(true, |sent_at| sent_at.elapsed() >= interval);
-                if callback_due {
-                    last_idle_frame_send = Some(std::time::Instant::now());
+                if state.layer_callbacks_pending() {
                     let covered = state.fullscreen_opaque_cover(&output);
-                    state.send_layer_frames_paced_covered(true, covered);
+                    state.send_layer_frames_paced_covered(false, covered);
                     let _ = state.display_handle.flush_clients();
                 }
                 continue;

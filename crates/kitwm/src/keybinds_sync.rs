@@ -307,6 +307,7 @@ pub fn try_dispatch_media_key(state: &mut Kitwm, action: &str, args: &[String]) 
             }
         }
     }
+    state.wake_shell();
     let atomical_arc = state.atomical.clone();
     match media {
         MediaAction::VolumeDelta(delta) => {
