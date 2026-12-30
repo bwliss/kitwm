@@ -4118,6 +4118,7 @@ impl Kitwm {
                 )
             })
             .collect();
+        let x11_ids = self.managed_x11_ids();
         for view in &mut self.views {
             let active = view.active_tags;
             for client in &mut view.clients {
@@ -4125,7 +4126,10 @@ impl Kitwm {
                 let rule = settings.rule_for(&app_id, &title);
 
                 let buffer_sized = uses_buffer_content_size(&app_id);
-                client.floating = floats_by_default(&settings, rule.as_ref(), &client.window);
+                client.floating =
+                    floats_by_default(&settings, rule.as_ref(), &client.window, &x11_ids);
+                client.auto_floating = client.floating
+                    && floats_by_nature(&settings, rule.as_ref());
                 client.fullscreen = !buffer_sized
                     && rule.as_ref().and_then(|r| r.fullscreen).unwrap_or(false);
                 if client.fullscreen {
@@ -4377,7 +4381,13 @@ impl Kitwm {
         self.next_client_id += 1;
         let (title, app_id) = window_title(&window);
         let rule = self.settings.rule_for(&app_id, &title);
-        let floating = floats_by_default(&self.settings, rule.as_ref(), &window);
+        let floating = floats_by_default(
+            &self.settings,
+            rule.as_ref(),
+            &window,
+            &self.managed_x11_ids(),
+        );
+        let auto_floating = floating && floats_by_nature(&self.settings, rule.as_ref());
         let client_side = window
             .toplevel()
             .is_some_and(|toplevel| {
@@ -4460,6 +4470,7 @@ impl Kitwm {
             window: window.clone(),
             tags,
             floating,
+            auto_floating,
             fullscreen,
             maximized: !buffer_sized
                 && rule
@@ -4601,6 +4612,16 @@ impl Kitwm {
         if visible_now && allow_focus {
             self.focus_window(Some(window));
         }
+    }
+
+    /// The X11 windows that are shown as windows of their own.
+    fn managed_x11_ids(&self) -> std::collections::HashSet<u32> {
+        self.views
+            .iter()
+            .flat_map(|view| view.clients.iter())
+            .filter_map(|client| client.window.x11_surface())
+            .map(|surface| surface.window_id())
+            .collect()
     }
 
     #[must_use]
@@ -4795,7 +4816,9 @@ impl Kitwm {
         });
         let (title, app_id) = window_title(window);
         let rule = self.settings.rule_for(&app_id, &title);
-        let floating = floats_by_default(&self.settings, rule.as_ref(), window);
+        let floating =
+            floats_by_default(&self.settings, rule.as_ref(), window, &self.managed_x11_ids());
+        let auto_floating = floating && floats_by_nature(&self.settings, rule.as_ref());
         let Some(client) = self
             .views
             .iter_mut()
@@ -4814,6 +4837,7 @@ impl Kitwm {
             relayout = !client.floating;
         }
         if !client.placed {
+            client.auto_floating = auto_floating;
             if client.floating != floating {
                 client.floating = floating;
                 if floating {
@@ -4835,6 +4859,13 @@ impl Kitwm {
                 relayout = true;
             }
             client.placed = has_buffer;
+        } else if client.auto_floating && client.floating && !floating {
+            // It opened at a fixed size, like a splash screen, and can be resized now.
+            client.floating = false;
+            client.auto_floating = false;
+            client.initial_placement = false;
+            client.float_size = None;
+            relayout = true;
         }
         // X11 reports unmapping itself.
         let unmapped = client.placed && !has_buffer && window.x11_surface().is_none();
@@ -7627,6 +7658,7 @@ impl Kitwm {
                 .find(|client| client.window == focused)
             {
                 client.floating = !client.floating;
+                client.auto_floating = false;
                 break;
             }
         }
@@ -8964,6 +8996,7 @@ impl Kitwm {
                     for client in &mut view.clients {
                         if visible.contains(&client.window) {
                             client.floating = any_tiled;
+                            client.auto_floating = false;
                         }
                     }
                 }
@@ -9893,13 +9926,19 @@ pub fn window_size_limits(window: &Window) -> (Size<i32, Logical>, Size<i32, Log
 
 /// Windows that make no sense in a grid cell: dialogs, and anything that can't be resized.
 #[must_use]
-pub fn window_wants_float(window: &Window) -> bool {
+pub fn window_wants_float(
+    window: &Window,
+    x11_ids: &std::collections::HashSet<u32>,
+) -> bool {
     if window_uses_buffer_content_size(window) {
         return true;
     }
     if let Some(x11) = window.x11_surface() {
         use smithay::xwayland::xwm::WmWindowType;
-        if x11.is_transient_for().is_some()
+        // Some toolkits point this at the root window or a hidden leader window.
+        if x11
+            .is_transient_for()
+            .is_some_and(|parent| parent != x11.window_id() && x11_ids.contains(&parent))
             || x11.is_modal()
             || x11
                 .window_type()
@@ -9926,9 +9965,19 @@ fn floats_by_default(
     settings: &crate::settings::Settings,
     rule: Option<&crate::settings::RuleConfig>,
     window: &Window,
+    x11_ids: &std::collections::HashSet<u32>,
 ) -> bool {
-    rule.and_then(|rule| rule.floating)
-        .unwrap_or_else(|| settings.appearance.layout == "floating" || window_wants_float(window))
+    rule.and_then(|rule| rule.floating).unwrap_or_else(|| {
+        settings.appearance.layout == "floating" || window_wants_float(window, x11_ids)
+    })
+}
+
+/// Whether nobody decided if this window floats, so its own properties do.
+fn floats_by_nature(
+    settings: &crate::settings::Settings,
+    rule: Option<&crate::settings::RuleConfig>,
+) -> bool {
+    rule.and_then(|rule| rule.floating).is_none() && settings.appearance.layout != "floating"
 }
 
 /// Places a window in its cell. The cell always wins over the window's minimum
