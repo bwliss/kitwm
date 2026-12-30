@@ -507,10 +507,6 @@ fn refresh_window_chrome(
             let Some(frame) = client.frame.as_ref() else {
                 continue;
             };
-            if client.first_presented_at.is_none() && window_has_buffer(&client.window) {
-                client.first_presented_at = Some(std::time::Instant::now());
-            }
-
             let fs_pseudo_bar = frame.bar.is_none() && client.fullscreen;
             let Some(bar) = frame.bar.or_else(|| {
                 fs_pseudo_bar.then_some(smithay::utils::Rectangle::new(
@@ -1500,18 +1496,14 @@ fn remap_content_dst(
     {
         return dst;
     }
+    let mut rx = f64::from(visual.size.w) / f64::from(content.size.w);
+    let mut ry = f64::from(visual.size.h) / f64::from(content.size.h);
     if natural {
-        return Rectangle::new(
-            (
-                dst.loc.x + visual.loc.x - content.loc.x,
-                dst.loc.y + visual.loc.y - content.loc.y,
-            )
-                .into(),
-            dst.size,
-        );
+        // The content already has its final size. A frame that is still growing
+        // uncovers it; one that is still shrinking would show an empty edge.
+        rx = rx.max(1.0);
+        ry = ry.max(1.0);
     }
-    let rx = f64::from(visual.size.w) / f64::from(content.size.w);
-    let ry = f64::from(visual.size.h) / f64::from(content.size.h);
     Rectangle::new(
         (
             visual.loc.x + ((dst.loc.x - content.loc.x) as f64 * rx).round() as i32,
@@ -5627,6 +5619,59 @@ pub fn draw_layers(
     Ok(())
 }
 
+/// Where a window's surface starts, seen from the corner of its frame.
+fn origin_in_outer(
+    window: &smithay::desktop::Window,
+    frame: &crate::view::WindowFrame,
+    scale: f64,
+) -> Point<i32, Physical> {
+    let offset = frame.content.loc - frame.outer().loc - crate::state::window_inset(window);
+    (
+        (f64::from(offset.x) * scale).round() as i32,
+        (f64::from(offset.y) * scale).round() as i32,
+    )
+        .into()
+}
+
+/// Keeps what each window on screen looks like, for when its client is gone.
+pub fn remember_window_looks(
+    renderer: &mut glint::vulkan::NativeRenderer,
+    state: &mut Kitwm,
+    scale: f64,
+) {
+    if state.settings.effects.close_ms == 0 {
+        return;
+    }
+    for view in &mut state.views {
+        for index in 0..view.clients.len() {
+            let client = &view.clients[index];
+            if client.closing_since.is_some() {
+                continue;
+            }
+            let shown = !client.minimized && view.client_visible_on(client, view.active_tags);
+            let client = &mut view.clients[index];
+            if !shown {
+                // Holding on to its buffers would keep the client from reusing them.
+                client.last_look.elements.clear();
+                client.last_look.stale = true;
+                continue;
+            }
+            if !client.last_look.stale || !window_has_buffer(&client.window) {
+                continue;
+            }
+            let Some(frame) = client.frame.as_ref() else {
+                continue;
+            };
+            let origin = origin_in_outer(&client.window, frame, scale);
+            let (elements, _) = safe_window_elements(renderer, &client.window, origin, scale);
+            if !elements.is_empty() {
+                client.last_look.elements = elements;
+                client.last_look.stale = false;
+            }
+        }
+    }
+}
+
 pub fn draw_closing(
     renderer: &mut glint::vulkan::NativeRenderer,
     target: &mut glint::vulkan::VulkanTexture,
@@ -5677,16 +5722,7 @@ pub fn draw_closing(
             let Some(frame) = client.frame.as_ref() else {
                 continue;
             };
-            let inset = crate::state::window_inset(&client.window);
-            let origin: Point<i32, Physical> = (
-                ((f64::from(frame.content.loc.x - frame.outer().loc.x - inset.x)) * scale).round()
-                    as i32,
-                ((f64::from(
-                    (frame.content.loc.y - frame.outer().loc.y) - inset.y,
-                )) * scale)
-                    .round() as i32,
-            )
-                .into();
+            let origin = origin_in_outer(&client.window, frame, scale);
             ghosts.push(Ghost {
                 window: client.window.clone(),
                 rect: phys_rect(frame.outer(), scale),
@@ -5737,8 +5773,17 @@ pub fn draw_closing(
                 >,
             > = ghost
                 .window
-                .render_elements(renderer, ghost.origin, Scale::from(scale), live_alpha);
+                .render_elements(renderer, ghost.origin, Scale::from(scale), 1.0);
             elements.reverse();
+            if elements.is_empty()
+                && let Some(client) = state
+                    .views
+                    .iter_mut()
+                    .flat_map(|view| view.clients.iter_mut())
+                    .find(|client| client.window == ghost.window)
+            {
+                elements = std::mem::take(&mut client.last_look.elements);
+            }
             let mut captured = false;
             if elements.is_empty()
                 && let Some(clean_tex) = clean
@@ -5880,10 +5925,10 @@ pub fn draw_closing(
                     };
                     let capture_full = [Rectangle::from_size(render_size)];
                     frame.clear([0.0, 0.0, 0.0, 0.0].into(), &capture_full)?;
+                    frame.set_content_alpha(live_alpha);
                     for element in &elements {
                         draw_element(&mut frame, element, &capture_full, scale, None)?;
                     }
-                    frame.set_content_alpha(live_alpha);
                     if let Some(element) = &bar_element {
                         draw_element(&mut frame, element, &capture_full, scale, None)?;
                     }
@@ -6740,6 +6785,17 @@ mod tests {
         let cropped = remap_content_dst(element, content, content, true);
         assert_eq!(cropped.loc, element.loc);
         assert_eq!(cropped.size, buffer);
+    }
+
+    #[test]
+    fn content_covers_a_frame_that_is_still_shrinking() {
+        let at = |w, h| Rectangle::<i32, Physical>::new((100, 50).into(), (w, h).into());
+        let buffer = at(600, 400);
+
+        // Wider than the content: fills the frame. Lower: is cut off, not squeezed.
+        let drawn = remap_content_dst(buffer, buffer, at(900, 200), true);
+        assert_eq!(drawn, at(900, 400));
+        assert_eq!(remap_content_dst(buffer, buffer, buffer, true), buffer);
     }
 
     #[test]

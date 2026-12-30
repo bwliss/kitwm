@@ -4364,12 +4364,15 @@ impl Kitwm {
             scroller_proportion: 0.0,
             opened_at: Some(std::time::Instant::now()),
             first_presented_at: None,
+            first_frame_after: None,
+            last_look: crate::view::LastLook::default(),
             z_order: 0,
             game_mode: rule
                 .as_ref()
                 .and_then(|rule| rule.game_mode)
                 .unwrap_or(false),
             closing_since: None,
+            close_requested_at: None,
             fs_since: None,
             maximize_anim: None,
             fs_bar: None,
@@ -4546,7 +4549,19 @@ impl Kitwm {
         // X11 reports unmapping itself.
         let unmapped = client.placed && !has_buffer && window.x11_surface().is_none();
         let visibility_changed = client.unmapped != unmapped;
+        if visibility_changed && unmapped && can_animate_close(&self.settings, client) {
+            // Fades out like a closing window. `finish_closing` finds out
+            // whether the client only hid it.
+            client.closing_since = Some(std::time::Instant::now());
+            client.close_requested_at = client.closing_since;
+            self.focus_after_close(window);
+            self.arrange_views();
+            return;
+        }
         client.unmapped = unmapped;
+        if visibility_changed && !unmapped {
+            client.first_presented_at = None;
+        }
 
         if relayout || visibility_changed {
             self.arrange_views();
@@ -5020,9 +5035,61 @@ impl Kitwm {
     }
 
     pub fn finish_closing(&mut self, window: &Window) {
+        /// Time a client gets to close before its window is shown again.
+        const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+        use smithay::utils::IsAlive as _;
+        let refused = self
+            .client_for(window)
+            .and_then(|client| client.close_requested_at)
+            .filter(|_| window.alive());
+        if let Some(asked) = refused {
+            if crate::scene::window_has_buffer(window) && asked.elapsed() < CLOSE_GRACE {
+                return;
+            }
+            self.cancel_closing(window);
+            return;
+        }
         self.closing_snapshots.retain(|(w, _)| w != window);
         self.detach_window(window);
         self.arrange_views();
+    }
+
+    /// Takes back a window that did not close. It shows again unless its client hid it.
+    pub fn cancel_closing(&mut self, window: &Window) {
+        self.closing_snapshots.retain(|(w, _)| w != window);
+        let Some(client) = self
+            .views
+            .iter_mut()
+            .flat_map(|view| view.clients.iter_mut())
+            .find(|client| &client.window == window)
+        else {
+            return;
+        };
+        client.closing_since = None;
+        client.close_requested_at = None;
+        // It has faded already. Noted here, so that hiding does not count as news and make it
+        // fade a second time.
+        client.unmapped = client.placed
+            && window.x11_surface().is_none()
+            && !crate::scene::window_has_buffer(window);
+        self.update_window_constraints(window);
+        self.arrange_views();
+        if self
+            .client_for(window)
+            .is_some_and(|client| !client.unmapped && !client.minimized)
+            && crate::scene::window_has_buffer(window)
+        {
+            self.focus_window(Some(window.clone()));
+        }
+        self.publish_ipc();
+    }
+
+    /// Whether a window is fading out after it was asked to close.
+    #[must_use]
+    pub fn close_pending(&self, window: &Window) -> bool {
+        self.client_for(window)
+            .is_some_and(|client| client.close_requested_at.is_some())
     }
 
     pub fn prune_dead_windows(&mut self) {
@@ -5032,6 +5099,8 @@ impl Kitwm {
             .iter()
             .flat_map(|view| view.clients.iter())
             .filter(|client| !client.window.alive())
+            // Already on its way out: `finish_closing` drops it when it has faded.
+            .filter(|client| client.closing_since.is_none() || client.close_requested_at.is_some())
             .map(|client| client.window.clone())
             .collect();
         let mut changed = false;
@@ -5175,10 +5244,10 @@ impl Kitwm {
                     !client.noanimation,
                     client.game_mode_active(),
                     client.frame.is_some(),
-                    client.closing_since.is_some(),
+                    client.closing_since.is_some() || !client.last_look.elements.is_empty(),
                 )
             });
-        let Some((animation_allowed, game_mode, has_frame, already_closing)) = found else {
+        let Some((animation_allowed, game_mode, has_frame, has_ghost)) = found else {
 
             if let Some(x11) = window.x11_surface() {
                 let id = x11.window_id();
@@ -5197,15 +5266,17 @@ impl Kitwm {
             && animation_allowed
             && !game_mode
             && has_frame
-            && (window.alive() || already_closing);
+            && (window.alive() || has_ghost);
         if animate_close {
             for view in &mut self.views {
                 for client in &mut view.clients {
-                    if &client.window == window && client.closing_since.is_none() {
-                        client.closing_since = Some(std::time::Instant::now());
+                    if &client.window == window {
+                        client.close_requested_at = None;
+                        client.closing_since.get_or_insert_with(std::time::Instant::now);
                     }
                 }
             }
+            self.focus_after_close(window);
             self.arrange_views();
             return;
         }
@@ -5504,15 +5575,6 @@ impl Kitwm {
         {
             return true;
         }
-        let open_ms = self.settings.effects.open_ms;
-
-        let open_window_ms = self
-            .settings
-            .effects
-            .open_curve
-            .to_curve_kind()
-            .settle_duration(std::time::Duration::from_millis(open_ms))
-            .as_millis();
         self.views
             .iter()
             .flat_map(|view| view.clients.iter())
@@ -5529,16 +5591,7 @@ impl Kitwm {
                         ))
                         .is_some()
                     || client.closing_since.is_some()
-                    || (open_ms > 0
-                        && !client.noanimation
-                        && !client.game_mode_active()
-                        && (client.first_presented_at.is_none()
-                            || open_start(client).is_some_and(|t| {
-                                now.checked_duration_since(t)
-                                    .unwrap_or_default()
-                                    .as_millis()
-                                    < open_window_ms
-                            })))
+                    || window_is_opening(client, &self.settings, now)
             })
     }
 
@@ -5600,7 +5653,25 @@ impl Kitwm {
                 } else {
                     0
                 };
-                for placement in view.placements_for(area, mask, cell_bar) {
+                // A new window is told its cell at once, but the others only make
+                // room when it has something to show.
+                let mut placements = view.placements_for(area, mask, cell_bar);
+                let waiting: Vec<_> = placements
+                    .iter()
+                    .map(|placement| placement.id)
+                    .filter(|id| {
+                        view.client(*id)
+                            .is_some_and(|client| !crate::scene::window_has_buffer(&client.window))
+                    })
+                    .collect();
+                if !waiting.is_empty() {
+                    let shown = view.placements_where(area, mask, cell_bar, |client| {
+                        !waiting.contains(&client.id)
+                    });
+                    placements.retain(|placement| waiting.contains(&placement.id));
+                    placements.extend(shown);
+                }
+                for placement in placements {
                     let Some(client) = view.client(placement.id) else {
                         continue;
                     };
@@ -5903,10 +5974,11 @@ impl Kitwm {
         }
         for view in &mut self.views {
             for client in &mut view.clients {
-                client.frame = wanted
-                    .iter()
-                    .find(|target| target.window == client.window)
-                    .map(|target| target.frame.clone());
+                let target = wanted.iter().find(|target| target.window == client.window);
+                // A closing window has no cell any more and fades out where it was.
+                if target.is_some() || client.closing_since.is_none() {
+                    client.frame = target.map(|target| target.frame.clone());
+                }
             }
         }
 
@@ -5927,9 +5999,11 @@ impl Kitwm {
                     continue;
                 };
                 let suppressed = client.minimized
-                    || client.opened_at.is_some_and(|t| {
-                        t.elapsed() < std::time::Duration::from_millis(800)
-                    })
+                    || client.first_presented_at.is_none()
+                    || (client.floating
+                        && client.opened_at.is_some_and(|t| {
+                            t.elapsed() < std::time::Duration::from_millis(800)
+                        }))
                     || client.closing_since.is_some()
                     || client.maximize_anim.is_some()
                     || client.fullscreen
@@ -6779,10 +6853,11 @@ impl Kitwm {
                     && !client.noanimation
                     && !client.game_mode_active()
                     && (client.first_presented_at.is_none()
-                        || open_start(client).is_some_and(|t| {
-                            t.elapsed().as_millis()
-                                < u128::from(self.settings.effects.open_ms)
-                        }));
+                        || window_is_opening(
+                            client,
+                            &self.settings,
+                            std::time::Instant::now(),
+                        ));
                 if open_pending {
                     continue;
                 }
@@ -7117,16 +7192,34 @@ impl Kitwm {
         use crate::anim_tree::{AnimKey, Leaf};
         let leaf = self.anim.config_for(Leaf::WindowsIn);
         let duration = leaf.duration();
+        let last_present = self.last_present_at;
+        let mut needs_room = false;
         for view in &mut self.views {
-            for client in &mut view.clients {
+            for index in 0..view.clients.len() {
+                let client = &view.clients[index];
                 if client.first_presented_at.is_none() {
-                    continue;
+                    let appears = client.closing_since.is_none()
+                        && !client.minimized
+                        && view.client_visible_on(client, view.active_tags)
+                        && crate::scene::window_has_buffer(&client.window);
+                    if !appears {
+                        continue;
+                    }
+                    let client = &mut view.clients[index];
+                    client.first_presented_at = Some(now);
+                    client.first_frame_after = Some(last_present);
+                    needs_room |= !client.floating;
+                }
+                let client = &mut view.clients[index];
+                if client.first_frame_after.is_some_and(|before| before != last_present) {
+                    client.first_frame_after = None;
+                    client.first_presented_at = Some(now);
                 }
                 let key = AnimKey::new(client.id, Leaf::WindowsIn);
                 if self.anim.get(key).is_some() {
                     continue;
                 }
-                let Some(start) = open_start(client) else {
+                let Some(start) = client.first_presented_at else {
                     continue;
                 };
                 if !leaf.is_instant()
@@ -7140,6 +7233,9 @@ impl Kitwm {
                 let goal = rect_to_geom(frame.content);
                 self.anim.begin_windows_in(client.id, goal, start);
             }
+        }
+        if needs_room {
+            self.arrange_views();
         }
     }
 
@@ -8858,14 +8954,14 @@ impl Kitwm {
                     && client.closing_since.is_none()
                 {
                     client.closing_since = Some(std::time::Instant::now());
+                    client.close_requested_at = client.closing_since;
                 }
             }
         }
     }
 
-    fn close_window(&mut self, window: &Window) {
-        self.begin_close_ghost(window);
-
+    /// Focuses another window on the same workspace when `window` had focus.
+    fn focus_after_close(&mut self, window: &Window) {
         if self.focused.as_ref() == Some(window) {
             let next = self
                 .views
@@ -8885,6 +8981,12 @@ impl Kitwm {
                 .next();
             self.focus_window(next);
         }
+    }
+
+    fn close_window(&mut self, window: &Window) {
+        self.begin_close_ghost(window);
+        self.focus_after_close(window);
+        self.arrange_views();
         if let Some(toplevel) = window.toplevel() {
             toplevel.send_close();
         } else if let Some(x11) = window.x11_surface() {
@@ -9137,15 +9239,45 @@ pub fn window_root_surface(window: &Window) -> Option<WlSurface> {
     window.wl_surface().map(|surface| surface.into_owned())
 }
 
-#[must_use]
+/// Whether there is a picture of this window to fade out, and a wish to.
+fn can_animate_close(
+    settings: &crate::settings::Settings,
+    client: &crate::view::ClientEntry,
+) -> bool {
+    settings.effects.close_ms > 0
+        && !client.noanimation
+        && !client.game_mode_active()
+        && !client.minimized
+        && client.frame.is_some()
+        && !client.last_look.elements.is_empty()
+}
 
-fn open_start(client: &crate::view::ClientEntry) -> Option<std::time::Instant> {
-    match (client.opened_at, client.first_presented_at) {
-        (Some(opened), Some(first)) if first.duration_since(opened) > std::time::Duration::from_millis(250) => {
-            Some(first)
-        }
-        (opened, first) => opened.or(first),
+/// Whether a window's opening animation is still running.
+#[must_use]
+pub fn window_is_opening(
+    client: &crate::view::ClientEntry,
+    settings: &crate::settings::Settings,
+    now: std::time::Instant,
+) -> bool {
+    let effects = &settings.effects;
+    if client.noanimation || client.game_mode_active() {
+        return false;
     }
+    let Some(started) = client.first_presented_at else {
+        return false;
+    };
+    let elapsed = now.checked_duration_since(started).unwrap_or_default();
+    [
+        (effects.open_ms, effects.open_curve),
+        (effects.fade_in_ms, effects.fade_in_curve),
+    ]
+    .into_iter()
+    .any(|(ms, curve)| {
+        ms > 0
+            && !curve
+                .to_curve_kind()
+                .is_settled_at(elapsed, std::time::Duration::from_millis(ms))
+    })
 }
 
 pub fn open_animation_alpha(
@@ -9167,7 +9299,7 @@ pub fn open_animation_alpha(
         return 1.0;
     }
     let kind = easing.to_curve_kind();
-    let Some(started) = open_start(client) else {
+    let Some(started) = client.first_presented_at else {
         return 1.0;
     };
     let elapsed = now.checked_duration_since(started).unwrap_or_default();
@@ -9190,7 +9322,7 @@ pub fn open_animation_scale(
     if ms == 0 || client.noanimation || client.game_mode_active() {
         return 1.0;
     }
-    let Some(started) = open_start(client) else {
+    let Some(started) = client.first_presented_at else {
         return 1.0;
     };
     let elapsed = now.checked_duration_since(started).unwrap_or_default();

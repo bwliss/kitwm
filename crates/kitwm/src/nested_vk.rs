@@ -224,7 +224,6 @@ fn cursor_path_blocked(state: &Kitwm) -> bool {
     {
         return true;
     }
-    let open_ms = state.settings.effects.open_ms;
     state
         .views
         .iter()
@@ -239,12 +238,11 @@ fn cursor_path_blocked(state: &Kitwm) -> bool {
                     &state.settings,
                     std::time::Instant::now(),
                 ) != client.dim_to
-                || (open_ms > 0
-                    && !client.noanimation
-                    && !client.game_mode_active()
-                    && client
-                        .opened_at
-                        .is_some_and(|t| t.elapsed().as_millis() < u128::from(open_ms)))
+                || crate::state::window_is_opening(
+                    client,
+                    &state.settings,
+                    std::time::Instant::now(),
+                )
         })
 }
 
@@ -710,6 +708,7 @@ impl VulkanNested {
             }
             crate::scene::draw_im_popups(&mut self.renderer, target, state, scale)?;
             crate::genie::draw(&mut self.renderer, target, state, scale, &mut self.blur)?;
+            crate::scene::remember_window_looks(&mut self.renderer, state, scale);
             crate::scene::draw_closing(
                 &mut self.renderer,
                 target,

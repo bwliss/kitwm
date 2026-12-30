@@ -61,6 +61,14 @@ impl CompositorHandler for Kitwm {
                 .cloned();
             if let Some(window) = found {
                 window.on_commit();
+                if let Some(client) = self
+                    .views
+                    .iter_mut()
+                    .flat_map(|view| view.clients.iter_mut())
+                    .find(|client| client.window == window)
+                {
+                    client.last_look.stale = true;
+                }
                 self.follow_window_inset(&window);
                 self.hold_layout_size(&window);
                 self.note_window_title(&window);
