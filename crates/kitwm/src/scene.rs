@@ -5074,6 +5074,13 @@ pub fn draw_layers(
             .map(|layer| layer.wl_surface().id())
             .collect();
         state.layer_seen_at.retain(|id, _| alive.contains(id));
+        // invalidate cached backdrops while the background fades in and once it settles at 1.0
+        let bg_fading = entries.iter().any(|entry| entry.fade_alpha < 1.0);
+        if bg_fading || state.xray_bg_fading {
+            state.xray_bg_fading = bg_fading;
+            state.xray_epoch_bg = state.xray_epoch_bg.wrapping_add(1);
+            state.xray_epoch_full = state.xray_epoch_full.wrapping_add(1);
+        }
     }
     let size: smithay::utils::Size<i32, Physical> =
         (target.width as i32, target.height as i32).into();

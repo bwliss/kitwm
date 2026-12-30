@@ -313,6 +313,7 @@ pub struct Kitwm {
 
     pub xray_epoch_bg: u64,
     pub xray_epoch_full: u64,
+    pub xray_bg_fading: bool,
 
     pub xray_blur_bg: Option<
         (
@@ -862,6 +863,7 @@ impl Kitwm {
             backdrop_version: 0,
             xray_epoch_bg: 0,
             xray_epoch_full: 0,
+            xray_bg_fading: false,
             xray_blur_bg: None,
             xray_blur_full: None,
             xray_refreshed_at: None,
