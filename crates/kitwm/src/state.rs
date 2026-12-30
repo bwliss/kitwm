@@ -3456,11 +3456,16 @@ impl Kitwm {
         let (title, app_id) = window_title(window);
         let buffer_sized = uses_buffer_content_size(&app_id);
         let mut changed = false;
+        let mut renamed = false;
         let mut titlebar_changed = false;
         for view in &mut self.views {
             for client in &mut view.clients {
                 if &client.window != window {
                     continue;
+                }
+                if app_id != client.last_app_id {
+                    client.last_app_id = app_id.clone();
+                    renamed = true;
                 }
                 if title != client.last_title {
                     if let Some(handle) = &client.foreign {
@@ -3503,6 +3508,9 @@ impl Kitwm {
         }
         if changed {
             self.emit_window_event("title", window);
+        }
+        if changed || renamed {
+            self.publish_ipc();
         }
         if titlebar_changed {
             self.titlebar_revision = self.titlebar_revision.wrapping_add(1);
@@ -4326,6 +4334,7 @@ impl Kitwm {
             initial_title: title.clone(),
             initial_class: app_id.clone(),
             last_title: title,
+            last_app_id: app_id.clone(),
             style: crate::settings::WindowStyle::default(),
             hover_style: crate::settings::WindowStyle::default(),
             transient_style: crate::settings::WindowStyle::default(),

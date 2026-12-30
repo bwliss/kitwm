@@ -93,6 +93,7 @@ pub struct ClientEntry {
     pub initial_class: String,
 
     pub last_title: String,
+    pub last_app_id: String,
 
     pub style: crate::settings::WindowStyle,
 
