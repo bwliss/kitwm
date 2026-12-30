@@ -273,6 +273,16 @@ impl EmbeddedShell {
         if let Some(explicit) = std::env::var_os("BWLISS_SHELL_LIBRARY") {
             candidates.push(std::path::PathBuf::from(explicit));
         }
+        // The copy installed with this binary comes first. Another install's shell
+        // may be a different build, and it would share this process's GPU device.
+        if let Some(prefix) = std::env::current_exe()
+            .ok()
+            .as_deref()
+            .and_then(|exe| exe.parent()?.parent())
+        {
+            candidates.push(prefix.join("lib/bwliss/libbwliss_shell.so"));
+            candidates.push(prefix.join("lib64/bwliss/libbwliss_shell.so"));
+        }
         if let Some(home) = std::env::var_os("HOME") {
             candidates.push(
                 std::path::PathBuf::from(home).join(".local/lib/bwliss/libbwliss_shell.so"),
@@ -297,7 +307,14 @@ impl EmbeddedShell {
         if !Self::is_bwliss_shell_cmd(command) {
             return None;
         }
-        let (vk_instance, vk_physical_device, vk_device, vk_queue) = ctx.shared_raw_handles()?;
+        // The shell gets its own VkDevice unless sharing is asked for. On one device its
+        // vkDeviceWaitIdle (run whenever a surface closes or resizes) races our submits, which
+        // corrupts the NVIDIA driver's heap, and each side stalls on the other's lock.
+        let shared = if share_vk_device() {
+            Some(ctx.shared_raw_handles()?)
+        } else {
+            None
+        };
         let lib_path = Self::find_lib()?;
         let c_path = std::ffi::CString::new(lib_path.to_str()?).ok()?;
         let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
@@ -327,6 +344,12 @@ impl EmbeddedShell {
         let thread = std::thread::Builder::new()
             .name("bwliss-shell".into())
             .spawn(move || {
+                let Some((vk_instance, vk_physical_device, vk_device, vk_queue)) = shared else {
+                    tracing::info!("running embedded bwliss-shell on its own VkDevice");
+                    let code = run_fn(std::ptr::null(), false);
+                    tracing::info!(code, "embedded bwliss-shell exited");
+                    return;
+                };
                 let inst_exts: Vec<*const core::ffi::c_char> = ctx_clone
                     .enabled_instance_extensions
                     .iter()
@@ -374,6 +397,10 @@ impl EmbeddedShell {
         (self.request_exit)();
         let _ = self.thread.join();
     }
+}
+
+fn share_vk_device() -> bool {
+    std::env::var("KIT_SHARE_VK_DEVICE").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
 }
 
 pub fn run_drm(
