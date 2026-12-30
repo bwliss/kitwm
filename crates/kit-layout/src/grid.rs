@@ -44,8 +44,18 @@ pub(crate) fn arrange(
 
     for (index, rect) in rects.iter_mut().enumerate() {
         let (col, row) = cell(index);
-        let (col_offset, col_length) = col_slices[col];
-        let (row_offset, row_length) = row_slices[row];
+        let (col_offset, mut col_length) = col_slices[col];
+        let (row_offset, mut row_length) = row_slices[row];
+        // The last window takes the cells nothing else fills, so the grid has no hole.
+        if index + 1 == count {
+            if vertical {
+                let (end, length) = row_slices[rows - 1];
+                row_length = end + length - row_offset;
+            } else {
+                let (end, length) = col_slices[cols - 1];
+                col_length = end + length - col_offset;
+            }
+        }
         *rect = Rect::new(
             area.x + col_offset,
             area.y + row_offset,

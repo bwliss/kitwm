@@ -507,9 +507,43 @@ fn grid_exact_zero_gaps() {
             rect(third, 0.0, third, 50.0),
             rect(2.0 * third, 0.0, third, 50.0),
             rect(0.0, 50.0, third, 50.0),
-            rect(third, 50.0, third, 50.0),
+            rect(third, 50.0, 2.0 * third, 50.0),
         ],
     );
+}
+
+#[test]
+fn grid_last_window_fills_the_hole() {
+    let area = rect(0.0, 0.0, 100.0, 100.0);
+    let options = opts();
+
+    check_all(
+        &arrange(LayoutKind::Grid, area, &specs(&[1, 2, 3]), &options),
+        &[
+            rect(0.0, 0.0, 50.0, 50.0),
+            rect(50.0, 0.0, 50.0, 50.0),
+            rect(0.0, 50.0, 100.0, 50.0),
+        ],
+    );
+    check_all(
+        &arrange(LayoutKind::VerticalGrid, area, &specs(&[1, 2, 3]), &options),
+        &[
+            rect(0.0, 0.0, 50.0, 50.0),
+            rect(0.0, 50.0, 50.0, 50.0),
+            rect(50.0, 0.0, 50.0, 100.0),
+        ],
+    );
+
+    for kind in [LayoutKind::Grid, LayoutKind::VerticalGrid] {
+        for count in 1..=12_u64 {
+            let ids: Vec<u64> = (1..=count).collect();
+            let covered: f64 = arrange(kind, area, &specs(&ids), &options)
+                .iter()
+                .map(|cell| cell.w * cell.h)
+                .sum();
+            assert!((covered - 10_000.0).abs() < 1e-6, "{kind:?} {count}: {covered}");
+        }
+    }
 }
 
 #[test]
@@ -539,7 +573,7 @@ fn vertical_grid_exact_zero_gaps() {
             rect(0.0, third, 50.0, third),
             rect(0.0, 2.0 * third, 50.0, third),
             rect(50.0, 0.0, 50.0, third),
-            rect(50.0, third, 50.0, third),
+            rect(50.0, third, 50.0, 2.0 * third),
         ],
     );
 }
@@ -796,7 +830,7 @@ fn new_layouts_exact_nonzero_gaps() {
             rect(40.0, 10.0, 20.0, 35.0),
             rect(70.0, 10.0, 20.0, 35.0),
             rect(10.0, 55.0, 20.0, 35.0),
-            rect(40.0, 55.0, 20.0, 35.0),
+            rect(40.0, 55.0, 50.0, 35.0),
         ],
     );
     check_all(
@@ -811,7 +845,7 @@ fn new_layouts_exact_nonzero_gaps() {
             rect(10.0, 40.0, 35.0, 20.0),
             rect(10.0, 70.0, 35.0, 20.0),
             rect(55.0, 10.0, 35.0, 20.0),
-            rect(55.0, 40.0, 35.0, 20.0),
+            rect(55.0, 40.0, 35.0, 50.0),
         ],
     );
     check_all(
@@ -1566,7 +1600,7 @@ fn grid_grows_tracks_to_fit_minimum_sizes() {
         &[
             rect(0.0, 0.0, 40.0, 30.0),
             rect(40.0, 0.0, 60.0, 30.0),
-            rect(0.0, 30.0, 40.0, 70.0),
+            rect(0.0, 30.0, 100.0, 70.0),
         ],
     );
     check_all(
