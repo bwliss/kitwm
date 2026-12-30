@@ -95,10 +95,28 @@ impl Default for Options {
             drm: false,
             xwayland_display: None,
             lazy_xwayland: env_bool("KIT_LAZY_XWAYLAND", true),
-            embedded_shell: env_bool("KIT_EMBEDDED_SHELL", true),
+            embedded_shell: env_bool("KIT_EMBEDDED_SHELL", !separate_processes_wanted()),
             window_size: None,
         }
     }
+}
+
+/// Whether the "Separate processes" setting is on. The shell then runs outside
+/// the compositor and splits itself up.
+fn separate_processes_wanted() -> bool {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .and_then(|dir| std::fs::read(dir.join("bwliss/preferences.json")).ok())
+        .is_some_and(|bytes| separate_processes_in(&bytes))
+}
+
+fn separate_processes_in(preferences: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(preferences)
+        .ok()
+        .and_then(|prefs| prefs.get("processIsolation")?.as_bool())
+        .unwrap_or(false)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -253,4 +271,17 @@ fn init_logging() {
         "kitwm=info,smithay=warn"
     };
     atomical::logging::tracing_bridge::init_tracing(default_filter);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::separate_processes_in;
+
+    #[test]
+    fn separate_processes_only_when_switched_on() {
+        assert!(separate_processes_in(br#"{"processIsolation":true}"#));
+        assert!(!separate_processes_in(br#"{"processIsolation":false}"#));
+        assert!(!separate_processes_in(b"{}"));
+        assert!(!separate_processes_in(b"not json"));
+    }
 }
