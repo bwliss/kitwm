@@ -457,6 +457,9 @@ pub struct Kitwm {
 
     pub titlebar_drag: Option<crate::titlebar::Drag>,
 
+    /// A grid window being dragged to another place in the grid.
+    pub tile_drag: Option<TileDrag>,
+
     pub titlebar_last_click: Option<(std::time::Instant, Window)>,
 
     pub genie_enabled: bool,
@@ -901,6 +904,7 @@ impl Kitwm {
             last_layer_frame_sent: std::sync::Mutex::new(std::time::Instant::now()),
             python_config: None,
             titlebar_drag: None,
+            tile_drag: None,
             titlebar_last_click: None,
             genie_enabled: false,
             genie_targets: Vec::new(),
@@ -4475,11 +4479,154 @@ impl Kitwm {
             .find(|client| &client.window == window)
     }
 
+    /// Whether this window has a place in a grid. Such a window can't be pulled
+    /// out with the pointer, only moved to another place.
+    #[must_use]
+    pub fn window_is_in_grid(&self, window: &Window) -> bool {
+        self.views.iter().any(|view| {
+            matches!(
+                view.layout,
+                kit_layout::LayoutKind::Grid | kit_layout::LayoutKind::VerticalGrid
+            ) && view.clients.iter().any(|client| {
+                &client.window == window
+                    && !client.floating
+                    && !client.fullscreen
+                    && !client.fake_fullscreen
+            })
+        })
+    }
+
+    /// The window whose cell a point is in, on the output that shows `window`.
+    fn cell_owner_at(
+        &self,
+        window: &Window,
+        point: Point<f64, Logical>,
+    ) -> Option<(kit_layout::ClientId, Window)> {
+        let view = self
+            .views
+            .iter()
+            .find(|view| view.clients.iter().any(|client| &client.window == window))?;
+        let bar = if self.titlebar_style.attached {
+            self.titlebar_style.reserved()
+        } else {
+            0
+        };
+        let placement = view
+            .placements_for(self.layout_area(&view.output)?, view.active_tags, bar)
+            .into_iter()
+            .find(|placement| {
+                let cell = placement.rect;
+                (cell.x..cell.right()).contains(&point.x)
+                    && (cell.y..cell.bottom()).contains(&point.y)
+            })?;
+        let client = view.client(placement.id)?;
+        Some((client.id, client.window.clone()))
+    }
+
+    /// Moves a grid window with the pointer, trading places with whatever window's
+    /// cell the pointer enters.
+    pub fn drag_tile(
+        &mut self,
+        window: &Window,
+        start: Point<f64, Logical>,
+        pointer: Point<f64, Logical>,
+    ) {
+        if self.tile_drag.is_none() {
+            if self.client_for(window).is_some_and(|client| client.maximized) {
+                self.apply_set_maximized(window, false);
+            }
+            let Some(client) = self.client_for(window) else {
+                return;
+            };
+            let (id, Some(frame)) = (client.id, client.frame.clone()) else {
+                return;
+            };
+            let width = f64::from(frame.content.size.w.max(1));
+            self.anim.cancel(crate::anim_tree::AnimKey::new(
+                id,
+                crate::anim_tree::Leaf::WindowsMove,
+            ));
+            self.tile_drag = Some(TileDrag {
+                window: window.clone(),
+                pointer,
+                hold_x: ((start.x - f64::from(frame.content.loc.x)) / width).clamp(0.0, 1.0),
+                hold_y: start.y - f64::from(frame.outer().loc.y),
+                over: Some(id),
+            });
+        }
+
+        let target = self.cell_owner_at(window, pointer);
+        let Some(drag) = self.tile_drag.as_mut() else {
+            return;
+        };
+        drag.pointer = pointer;
+        let entered = target.as_ref().map(|(id, _)| *id);
+        let swap = drag.over != entered;
+        drag.over = entered;
+        match target {
+            Some((_, other)) if swap && &other != window => {
+                self.swap_client_order(window, &other);
+            }
+            _ => self.hold_dragged_tile(),
+        }
+        self.mark_dirty();
+    }
+
+    /// Drops the dragged grid window into its cell.
+    pub fn end_tile_drag(&mut self) {
+        if self.tile_drag.take().is_some() {
+            self.arrange_views();
+        }
+    }
+
+    /// Keeps the dragged grid window under the pointer instead of in its cell.
+    fn hold_dragged_tile(&mut self) {
+        let Some(drag) = self.tile_drag.clone() else {
+            return;
+        };
+        let Some(client) = self
+            .views
+            .iter_mut()
+            .flat_map(|view| view.clients.iter_mut())
+            .find(|client| client.window == drag.window)
+        else {
+            self.tile_drag = None;
+            return;
+        };
+        let Some(frame) = client.frame.as_mut() else {
+            return;
+        };
+        let outer = frame.outer();
+        let hold = Point::<f64, Logical>::from((
+            drag.hold_x * f64::from(outer.size.w),
+            drag.hold_y.clamp(0.0, f64::from(outer.size.h)),
+        ));
+        let offset = (drag.pointer - hold).to_i32_round::<i32>() - outer.loc;
+        frame.content.loc += offset;
+        if let Some(bar) = frame.bar.as_mut() {
+            bar.loc += offset;
+        }
+        let origin = frame.content.loc - window_inset(&drag.window);
+        self.space.relocate_element(&drag.window, origin);
+    }
+
     /// Whether the layout decides this window's size and position.
     #[must_use]
     pub fn window_is_tiled(&self, window: &Window) -> bool {
         self.client_for(window)
             .is_some_and(|client| !client.floating && !client.maximized && !client.fullscreen)
+    }
+
+    /// The part of an output that windows are laid out in.
+    fn layout_area(&self, output: &Output) -> Option<kit_layout::Rect> {
+        let geometry = self.space.output_geometry(output)?;
+        let zone = layer_map_for_output(output).non_exclusive_zone();
+        Some(kit_layout::Rect::new(
+            f64::from(geometry.loc.x + zone.loc.x),
+            f64::from(geometry.loc.y + zone.loc.y),
+            f64::from(zone.size.w.max(0)),
+            f64::from(zone.size.h.max(0)),
+        ))
     }
 
     /// Apps that remember being maximized ask for it again while opening. That
@@ -5571,13 +5718,9 @@ impl Kitwm {
             let Some(output_geo) = self.space.output_geometry(&view.output) else {
                 continue;
             };
-            let zone = layer_map_for_output(&view.output).non_exclusive_zone();
-            let area = kit_layout::Rect::new(
-                f64::from(output_geo.loc.x + zone.loc.x),
-                f64::from(output_geo.loc.y + zone.loc.y),
-                f64::from(zone.size.w.max(0)),
-                f64::from(zone.size.h.max(0)),
-            );
+            let Some(area) = self.layout_area(&view.output) else {
+                continue;
+            };
             let sets: Vec<(u32, (i32, i32))> = if view_index == 0 {
                 match transition.as_ref() {
 
@@ -5909,13 +6052,18 @@ impl Kitwm {
                     .map(|target| target.frame.clone());
             }
         }
+        self.hold_dragged_tile();
 
         if self.settings.effects.move_ms > 0
             && self.workspace_transition.is_none()
             && !self.edge_resize_active
         {
             let pending_window = self.pending_maximize.as_ref().map(|p| p.window.clone());
-            let drag_window = self.titlebar_drag.as_ref().map(|d| d.window.clone());
+            let drag_window = self
+                .titlebar_drag
+                .as_ref()
+                .map(|drag| drag.window.clone())
+                .or_else(|| self.tile_drag.as_ref().map(|drag| drag.window.clone()));
             let mut actions: Vec<(Window, u64, crate::view::WindowFrame, crate::view::WindowFrame)> = Vec::new();
             for (window, pre) in &pre_frames {
                 let Some(client) = self
@@ -9037,6 +9185,20 @@ impl Kitwm {
         }
         self.arrange_views();
     }
+}
+
+/// A grid window held by the pointer. It keeps its place in the layout: moving
+/// over another window's cell swaps the two, and letting go drops it in its cell.
+#[derive(Clone, Debug)]
+pub struct TileDrag {
+    window: Window,
+    pointer: Point<f64, Logical>,
+    /// Where the pointer holds the window, as a fraction of its width.
+    hold_x: f64,
+    /// Same, in pixels from the top of the content. Negative on the titlebar.
+    hold_y: f64,
+    /// The cell the pointer is over, so one visit swaps only once.
+    over: Option<kit_layout::ClientId>,
 }
 
 struct Wanted {

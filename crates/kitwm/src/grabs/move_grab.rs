@@ -30,6 +30,15 @@ impl PointerGrab<Kitwm> for MoveSurfaceGrab {
 
         handle.motion(data, None, event);
 
+        if data.window_is_in_grid(&self.window) {
+            if data.tile_drag.is_some()
+                || super::past_drag_threshold(self.start_data.location, event.location)
+            {
+                data.drag_tile(&self.window, self.start_data.location, event.location);
+            }
+            return;
+        }
+
         if data.window_is_tiled(&self.window) {
             if !super::past_drag_threshold(self.start_data.location, event.location) {
                 return;
@@ -160,5 +169,7 @@ impl PointerGrab<Kitwm> for MoveSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut Kitwm) {}
+    fn unset(&mut self, data: &mut Kitwm) {
+        data.end_tile_drag();
+    }
 }

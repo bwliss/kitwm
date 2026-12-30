@@ -588,9 +588,16 @@ impl Kitwm {
             return false;
         };
         if drag.tiled {
-            if !crate::grabs::past_drag_threshold(drag.start_pointer, position) {
+            if self.tile_drag.is_none()
+                && !crate::grabs::past_drag_threshold(drag.start_pointer, position)
+            {
                 return true;
             }
+            if self.window_is_in_grid(&drag.window) {
+                self.drag_tile(&drag.window, drag.start_pointer, position);
+                return true;
+            }
+            self.tile_drag = None;
             self.float_for_drag(&drag.window, drag.start_pointer);
             if let Some(frame) = self.window_frame(&drag.window) {
                 drag.start_content = frame.content.loc;
@@ -1597,6 +1604,9 @@ impl Kitwm {
                         if button == BTN_RIGHT
                             && let Some(window) = under
                         {
+                            if self.window_is_in_grid(&window) {
+                                return;
+                            }
                             self.float_window(&window);
                             let start_data = GrabStartData {
                                 focus: None,
@@ -1690,6 +1700,7 @@ impl Kitwm {
 
                 if ButtonState::Released == button_state && self.titlebar_drag.is_some() {
                     self.titlebar_drag = None;
+                    self.end_tile_drag();
                     return;
                 }
 
