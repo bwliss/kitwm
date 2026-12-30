@@ -281,7 +281,15 @@ impl XdgActivationHandler for Kitwm {
             .map(|client| client.window.clone());
         if let Some(window) = window {
             let (_, class) = crate::state::window_title(&window);
-            if !self.settings.input.focus_on_activate {
+            let minimized = self
+                .views
+                .iter()
+                .flat_map(|view| view.clients.iter())
+                .any(|client| client.window == window && client.minimized);
+            if minimized {
+                // Opened again by the user, for example from the tray or the app menu.
+                crate::genie::restore(self, &window, None);
+            } else if !self.settings.input.focus_on_activate {
                 tracing::debug!(%class, "ignoring activation request: focus_on_activate is off");
                 return;
             }
@@ -311,7 +319,10 @@ impl XdgActivationHandler for Kitwm {
                     self.switch_tag(ws_index);
                 }
             }
-            self.focus_window(Some(window));
+            // A window that is still hidden takes the focus once it shows itself.
+            if self.client_for(&window).is_none_or(|client| !client.unmapped) {
+                self.focus_window(Some(window));
+            }
         }
     }
 }

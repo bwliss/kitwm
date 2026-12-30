@@ -271,8 +271,17 @@ fn check_grab(
     Some(start_data)
 }
 
-pub fn handle_commit(popups: &mut PopupManager, window: Option<&Window>, surface: &WlSurface) {
+/// `hidden` says that this commit took the window's picture away. The configure that lets it
+/// draw again has to wait until it asks to be shown: a client that hides in the tray ignores
+/// one that comes while it hides, and would then wait for another forever.
+pub fn handle_commit(
+    popups: &mut PopupManager,
+    window: Option<&Window>,
+    surface: &WlSurface,
+    hidden: bool,
+) {
     if let Some(toplevel) = window.and_then(Window::toplevel)
+        && !hidden
         && !toplevel.is_initial_configure_sent()
     {
         toplevel.send_configure();

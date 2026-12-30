@@ -57,6 +57,10 @@ Forgejo `buwryy/kitwm` is canonical; GitHub is a mirror only.
 - Input is flushed to clients right after dispatch, never only at the end of a
   frame: drawing can block on the GPU. Client cursor images are drawn at their
   hotspot (Roblox's shift lock icon is one).
+- A Wayland app hides in the tray by committing a null buffer (Discord) and later
+  commits without one to ask for a new configure. `xdg_shell::handle_commit` must
+  not send that configure in the hiding commit, or the app waits for it forever.
+  Hidden and minimized windows never get the focus.
 - X11 windows may ask for fullscreen before they map (GPU Screen Recorder's
   overlay), and invisible probe windows are answered with the output's centre.
 - VT switching goes libseat -> logind SwitchTo -> VT_ACTIVATE, all logged.

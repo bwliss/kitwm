@@ -302,10 +302,15 @@ fn hover_gate_key(state: &Kitwm) -> (u64, u64) {
 
 pub(crate) fn window_has_buffer(window: &smithay::desktop::Window) -> bool {
     use smithay::wayland::seat::WaylandFocus as _;
-    let Some(surface) = window.wl_surface() else {
-        return false;
-    };
-    smithay::wayland::compositor::with_states(&surface, |states| {
+    window
+        .wl_surface()
+        .is_some_and(|surface| surface_has_buffer(&surface))
+}
+
+pub(crate) fn surface_has_buffer(
+    surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+) -> bool {
+    smithay::wayland::compositor::with_states(surface, |states| {
         states
             .data_map
             .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
