@@ -1495,7 +1495,7 @@ pub(crate) fn fallback_letter(title: &str, app_id: &str) -> String {
             .find(|c| c.is_alphanumeric())
             .map(|c| c.to_uppercase().to_string())
     };
-    if let Some(name) = crate::appicon::desktop_display_name(app_id)
+    if let Some(name) = crate::appicon::known_display_name(app_id)
         && let Some(letter) = first(&name)
     {
         return letter;
@@ -1785,6 +1785,9 @@ pub struct Bar {
 
     pub icon_app_id: String,
 
+    /// The icon is still being looked up, so no letter stands in for it yet.
+    pub icon_loading: bool,
+
     texture_size: Size<i32, Buffer>,
 
     cached_hover: Option<usize>,
@@ -1863,6 +1866,7 @@ impl Bar {
             style_key: (0, 0, 0, 0, 0, 0),
             icon: None,
             icon_app_id: String::new(),
+            icon_loading: false,
             buttons: [None; 3],
             hover: None,
             texture_size: (1, 1).into(),
@@ -2031,7 +2035,8 @@ impl Bar {
                 0
             },
             if self.icon.is_some() { 1 } else { 0 }
-                | if style.position.is_bottom() { 2 } else { 0 },
+                | if style.position.is_bottom() { 2 } else { 0 }
+                | if self.icon_loading { 4 } else { 0 },
         );
         if self.style_key == key
             && self.title == title
@@ -2615,7 +2620,7 @@ impl Bar {
                         }
                     }
                 }
-            } else {
+            } else if !self.icon_loading {
                 let tint = style.buttons[MAXIMIZE].color;
                 fill_rounded(
                     &mut pixels,
