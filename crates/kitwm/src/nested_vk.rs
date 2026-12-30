@@ -436,6 +436,37 @@ impl VulkanNested {
         Ok(false)
     }
 
+    /// Makes sure the frame target matches the window, which a resize drops.
+    fn ensure_target(
+        &mut self,
+    ) -> anyhow::Result<(smithay::backend::allocator::Fourcc, Size<i32, smithay::utils::Buffer>)> {
+        let format = self
+            .wsi
+            .format()
+            .context("host Vulkan swapchain has no supported format")?;
+        let extent = self
+            .wsi
+            .extent()
+            .context("host Vulkan swapchain has no extent")?;
+        let buffer_size: Size<i32, smithay::utils::Buffer> =
+            (extent.width as i32, extent.height as i32).into();
+        let needs_target = self.target.as_ref().is_none_or(|target| {
+            target.width as i32 != buffer_size.w
+                || target.height as i32 != buffer_size.h
+                || target.format() != Some(format)
+        });
+        if needs_target {
+            self.renderer.prepare_output_format(format)?;
+            self.target = Some(
+                self.renderer
+                    .create_exact_frame_target(format, buffer_size)?,
+            );
+            self.clean_target = None;
+            self.scene_revision = None;
+        }
+        Ok((format, buffer_size))
+    }
+
     pub fn render(
         &mut self,
         window: &HostWindow,
@@ -451,6 +482,7 @@ impl VulkanNested {
 
             self.clean_target = None;
             self.scene_revision = None;
+            self.ensure_target()?;
             crate::lock_screen::draw(
                 &mut self.renderer,
                 self.target.as_mut().unwrap(),
@@ -573,30 +605,7 @@ impl VulkanNested {
         }
         let frame_start = std::time::Instant::now();
         let uploads_elapsed = std::time::Duration::ZERO;
-        let format = self
-            .wsi
-            .format()
-            .context("host Vulkan swapchain has no supported format")?;
-        let extent = self
-            .wsi
-            .extent()
-            .context("host Vulkan swapchain has no extent")?;
-        let buffer_size: Size<i32, smithay::utils::Buffer> =
-            (extent.width as i32, extent.height as i32).into();
-        let needs_target = self.target.as_ref().is_none_or(|target| {
-            target.width as i32 != buffer_size.w
-                || target.height as i32 != buffer_size.h
-                || target.format() != Some(format)
-        });
-        if needs_target {
-            self.renderer.prepare_output_format(format)?;
-            self.target = Some(
-                self.renderer
-                    .create_exact_frame_target(format, buffer_size)?,
-            );
-            self.clean_target = None;
-            self.scene_revision = None;
-        }
+        let (format, buffer_size) = self.ensure_target()?;
         if state.pending_maximize.is_some() {
             let target = self.target.as_ref().unwrap().clone();
             state.consume_pending_maximize(&mut self.renderer, &target, scale);
