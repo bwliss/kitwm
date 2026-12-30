@@ -1334,7 +1334,58 @@ impl Kitwm {
             "window_width": toplevel_geometry(&window).size.w,
             "window_height": toplevel_geometry(&window).size.h,
             "z_order": self.space.elements().position(|w| w == window).map(|i| i as u32),
+            "cell": self.client_cell(view, client).map(|cell| {
+                [cell.loc.x, cell.loc.y, cell.size.w, cell.size.h]
+            }),
         }))
+    }
+
+    /// Where a window goes on its own workspace, title bar included, whether or not
+    /// that workspace is on screen right now.
+    fn client_cell(
+        &self,
+        view: &crate::view::View,
+        client: &crate::view::ClientEntry,
+    ) -> Option<Rectangle<i32, Logical>> {
+        if client.fullscreen {
+            return self.space.output_geometry(&view.output);
+        }
+        let area = self.layout_area(&view.output)?;
+        let rounded = |rect: kit_layout::Rect| {
+            Rectangle::new(
+                (rect.x.round() as i32, rect.y.round() as i32).into(),
+                (rect.w.round() as i32, rect.h.round() as i32).into(),
+            )
+        };
+        if client.maximized || client.fake_fullscreen {
+            return Some(rounded(area));
+        }
+        if client.floating {
+            if let Some(frame) = client.frame.as_ref() {
+                return Some(frame.bar.map_or(frame.content, |bar| bar.merge(frame.content)));
+            }
+            let bar = if client.titlebar_visible {
+                self.titlebar_style.reserved()
+            } else {
+                0
+            };
+            let size = client.float_size?;
+            let home = client.home?;
+            return Some(Rectangle::new(
+                (home.x, home.y - bar).into(),
+                (size.w, size.h + bar).into(),
+            ));
+        }
+        let bar = if self.titlebar_style.attached {
+            self.titlebar_style.reserved()
+        } else {
+            0
+        };
+        let first_tag = client.tags & client.tags.wrapping_neg();
+        view.placements_for(area, first_tag, bar)
+            .into_iter()
+            .find(|placement| placement.id == client.id)
+            .map(|placement| rounded(placement.rect))
     }
 
     fn init_wayland_listener(
@@ -4480,6 +4531,18 @@ impl Kitwm {
     pub fn window_is_tiled(&self, window: &Window) -> bool {
         self.client_for(window)
             .is_some_and(|client| !client.floating && !client.maximized && !client.fullscreen)
+    }
+
+    /// The part of an output that windows are laid out in.
+    fn layout_area(&self, output: &Output) -> Option<kit_layout::Rect> {
+        let geometry = self.space.output_geometry(output)?;
+        let zone = layer_map_for_output(output).non_exclusive_zone();
+        Some(kit_layout::Rect::new(
+            f64::from(geometry.loc.x + zone.loc.x),
+            f64::from(geometry.loc.y + zone.loc.y),
+            f64::from(zone.size.w.max(0)),
+            f64::from(zone.size.h.max(0)),
+        ))
     }
 
     /// Apps that remember being maximized ask for it again while opening. That
