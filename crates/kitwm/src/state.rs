@@ -4639,7 +4639,7 @@ impl Kitwm {
             .map(|client| client.window.clone())
     }
 
-    fn client_for(&self, window: &Window) -> Option<&crate::view::ClientEntry> {
+    pub(crate) fn client_for(&self, window: &Window) -> Option<&crate::view::ClientEntry> {
         self.views
             .iter()
             .flat_map(|view| view.clients.iter())
@@ -6926,18 +6926,25 @@ impl Kitwm {
             }
         }
         if changed {
-            if minimized && self.focused.as_ref() == Some(window) {
+            let had_focus = self.focused.as_ref() == Some(window);
+            if minimized && had_focus {
                 self.focused = None;
             }
             self.arrange_views();
             if minimized {
-                let next = self
-                    .views
-                    .iter()
-                    .flat_map(|view| view.visible().into_iter().rev())
-                    .map(|client| client.window.clone())
-                    .next();
-                self.focus_window_inner(next, false);
+                // Never back to a window that cannot be seen: its app would take itself to be
+                // in front already, and ignore being opened again.
+                if had_focus || self.focused.is_none() {
+                    let next = self
+                        .views
+                        .iter()
+                        .flat_map(|view| view.visible().into_iter().rev())
+                        .find(|client| {
+                            !client.minimized && !client.unmapped && client.closing_since.is_none()
+                        })
+                        .map(|client| client.window.clone());
+                    self.focus_window_inner(next, false);
+                }
             } else {
                 self.focus_window(Some(window.clone()));
             }

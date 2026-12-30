@@ -39,7 +39,9 @@ impl CompositorHandler for Kitwm {
             self.mark_dirty();
             self.note_backdrop_commit(surface);
         }
+        let had_buffer = crate::scene::surface_has_buffer(surface);
         on_commit_buffer_handler::<Self>(surface);
+        let hidden = had_buffer && !crate::scene::surface_has_buffer(surface);
         crate::cursor::follow_cursor_offset(self, surface);
         let toplevel = self.managed_window_for_surface(surface);
         if let Some(window) = &toplevel {
@@ -69,7 +71,7 @@ impl CompositorHandler for Kitwm {
         }
 
         layer_shell::handle_commit(&self.space, surface);
-        xdg_shell::handle_commit(&mut self.popups, toplevel.as_ref(), surface);
+        xdg_shell::handle_commit(&mut self.popups, toplevel.as_ref(), surface, hidden);
         resize_grab::handle_commit(&mut self.space, surface);
     }
 }
