@@ -67,7 +67,7 @@ pub struct PendingShmReadback {
     pub readback: glint::vulkan::PendingNativeReadback,
     pub ext: Vec<crate::handlers::screencopy::PendingCapture>,
     pub wlr: Vec<crate::handlers::screencopy::PendingWlrCapture>,
-    pub attempts: u8,
+    pub started: std::time::Instant,
     pub width: i32,
     pub height: i32,
 }
@@ -10399,7 +10399,7 @@ impl Kitwm {
                     readback,
                     ext: ext_shm,
                     wlr: wlr_shm,
-                    attempts: 0,
+                    started: std::time::Instant::now(),
                     width: target_w,
                     height: target_h,
                 });
@@ -10520,8 +10520,7 @@ impl Kitwm {
                 true
             }
             None => {
-                pending_shm.attempts = pending_shm.attempts.saturating_add(1);
-                if pending_shm.attempts >= 120 {
+                if pending_shm.started.elapsed() >= std::time::Duration::from_secs(1) {
                     tracing::warn!("deferred shm capture readback timed out; failing batch");
                     for capture in pending_shm.ext {
                         capture.frame.buffer().release();
@@ -10589,7 +10588,7 @@ impl Kitwm {
                         readback,
                         ext: pending,
                         wlr: wlr_pending,
-                        attempts: 0,
+                        started: std::time::Instant::now(),
                         width: target_w,
                         height: target_h,
                     });
